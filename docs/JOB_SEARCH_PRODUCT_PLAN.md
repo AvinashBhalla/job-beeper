@@ -173,6 +173,8 @@ Expand through employer blogs, newsletters, RSS and permitted search results. Va
 | Working Nomads, JustRemote, SkipTheDrive, Remote4Me and NoDesk | Check documented feed access, India-eligible yield, permitted reuse, and closure signals before scheduling intake. |
 | Foundit, Shine, TimesJobs, Internshala, Startup.jobs and niche boards from the screenshots | Check partner and public feeds, prioritizing unique India jobs over volume. Use portfolio sites from Peak XV, Accel, Blume, Lightspeed and Nexus to identify employers, then verify their original ATS feeds. [Accel portfolio jobs](https://jobs.accel.com/jobs) |
 
+Development build `82d2226` enabled We Work Remotely every 30 minutes and Jobicy hourly. Both first scheduled polls succeeded with one request each. They stored one and seven jobs respectively, all with formatted descriptions, with zero rate limits and zero queued or sent baseline alerts. All 77 focused Linux tests passed. Remote OK returned 100 entries in the checked sample, with zero passing the same conservative India eligibility checks. The integrated browser was unavailable during verification.
+
 #### International coverage
 
 | Priority | Source | Pilot |
