@@ -1865,6 +1865,64 @@ class MatcherTests(unittest.TestCase):
         self.assertIsNone(jobs[0]["source_posted_at"])
         self.assertEqual(jobs[0]["posted_precision"], "unknown")
         self.assertIsNone(jobs[0]["discovery_latency_seconds"])
+
+    def test_greenhouse_conditional_poll_preserves_observation_and_baseline(self):
+        from contextlib import closing
+        from datetime import timedelta
+
+        config = {
+            **BASE_CONFIG,
+            "notifications_enabled": False,
+            "greenhouse_boards": [{"token": "conditional", "company": "Example Labs"}],
+        }
+        item = {
+            "id": 123,
+            "title": "Software Engineer",
+            "absolute_url": "https://boards.greenhouse.io/conditional/jobs/123",
+            "location": {"name": "Bengaluru, Karnataka, India"},
+            "content": "<p>Build Python APIs.</p><p>2 years of experience.</p>",
+        }
+        started = radar.now() - timedelta(minutes=10)
+        item["first_published"] = radar.iso(started - timedelta(minutes=1))
+        first = Mock(status_code=200, headers={"ETag": 'W/"old"'})
+        first.json.return_value = {"jobs": [item]}
+        unchanged = Mock(status_code=304)
+        unchanged.json.side_effect = AssertionError("304 has no response body")
+        changed = Mock(status_code=200, headers={"ETag": 'W/"new"'})
+        changed.json.return_value = {"jobs": [
+            item, {**item, "id": 456, "absolute_url": "https://boards.greenhouse.io/conditional/jobs/456"},
+        ]}
+        with (
+            TemporaryDirectory() as directory,
+            patch.object(radar, "source_state", {}),
+            patch.dict(radar._greenhouse_snapshots, clear=True),
+            patch.object(radar, "DB_PATH", Path(directory) / "jobs.db"),
+            patch.object(radar, "_tracked_source_get", side_effect=[first, unchanged, changed]) as request,
+            patch.object(radar, "description_to_markdown", wraps=radar.description_to_markdown) as formatter,
+        ):
+            radar.init_db()
+            baseline = {"board_key": "conditional", "baseline_pending": True}
+            with patch.object(radar, "now", return_value=started):
+                radar.run_source("greenhouse", config, baseline)
+            with patch.object(radar, "now", return_value=started + timedelta(minutes=1)):
+                radar.run_source("greenhouse", config)
+            self.assertEqual(formatter.call_count, 1)
+            self.assertNotIn("If-None-Match", request.call_args_list[0].kwargs["headers"])
+            self.assertEqual(request.call_args_list[1].kwargs["headers"]["If-None-Match"], 'W/"old"')
+            unchanged.json.assert_not_called()
+            with closing(radar.connect_sqlite(radar.DB_PATH)) as db:
+                self.assertEqual(db.execute(
+                    "SELECT first_seen_at, last_seen_at, source_initial_baseline FROM jobs",
+                ).fetchone(), (radar.iso(started), radar.iso(started + timedelta(minutes=1)), 1))
+                self.assertEqual(db.execute(
+                    "SELECT baseline_suppressed FROM notification_ledger",
+                ).fetchone(), (1,))
+            with patch.object(radar, "now", return_value=started + timedelta(minutes=2)):
+                radar.run_source("greenhouse", config)
+            with closing(radar.connect_sqlite(radar.DB_PATH)) as db:
+                self.assertEqual(db.execute(
+                    "SELECT outcome, jobs_seen, new_jobs FROM source_runs ORDER BY id",
+                ).fetchall(), [("success", 1, 1), ("success", 1, 0), ("success", 2, 1)])
     def test_greenhouse_alert_freshness_requires_valid_recent_first_published(self):
         from datetime import timedelta
 

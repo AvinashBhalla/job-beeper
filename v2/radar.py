@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import datetime as dt
 from email.utils import parsedate_to_datetime
 import hashlib
@@ -11,6 +12,7 @@ import os
 import re
 import secrets
 import sqlite3
+from sys import getsizeof
 import threading
 import time
 import uuid
@@ -5098,6 +5100,28 @@ def instahyre_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
     return jobs
 
 
+GREENHOUSE_SNAPSHOT_CACHE_BYTES = 32 * 1024 * 1024
+_greenhouse_snapshots: OrderedDict[tuple, tuple[str, list[dict[str, Any]], int]] = OrderedDict()
+_greenhouse_snapshot_lock = threading.Lock()
+
+
+def _cache_greenhouse_snapshot(key: tuple, etag: str, jobs: list[dict[str, Any]]) -> None:
+    with _greenhouse_snapshot_lock:
+        _greenhouse_snapshots.pop(key, None)
+        if not etag:
+            return
+        size = getsizeof(jobs) + sum(
+            getsizeof(job) + sum(getsizeof(value) for value in job.values()) for job in jobs
+        )
+        if size > GREENHOUSE_SNAPSHOT_CACHE_BYTES:
+            return
+        _greenhouse_snapshots[key] = (
+            etag, [{**job, "source_details": dict(job["source_details"])} for job in jobs], size,
+        )
+        while sum(entry[2] for entry in _greenhouse_snapshots.values()) > GREENHOUSE_SNAPSHOT_CACHE_BYTES:
+            _greenhouse_snapshots.popitem(last=False)
+
+
 def greenhouse_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
     """Collect public Greenhouse job-board postings for configured employers.
 
@@ -5110,7 +5134,6 @@ def greenhouse_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
         raise RuntimeError("Greenhouse is enabled but no public greenhouse_boards are configured")
 
     jobs: list[dict[str, Any]] = []
-    seen_ids: set[str] = set()
     successful_boards = 0
     failures: list[str] = []
 
@@ -5123,18 +5146,29 @@ def greenhouse_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
             continue
 
         endpoint = f"https://boards-api.greenhouse.io/v1/boards/{token}/jobs"
+        cache_key = (token, company, board.get("registry_id"))
+        headers = {**UA, "Accept": "application/json"}
+        with _greenhouse_snapshot_lock:
+            cached = _greenhouse_snapshots.get(cache_key)
+            if cached:
+                _greenhouse_snapshots.move_to_end(cache_key)
+                headers["If-None-Match"] = cached[0]
         try:
             response = _tracked_source_get(
                 "greenhouse",
                 endpoint,
                 params={"content": "true"},
-                headers={**UA, "Accept": "application/json"},
+                headers=headers,
                 timeout=20,
             )
             response.raise_for_status()
-            payload = response.json()
-            if not isinstance(payload, dict) or not isinstance(payload.get("jobs"), list):
-                raise ValueError("Greenhouse response did not contain a jobs list")
+            if response.status_code == 304:
+                if not cached:
+                    raise ValueError("Greenhouse returned 304 without a cached snapshot")
+            else:
+                payload = response.json()
+                if not isinstance(payload, dict) or not isinstance(payload.get("jobs"), list):
+                    raise ValueError("Greenhouse response did not contain a jobs list")
             successful_boards += 1
             _record_source_board("greenhouse", True)
         except Exception as exc:
@@ -5143,6 +5177,26 @@ def greenhouse_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
             log.warning("greenhouse: board=%s failed: %r", token, exc)
             continue
 
+        if response.status_code == 304:
+            observed_at = now()
+            observed_text = iso(observed_at)
+            # Replay the exact current inventory so normal ingestion still
+            # updates last_seen_at and applies baseline and alert rules.
+            for job in cached[1]:
+                posted_at = job["source_posted_at"]
+                jobs.append({
+                    **job, "discovered_at": observed_text,
+                    "discovery_latency_seconds": (
+                        max(0, int((observed_at - dt.datetime.fromisoformat(posted_at)).total_seconds()))
+                        if posted_at and job["posted_precision"] == "minute" else None
+                    ),
+                    "source_details": dict(job["source_details"]),
+                })
+            continue
+
+        board_jobs = []
+        seen_ids = set()
+        cacheable = True
         for item in payload["jobs"]:
             if not isinstance(item, dict):
                 continue
@@ -5204,7 +5258,7 @@ def greenhouse_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
             else:
                 posted_precision = "date"
 
-            jobs.append(normalize_job(
+            job = normalize_job(
                 "greenhouse",
                 source_id,
                 company,
@@ -5216,12 +5270,22 @@ def greenhouse_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
                 description,
                 description_format="html",
                 source_details={"board_registry_id": board.get("registry_id"), "board_key": token.lower()},
-            ))
+            )
+            if published_at is not None and job["source_posted_at"] is None:
+                cacheable = False  # Let a future timestamp be reconsidered on the next poll.
+            board_jobs.append(job)
+
+        etag = getattr(response, "headers", {}).get("ETag", "") if cacheable else ""
+        _cache_greenhouse_snapshot(cache_key, etag, board_jobs)
+        jobs.extend(board_jobs)
 
     if successful_boards == 0:
         details = "; ".join(failures) or "no valid boards configured"
         raise RuntimeError(f"All configured Greenhouse boards failed: {details}")
 
+    unique_jobs = {}
+    for job in jobs:
+        unique_jobs.setdefault(job["source_job_id"], job)
     if failures:
         log.warning(
             "greenhouse: partial board failures=%s successful_boards=%s",
@@ -5233,9 +5297,9 @@ def greenhouse_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
         len(boards),
         successful_boards,
         len(failures),
-        len(jobs),
+        len(unique_jobs),
     )
-    return jobs
+    return list(unique_jobs.values())
 
 
 def _parse_ashby_published_at(value: Any) -> tuple[dt.datetime | None, str]:
