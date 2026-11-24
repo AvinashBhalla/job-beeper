@@ -1738,6 +1738,27 @@ a:hover {
 /* ==========================================================================
    Applied Jobs & Views
    ========================================================================== */
+.hiring-posts-list {
+  display: grid;
+  gap: var(--space-12);
+}
+
+.hiring-post-card {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  padding: var(--space-16);
+  background: var(--bg-surface);
+  border: 1px solid var(--divider-subtle);
+  border-radius: var(--radius-md);
+}
+
+.hiring-post-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-8);
+  margin-top: var(--space-12);
+}
+
 .view-content-wrapper {
   max-width: 1180px;
   margin: 0 auto;

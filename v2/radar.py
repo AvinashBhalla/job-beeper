@@ -34,7 +34,7 @@ from pydantic import BaseModel, Field
 from v2.job_requirements import clean_skills, description_to_markdown, experience_mismatch, listed_skills
 from v2 import ats_directory, auth, board_discovery, board_scheduler, company_watch_manifest, global_ats_discovery, google_oauth, google_alerts_gmail, google_alerts_job_verifier, hirebase, resume_parser, telegram_linking, user_preferences, user_notifications, user_applications
 
-from v2 import instahyre_details, public_job_boards, recruitee
+from v2 import hiring_posts, instahyre_details, public_job_boards, recruitee
 from v2.dedupe import auto_link_allowed, canonical_identity, canonical_match_score, canonicalize_url
 from v2.gemini_extractor import cached_matcher_experience, shadow_extract_jobs, shadow_status
 from v2.sqlite_store import DB_LOCK, connect as connect_sqlite, enable_wal
@@ -1164,6 +1164,7 @@ def backfill_canonical_opportunities() -> None:
 def init_db() -> None:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with connect_sqlite(DB_PATH) as conn:
+        hiring_posts.init_db(conn)
         enable_wal(conn)
         conn.execute("""
         CREATE TABLE IF NOT EXISTS jobs (
@@ -8116,6 +8117,23 @@ async def global_ats_discovery_worker() -> None:
             pass
 
 
+async def hiring_posts_worker() -> None:
+    while not stop_event.is_set():
+        interval = hiring_posts.POLL_SECONDS
+        try:
+            count = await asyncio.to_thread(hiring_posts.scan, DB_PATH)
+            log.info("Hiring posts scan accepted leads=%s", count)
+        except Exception as exc:
+            response = getattr(exc, "response", None)
+            if response is not None and response.status_code == 429:
+                interval = max(interval, _retry_after_seconds(response) or 0)
+            log.warning("Hiring posts scan failed error_type=%s", type(exc).__name__)
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=interval)
+        except asyncio.TimeoutError:
+            pass
+
+
 @app.on_event("startup")
 async def startup() -> None:
     init_db()
@@ -8141,6 +8159,8 @@ async def startup() -> None:
     )
     if os.getenv("JOB_BEEPER_ENABLE_GLOBAL_ATS_DISCOVERY", "").strip().lower() == "true":
         app.state.global_ats_discovery_task = asyncio.create_task(global_ats_discovery_worker())
+    if config.get("hiring_posts_enabled") is True:
+        app.state.hiring_posts_task = asyncio.create_task(hiring_posts_worker())
 
 
 @app.on_event("shutdown")
@@ -8148,7 +8168,7 @@ async def shutdown() -> None:
     stop_event.set()
     for task_name in (
         "scheduler_task", "notification_worker_task",
-        "google_alerts_gmail_worker_task", "global_ats_discovery_task",
+        "google_alerts_gmail_worker_task", "global_ats_discovery_task", "hiring_posts_task",
     ):
         task = getattr(app.state, task_name, None)
         if task:
@@ -10785,6 +10805,11 @@ def import_user_applications(
         return user_applications.import_legacy(DB_PATH, user["id"], payload.applications)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get("/api/hiring-posts", dependencies=[Depends(require_authenticated)])
+def get_hiring_posts():
+    return {"posts": hiring_posts.recent(DB_PATH)}
 
 
 @app.get("/api/jobs")

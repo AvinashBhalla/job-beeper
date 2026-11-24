@@ -893,6 +893,7 @@
       if (titleEl) {
         titleEl.textContent =
           target.id === 'jobsSection' ? 'Jobs Feed' :
+          target.id === 'hiringPostsSection' ? 'Hiring Posts' :
           target.id === 'appliedSection' ? 'Applied Jobs' :
           target.id === 'preferencesSection' ? 'Matching Preferences' :
           target.id === 'sourcesSection' ? 'Source Health' :
@@ -901,6 +902,8 @@
 
       if (target.id === 'appliedSection') {
         renderAppliedTable();
+      } else if (target.id === 'hiringPostsSection') {
+        void loadHiringPosts();
       } else if (target.id === 'sourcesSection') {
         renderSourceHealth();
         void loadSourceStatusTelemetry();
@@ -910,6 +913,7 @@
       if (updateRoute) {
         const route =
           target.id === 'appliedSection' ? 'applied' :
+          target.id === 'hiringPostsSection' ? 'hiring-posts' :
           target.id === 'preferencesSection' ? 'preferences' :
           target.id === 'sourcesSection' ? 'sources' :
           target.id === 'accessSection' ? 'access' : 'jobs';
@@ -936,6 +940,8 @@
       void openJobFromRoute(route.slice(4));
     } else if (route === 'applied') {
       window.showSection('appliedSection', false);
+    } else if (route === 'hiring-posts') {
+      window.showSection('hiringPostsSection', false);
     } else if (route === 'preferences' || route === 'filters') {
       window.showSection('preferencesSection', false);
     } else if (route === 'sources') {
@@ -944,6 +950,37 @@
       window.showSection('accessSection', false);
     } else {
       window.showSection('jobsSection', false);
+    }
+  }
+
+  async function loadHiringPosts() {
+    const target = $('hiringPostsList');
+    try {
+      const response = await authClient.request('/hiring-posts', { cache: 'no-store' });
+      if (!response.ok) throw new Error('Could not load hiring posts.');
+      const { posts } = await response.json();
+      if (!posts.length) {
+        target.textContent = 'No recent hiring posts found for India.';
+        return;
+      }
+      target.innerHTML = posts.map(post => `
+        <article class="hiring-post-card">
+          <h2 class="opportunity-title">${esc(post.title)}</h2>
+          <div class="opportunity-company">${esc(post.company)}</div>
+          <div class="auth-description">${esc(post.location)} · Hacker News · ${esc(new Date(post.posted_at).toLocaleDateString())}</div>
+          <div class="hiring-post-actions">
+            <a class="btn-action-secondary" href="https://news.ycombinator.com/item?id=${encodeURIComponent(post.id)}" target="_blank" rel="noopener noreferrer">Read post</a>
+            ${post.job_id ? `<button type="button" class="btn-action-primary" data-post-job-id="${esc(post.job_id)}">View job</button>` : ''}
+          </div>
+        </article>`).join('');
+      target.querySelectorAll('[data-post-job-id]').forEach(button => {
+        button.addEventListener('click', () => {
+          setPortalRoute(`job/${button.dataset.postJobId}`);
+          handlePortalRoute();
+        });
+      });
+    } catch {
+      target.textContent = 'Could not load hiring posts. Try opening this view again.';
     }
   }
 

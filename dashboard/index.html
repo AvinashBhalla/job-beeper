@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/dashboard/styles.css?v=stable_sync">
+  <link rel="stylesheet" href="/dashboard/styles.css?v=hiring_posts">
 </head>
 
 <body>
@@ -85,6 +85,10 @@
             <svg class="icon icon-sm" viewBox="0 0 24 24"><rect width="20" height="14" x="2" y="7" rx="2" ry="2"></rect><path d="M16 21V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16"></path></svg>
             <span>Jobs Feed</span>
             <span class="nav-counter" id="jobsNavCount">0</span>
+          </a>
+          <a class="nav-link-item" href="#hiring-posts" data-section="hiringPostsSection">
+            <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M20 14a2 2 0 0 1-2 2H8l-4 4V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2zM8 9h8m-8 3h5"></path></svg>
+            <span>Hiring Posts</span>
           </a>
           <a class="nav-link-item" href="#applied" data-section="appliedSection" id="navApplied">
             <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path><polyline points="22 4 12 14.01 9 11.01"></polyline></svg>
@@ -384,6 +388,12 @@
         <!-- ===================================================================
              2. APPLIED JOBS SECTION
              =================================================================== -->
+        <section id="hiringPostsSection" class="workspace-page" aria-label="Hiring Posts">
+          <div class="view-content-wrapper">
+            <div id="hiringPostsList" class="hiring-posts-list" aria-live="polite">Loading hiring posts…</div>
+          </div>
+        </section>
+
         <section id="appliedSection" class="workspace-page" aria-label="Applied Workspace">
           <div class="view-content-wrapper">
             <div class="view-headline-row">
@@ -901,6 +911,10 @@
       <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path><polyline points="22 4 12 14.01 9 11.01"></polyline></svg>
       <span>Applied</span>
     </a>
+    <a href="#hiring-posts" class="mobile-tab-btn" data-section="hiringPostsSection">
+      <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M20 14a2 2 0 0 1-2 2H8l-4 4V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2zM8 9h8m-8 3h5"></path></svg>
+      <span>Hiring Posts</span>
+    </a>
     <a href="#sources" class="mobile-tab-btn admin-only-navigation" data-section="sourcesSection" hidden>
       <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"></path></svg>
       <span>Coverage</span>
@@ -919,7 +933,7 @@
   <div class="toast-notifications-host" id="toastContainer" aria-live="polite"></div>
 
   <script src="/dashboard/auth.js?v=auth_v3"></script>
-  <script src="/dashboard/app.js?v=remote_india_boards"></script>
+  <script src="/dashboard/app.js?v=hiring_posts"></script>
 </body>
 
 </html>
