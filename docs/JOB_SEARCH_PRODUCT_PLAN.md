@@ -154,6 +154,8 @@ Expand through employer blogs, newsletters, RSS and permitted search results. Va
 
 Keep original titles and locations. Treat remote eligibility, work authorization, and workplace location as separate fields. Compare unique jobs, direct apply links, closure handling, and discovery latency before expanding the next country cohort.
 
+On 24 November 2026, Platsbanken went live in development at a ten-minute cadence. The first scheduled poll stored 100 jobs with descriptions in one request, with zero rate limits and zero sends from the first snapshot. The isolated repeat poll inserted zero duplicates. The youngest job in the first scheduled snapshot was 529 seconds old. Measure lag on jobs first seen after the baseline before changing cadence.
+
 #### Requested provider status
 
 - **LinkedIn Jobs** is active in production with recurring rate limits. Preserve persisted cooldowns. Public hiring posts need separate permissions and intake.
