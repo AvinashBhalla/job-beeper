@@ -156,6 +156,23 @@ Use the existing public job-posting verifier when a post links to an employer va
 
 Expand through employer blogs, newsletters, RSS and permitted search results. Validate the original source before promoting a search result to a job. Keep member-authorized email leads private to the recipient. LinkedIn's Posts API has restricted member permissions and organization role requirements. Reddit requires permission for commercial data use. Start with authorized access or user-shared links on those platforms. [LinkedIn Posts API](https://learn.microsoft.com/en-ca/linkedin/marketing/community-management/shares/posts-api?view=li-lms-2025-07) · [Reddit data access](https://support.reddithelp.com/hc/en-us/articles/14945211791892-Developer-Platform-Accessing-Reddit-Data)
 
+1. **Collect incrementally.** Resolve the latest exact `Who is hiring?` thread from the official `whoishiring` account. Persist observed direct-reply IDs and revisit a bounded recent batch for edits and removals. Add supported employer RSS feeds and user-submitted post links after the pilot. Scope the worker to allowlisted sources and keep its request budget separate from job polling.
+2. **Verify the opening.** Require an identifiable employer and specific role, and capture location and whether India is eligible only where stated. Keep post time separate from any employer posting time. For apply links, use the existing public posting verifier, match employer and role, and attach the post to an existing canonical job when applicable. Keep independent leads visible with their original link and a short excerpt. Exclude replies seeking work, vague announcements, expired openings and duplicates.
+3. **Launch without lead alerts.** Show verified jobs through the current feed and pending leads in Hiring Posts. Test edited and deleted posts, multi-role posts, bad links and changed geography. Measure unique live India-eligible jobs added, verification precision and post-to-discovery lag. Consider alerts for verified openings after review. [HN API](https://github.com/HackerNews/API) · [Who is hiring account](https://news.ycombinator.com/submitted?id=whoishiring)
+
+#### India-relevant job board expansion
+
+| Source | Status and next step |
+| --- | --- |
+| We Work Remotely | Use its official public RSS with source attribution and the original link. Import jobs with explicit India evidence, and skip feed entries already past their stated expiry. Reconcile closures for stored listings before production. [RSS usage](https://weworkremotely.com/remote-job-rss-feed) |
+| Jobicy | Poll its official public APAC feed with one page of up to 50 records. Keep the source link and require India or corroborated regional eligibility. The API exposes listings three hours after publication, so it belongs outside the two-minute coverage target. [Jobicy API](https://jobicy.com/jobs-rss-feed) |
+| Himalayas | The India country filter returned 20 jobs in one page, including a title explicitly restricted to the US. Require posted eligibility evidence, preserve its exact application URL and attribution, and build expiry and early-closure handling for a web-first integration. [Himalayas API](https://himalayas.app/docs/remote-jobs-api) · [Terms](https://himalayas.app/terms) |
+| Remote OK | Its public JSON API permits attributed aggregation with a follow link to each original posting. Apply the same India eligibility checks before enabling it. [Remote OK API guidance](https://www.remoteok.com/faq) |
+| Indeed India, Hirist, Wellfound, HiringCafe and Uplers | Seek approved shared feeds. Preserve the private saved-search path where supported. Uplers has an India-focused talent network with member access. Its in-house openings are a separate employer source. [Indeed](https://docs.indeed.com/indeed-plus/publisher-js-plugin) · [Hirist](https://www.hirist.tech/terms) · [Wellfound](https://help.wellfound.com/article/782-saved-searches) · [HiringCafe](https://hiringcafe.com/terms-and-conditions) · [Uplers](https://www.uplers.com/talent/faqs/) |
+| Remotive and Jobspresso | Remotive's public API delays jobs by 24 hours and restricts hiding listings behind sign-up. Check its licensed option for use in the signed-in feed. Jobspresso's site license limits use to personal viewing. [Remotive API](https://github.com/remotive-com/remote-jobs-api) · [Jobspresso terms](https://jobspresso.co/terms-and-conditions/) |
+| Working Nomads, JustRemote, SkipTheDrive, Remote4Me and NoDesk | Check documented feed access, India-eligible yield, permitted reuse, and closure signals before scheduling intake. |
+| Foundit, Shine, TimesJobs, Internshala, Startup.jobs and niche boards from the screenshots | Check partner and public feeds, prioritizing unique India jobs over volume. Use portfolio sites from Peak XV, Accel, Blume, Lightspeed and Nexus to identify employers, then verify their original ATS feeds. [Accel portfolio jobs](https://jobs.accel.com/jobs) |
+
 #### International coverage
 
 | Priority | Source | Pilot |
@@ -175,7 +192,7 @@ On 24 November 2026, Platsbanken went live in development at a ten-minute cadenc
 - **Indeed** needs an authorized intake path. The publisher plugin requires partner access and displays job search in the browser. For shared ingestion, pursue an approved feed. Member-authorized email alerts can support a private pilot once a real sample is available. [Indeed publisher documentation](https://docs.indeed.com/indeed-plus/publisher-js-plugin)
 - **Hirist** needs an approved feed or written permission for shared ingestion. Its public index shows jobs, but the VM received HTTP 403 and the terms restrict content reuse and deep linking without consent. Ask Info Edge about job IDs, timestamps, JD and experience fields, apply links, closed postings, and permitted alert delivery. [Hirist terms](https://www.hirist.tech/terms) · [Hirist contact](https://www.hirist.tech/contact?pref=sp)
 - **Wellfound** offers daily or weekly saved-search emails. Use a member-authorized example for a private pilot or obtain an approved feed for shared coverage. [Wellfound saved searches](https://help.wellfound.com/article/782-saved-searches)
-- **Himalayas** is the first new connector in this expansion. The API probe is complete and integration is pending.
+- **Himalayas** has a verified public API. See the India-relevant expansion table for the integration requirements.
 
 #### Production hold and Instahyre detail coverage
 

@@ -27,6 +27,8 @@ LABELS = {
     "freshteam": "Freshteam",
     "cutshort": "Cutshort",
     "platsbanken": "Platsbanken",
+    "weworkremotely": "We Work Remotely",
+    "jobicy": "Jobicy",
     "hrsmart": "HRsmart",
     "ukg": "UKG Pro / UltiPro",
     "phenom": "Phenom People",
@@ -37,7 +39,7 @@ LABELS = {
     "eightfold": "Eightfold AI",
     "jibe": "Jibe (iCIMS)",
 }
-BOARDS_WITH_DESCRIPTIONS = frozenset({"teamtailor", "cutshort", "platsbanken", "jibe"})
+BOARDS_WITH_DESCRIPTIONS = frozenset({"teamtailor", "cutshort", "platsbanken", "jibe", "weworkremotely", "jobicy"})
 PLATSBANKEN_API = "https://jobsearch.api.jobtechdev.se/search"
 PHENOM_PATHS = {
     "www.careers.philips.com": "/global/en",
@@ -153,6 +155,10 @@ def detect(value: str) -> Board | None:
             return Board("cutshort", match[1], origin + path, host)
     if host == "arbetsformedlingen.se" and path == "/platsbanken":
         return Board("platsbanken", "data-it", origin + path, "jobsearch.api.jobtechdev.se")
+    if host == "weworkremotely.com" and path == "/remote-jobs.rss":
+        return Board("weworkremotely", "india", origin + path, host)
+    if host == "jobicy.com" and path == "/api/jobs":
+        return Board("jobicy", "india", origin + path, host)
     if re.fullmatch(rf"{HOST_LABEL}(?:\.hua)?\.hrsmart\.com", host) and re.fullmatch(
         r"/hr/ats/(?:JobSearch/(?:index|search)|Posting/view/\d+)", path,
     ):
@@ -246,6 +252,41 @@ def _location(*parts: str) -> str:
     return ", ".join(dict.fromkeys(part for part in parts if part))
 
 
+def _india_remote_location(title: str, description: str, region: str) -> str:
+    """Require job-level evidence when a feed supplies only broad eligibility."""
+    region = region.strip().casefold()
+    regions = re.split(r"\s*,\s*", region)
+    india = bool({"india", "india only", "in"}.intersection(regions))
+    worldwide = region in {"anywhere", "anywhere in the world", "worldwide"}
+    if region and not (india or worldwide or "apac" in regions or region == "asia only"):
+        return ""
+    # Bound the search to sentences/lines so general mentions of a country in
+    # an employer bio or description of the team do not establish eligibility.
+    text = _description(description).casefold()
+    text = re.sub(r"(?m)^headquarters:[ \t]*(?:\n[ \t]*)?[^\n]+", "", text)
+    if re.search(r"\b(?:except|exclud(?:e[sd]?|ing))\s+india\b|\bexcept in locations\b", text):
+        return ""
+    if re.search(r"\b(?:u\.?s\.?a?\.?|europe|uk|canada)\s*(?:[-–]\s*)?(?:only|based)\b", title, re.I):
+        return ""
+    if india or re.search(
+        r"\bremote\s*[-–—,]\s*india\b|\b(?:remote\s+role\s+in|must be performed from within)\s+india\b",
+        text + "\n" + title.casefold(),
+    ):
+        return "Remote, India"
+    if re.search(r"\b(?:we are only considering|only consider|must be based in|only open to)\b", text):
+        return ""
+    if "apac" in regions and re.search(
+        r"\bremote(?:\s+role)?\s+in\s+(?:the\s+)?apac\b|\brequired location in apac time zones\b", text,
+    ):
+        return "Remote, APAC (India eligible)"
+    if worldwide and re.search(
+        r"\bremote\s*[-–—,]?\s+worldwide\b|\blocation:\s*worldwide\b|\bwe hire globally\b",
+        text + "\n" + title.casefold(),
+    ):
+        return "Remote, Worldwide (India eligible)"
+    return ""
+
+
 def _posting_link(value: str, board: Board, path_pattern: str) -> tuple[str, str] | None:
     try:
         url = urlsplit(urljoin(board.url, value))
@@ -298,6 +339,67 @@ def _teamtailor(board: Board, get, *, probe: bool) -> list[Posting]:
             postings.append(Posting(job_id, title, link[1], locations, _description(item.findtext("description")), timestamp, precision, details))
         if len(items) < page_size:
             break
+    return postings
+
+
+def _weworkremotely(board: Board, get) -> list[Posting]:
+    body = _read(get, board.url, "application/rss+xml")
+    root = ET.fromstring(body, parser=ET.XMLParser(target=_PublicFeedTree()))
+    channel = root.find("channel") if root.tag == "rss" else None
+    if channel is None:
+        raise ValueError("We Work Remotely did not return an RSS channel.")
+    postings = []
+    checked_at = datetime.now(timezone.utc)
+    for item in channel.findall("item"):
+        link = _posting_link(item.findtext("link", ""), board, r"/remote-jobs/([a-z0-9-]{1,260})")
+        company, _, title = item.findtext("title", "").partition(": ")
+        description = item.findtext("description", "").strip()
+        if not link or not company.strip() or not title.strip() or not description:
+            continue
+        expires, _ = _publication(item.findtext("expires_at", ""), rss=True)
+        if expires and expires <= checked_at:
+            continue
+        region = item.findtext("country", "").strip() or item.findtext("region", "").strip()
+        location = _india_remote_location(title, description, region)
+        if not location:
+            continue
+        published, precision = _publication(item.findtext("pubDate", ""), rss=True)
+        postings.append(Posting(
+            link[0], title.strip(), link[1], [location], description, published, precision,
+            details={"workplace_type": "remote", "employment_type": item.findtext("type", "").strip(),
+                     "source_region": region},
+            company=company.strip(), description_format="html",
+        ))
+    return postings
+
+
+def _jobicy(board: Board, get, *, probe: bool) -> list[Posting]:
+    payload = json.loads(_read(get, board.url, "application/json", params={
+        "geo": "apac", "count": 20 if probe else 50,
+    }))
+    rows = payload.get("jobs") if isinstance(payload, dict) and payload.get("success") is not False else None
+    if not isinstance(rows, list):
+        raise ValueError("Jobicy did not return its jobs list.")
+    postings = []
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        link = _posting_link(_text(item.get("url")), board, r"/jobs/(\d{1,18})-[a-z0-9-]{1,240}")
+        title, company = _text(item.get("jobTitle")), _text(item.get("companyName"))
+        description, region = _text(item.get("jobDescription")), _text(item.get("jobGeo"))
+        if not link or not title or not company or not description:
+            continue
+        location = _india_remote_location(title, description, region)
+        if not location:
+            continue
+        published, precision = _publication(_text(item.get("pubDate")))
+        types = item.get("jobType")
+        employment_type = ", ".join(filter(None, map(_text, types))) if isinstance(types, list) else _text(types)
+        postings.append(Posting(
+            link[0], title, link[1], [location], description, published, precision,
+            details={"workplace_type": "remote", "employment_type": employment_type, "source_region": region},
+            company=company, description_format="html",
+        ))
     return postings
 
 
@@ -1157,6 +1259,10 @@ def list_jobs(board: Board, get, *, probe: bool = False) -> list[Posting]:
         jobs = _cutshort(board, get)
     elif board.source == "platsbanken":
         jobs = _platsbanken(get, probe=probe)
+    elif board.source == "weworkremotely":
+        jobs = _weworkremotely(board, get)
+    elif board.source == "jobicy":
+        jobs = _jobicy(board, get, probe=probe)
     elif board.source == "hrsmart":
         jobs = _hrsmart(board, get)
     elif board.source == "ukg":

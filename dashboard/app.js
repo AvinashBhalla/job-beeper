@@ -1629,6 +1629,7 @@
     rippling: 'Rippling ATS', oraclecloud: 'Oracle Cloud Recruiting', avature: 'Avature',
     ycombinator: 'Y Combinator', icims: 'iCIMS',
     freshteam: 'Freshteam', cutshort: 'Cutshort', platsbanken: 'Platsbanken',
+    weworkremotely: 'We Work Remotely', jobicy: 'Jobicy',
     hrsmart: 'HRsmart', ukg: 'UKG Pro / UltiPro', phenom: 'Phenom People', zoho: 'Zoho Recruit',
     taleo: 'Oracle Taleo', successfactors: 'SAP SuccessFactors', peoplestrong: 'PeopleStrong',
     eightfold: 'Eightfold AI', jibe: 'Jibe (iCIMS)',

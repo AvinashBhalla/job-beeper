@@ -25,6 +25,50 @@ PUBLIC_DNS_RESULT = [(None, None, None, None, ("1.1.1.1", 443))]
 
 
 class PublicJobBoardTests(unittest.TestCase):
+    def test_india_remote_sources_skip_conflicting_or_unsubstantiated_location_claims(self):
+        cases = [
+            ("Engineer (U.S. Based)", "We hire globally.", "Worldwide", ""),
+            ("Engineer", "<p><strong>Headquarters:</strong> Remote - India</p>", "Anywhere", ""),
+            ("Engineer", "The role must be performed from within India.", "Anywhere", "Remote, India"),
+            ("Engineer", "This is a remote role in APAC.", "APAC", "Remote, APAC (India eligible)"),
+            ("Engineer", "Remote in APAC, excluding India.", "APAC", ""),
+            ("Engineer", "We hire globally. You must be based in Canada.", "Anywhere", ""),
+        ]
+        for title, description, region, expected in cases:
+            with self.subTest(title=title, description=description):
+                self.assertEqual(public_job_boards._india_remote_location(title, description, region), expected)
+
+    def test_india_remote_feeds_use_source_links_and_format_descriptions(self):
+        wwr_url = "https://weworkremotely.com/remote-jobs/oportun-manager"
+        jobicy_url = "https://jobicy.com/jobs/1234-engineer"
+        rss = f"""<rss><channel><item><title>Oportun: Manager</title><link>{wwr_url}</link>
+        <region>Anywhere in the World</region><type>Full-Time</type>
+        <description><![CDATA[<p>Remote – India</p><ul><li>5+ years of experience.</li></ul>]]></description>
+        <pubDate>Mon, 23 Nov 2026 10:00:00 +0000</pubDate></item></channel></rss>"""
+        jobicy = {"success": True, "jobs": [{
+            "url": jobicy_url, "jobTitle": "Engineer", "companyName": "Example",
+            "jobGeo": "APAC", "jobType": ["full-time"], "pubDate": "2026-11-23T10:00:00Z",
+            "jobDescription": "<p>This is a remote role in APAC.</p><ul><li>5+ years of experience.</li></ul>",
+        }]}
+        for source, feed_url, payload, apply_url in [
+            ("weworkremotely", "https://weworkremotely.com/remote-jobs.rss", rss, wwr_url),
+            ("jobicy", "https://jobicy.com/api/jobs", jobicy, jobicy_url),
+        ]:
+            with self.subTest(source=source):
+                config = radar.validate_config({
+                    **radar._default_config(), "source_enabled": {source: True},
+                    f"{source}_boards": [{"careers_url": feed_url, "company": source}],
+                })
+                with patch.object(radar, "_tracked_source_get", return_value=response(payload)) as get:
+                    job, = radar.COLLECTORS[source](config)
+                get.assert_called_once()
+                self.assertEqual(job["url"], apply_url)
+                self.assertEqual(job["description_format"], "markdown")
+                self.assertIn("- 5+ years of experience.", job["description"])
+                self.assertEqual(radar.extract_jd_experience(job["description"]), (5, None))
+                self.assertTrue(radar.location_allowed(job["location"], {"locations": ["Remote, India"], "remote_only": True}))
+                self.assertIn(source, radar.INITIAL_SNAPSHOT_BASELINE_SOURCES)
+
     def test_platsbanken_scheduled_feed_keeps_full_requirements_and_direct_apply(self):
         url = "https://arbetsformedlingen.se/platsbanken"
         config = radar._default_config()
