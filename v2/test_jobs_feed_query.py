@@ -15,9 +15,11 @@ class JobsFeedQueryTests(TestCase):
         self.addCleanup(temp_dir.cleanup)
         self.addCleanup(gc.collect)  # Release legacy SQLite handles before Windows cleanup.
         db_path = Path(temp_dir.name) / "feed.sqlite"
-        self.enterContext(patch.multiple(
+        database = patch.multiple(
             radar, DB_PATH=db_path, RUNTIME_CONFIG_PATH=db_path.with_name("config.json")
-        ))
+        )
+        database.start()
+        self.addCleanup(database.stop)
         radar.init_db()
         self.member = auth.create_user(db_path, "member@example.com", "member-password-long")
         recent = radar.iso(radar.now() - timedelta(hours=1))
