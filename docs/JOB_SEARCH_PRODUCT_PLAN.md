@@ -177,6 +177,8 @@ The development scanner reads the monthly thread through the HN search index wit
 
 Development build `82d2226` enabled We Work Remotely every 30 minutes and Jobicy hourly. Both first scheduled polls succeeded with one request each. They stored one and seven jobs respectively, all with formatted descriptions, with zero rate limits and zero queued or sent baseline alerts. All 77 focused Linux tests passed. Remote OK returned 100 entries in the checked sample, with zero passing the same conservative India eligibility checks. The integrated browser was unavailable during verification.
 
+Sarvam and Meraki Labs passed the public Ashby feed check with 39 and seven India listings respectively, all with descriptions. The Himalayas reader now preserves the required application URL, filters to explicit India availability, and can check a listing for early closure. Two live India-only pages returned 40 candidates. The reader stays outside the scheduler until the dashboard can enforce expiry and closure and keep those listings web-only. [Sarvam jobs](https://jobs.ashbyhq.com/sarvam) · [Meraki Labs jobs](https://jobs.ashbyhq.com/Meraki-Labs) · [Himalayas API](https://himalayas.app/docs/remote-jobs-api)
+
 #### International coverage
 
 | Priority | Source | Pilot |
