@@ -7462,7 +7462,7 @@ def public_job_board_collect(source: str, config: dict[str, Any]) -> list[dict[s
             jobs.append(normalize_job(
                 source, source_id, posting.company or entry["company"], posting.title,
                 " / ".join(posting.locations), posting.url, posting.published_at, posting.precision,
-                posting.description, source_details={
+                posting.description, description_format=posting.description_format, source_details={
                     **posting.details,
                     "board_key": board.key, "board_registry_id": entry.get("registry_id"),
                 },

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qs, unquote, urljoin, urlsplit
+from zoneinfo import ZoneInfo
 
 import requests
 from bs4 import BeautifulSoup
@@ -25,6 +26,7 @@ LABELS = {
     "icims": "iCIMS",
     "freshteam": "Freshteam",
     "cutshort": "Cutshort",
+    "platsbanken": "Platsbanken",
     "hrsmart": "HRsmart",
     "ukg": "UKG Pro / UltiPro",
     "phenom": "Phenom People",
@@ -35,7 +37,8 @@ LABELS = {
     "eightfold": "Eightfold AI",
     "jibe": "Jibe (iCIMS)",
 }
-BOARDS_WITH_DESCRIPTIONS = frozenset({"teamtailor", "cutshort", "jibe"})
+BOARDS_WITH_DESCRIPTIONS = frozenset({"teamtailor", "cutshort", "platsbanken", "jibe"})
+PLATSBANKEN_API = "https://jobsearch.api.jobtechdev.se/search"
 PHENOM_PATHS = {
     "www.careers.philips.com": "/global/en",
     "jobs.cvshealth.com": "/us/en",
@@ -86,6 +89,7 @@ class Posting:
     precision: str = "unknown"
     details: dict = field(default_factory=dict)
     company: str = ""
+    description_format: str = "plain"
 
 
 def detect(value: str) -> Board | None:
@@ -147,6 +151,8 @@ def detect(value: str) -> Board | None:
         match = re.fullmatch(r"/jobs/([a-z0-9-]{1,100})", path)
         if match:
             return Board("cutshort", match[1], origin + path, host)
+    if host == "arbetsformedlingen.se" and path == "/platsbanken":
+        return Board("platsbanken", "data-it", origin + path, "jobsearch.api.jobtechdev.se")
     if re.fullmatch(rf"{HOST_LABEL}(?:\.hua)?\.hrsmart\.com", host) and re.fullmatch(
         r"/hr/ats/(?:JobSearch/(?:index|search)|Posting/view/\d+)", path,
     ):
@@ -608,6 +614,69 @@ def _cutshort(board: Board, get) -> list[Posting]:
         places = list(filter(None, map(_text, locations))) if isinstance(locations, list) else []
         postings.append(Posting(job_id, title, link[1], places, _description(item.get("sanitizedComment")),
                                 details=details, company=company))
+    return postings
+
+
+def _platsbanken_date(value: str) -> datetime | None:
+    try:
+        stamp = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if stamp.utcoffset() is None:
+        stamp = stamp.replace(tzinfo=ZoneInfo("Europe/Stockholm"))
+    return stamp.astimezone(timezone.utc)
+
+
+def _platsbanken(get, *, probe: bool) -> list[Posting]:
+    payload = json.loads(_read(get, PLATSBANKEN_API, "application/json", params={
+        "occupation-field": "apaJ_2ja_LuF",  # Platsbanken's Data/IT occupation field.
+        "limit": 5 if probe else 100,
+        "sort": "pubdate-desc",
+    }))
+    rows = payload.get("hits") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError("Platsbanken returned no jobs list.")
+    postings = []
+    checked_at = datetime.now(timezone.utc)
+    for item in rows:
+        if not isinstance(item, dict) or item.get("removed") or item.get("removed_date"):
+            continue
+        job_id = _text(item.get("id"))
+        title = _text(item.get("headline"))
+        company = _text((item.get("employer") or {}).get("name"))
+        if not re.fullmatch(r"[0-9]{1,18}", job_id) or not title or not company:
+            continue
+        deadline = _platsbanken_date(_text(item.get("application_deadline")))
+        if deadline and deadline <= checked_at:
+            continue
+        listing_url = f"https://arbetsformedlingen.se/platsbanken/annonser/{job_id}"
+        apply_url = _text((item.get("application_details") or {}).get("url"))
+        try:
+            parsed = urlsplit(apply_url)
+            if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+                    or parsed.password is not None or parsed.port not in (None, 443)):
+                apply_url = listing_url
+        except ValueError:
+            apply_url = listing_url
+        address = item.get("workplace_address") or {}
+        country = _text(address.get("country"))
+        location = _location(_text(address.get("city") or address.get("municipality")),
+                             "Sweden" if country == "Sverige" else country)
+        description = item.get("description") or {}
+        formatted = _text(description.get("text_formatted"))
+        published = _platsbanken_date(_text(item.get("publication_date")))
+        skills = (item.get("must_have") or {}).get("skills") or []
+        postings.append(Posting(
+            job_id, title, apply_url, [location] if location else [],
+            formatted or _text(description.get("text")), published, "minute" if published else "unknown",
+            details={
+                "listing_url": listing_url,
+                "application_deadline": deadline.isoformat() if deadline else "",
+                "employment_type": _text((item.get("employment_type") or {}).get("label")),
+                "key_skills": [skill["label"] for skill in skills if skill.get("label")],
+            },
+            company=company, description_format="html" if formatted else "plain",
+        ))
     return postings
 
 
@@ -1086,6 +1155,8 @@ def list_jobs(board: Board, get, *, probe: bool = False) -> list[Posting]:
         jobs = _freshteam(board, get)
     elif board.source == "cutshort":
         jobs = _cutshort(board, get)
+    elif board.source == "platsbanken":
+        jobs = _platsbanken(get, probe=probe)
     elif board.source == "hrsmart":
         jobs = _hrsmart(board, get)
     elif board.source == "ukg":

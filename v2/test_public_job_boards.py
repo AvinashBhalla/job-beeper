@@ -25,6 +25,38 @@ PUBLIC_DNS_RESULT = [(None, None, None, None, ("1.1.1.1", 443))]
 
 
 class PublicJobBoardTests(unittest.TestCase):
+    def test_platsbanken_scheduled_feed_keeps_full_requirements_and_direct_apply(self):
+        url = "https://arbetsformedlingen.se/platsbanken"
+        config = radar._default_config()
+        config["source_enabled"] = {"platsbanken": True}
+        config["platsbanken_boards"] = [{"careers_url": url, "company": "Platsbanken"}]
+        config = radar.validate_config(config)
+        self.assertEqual(board_scheduler.configured_boards(config)[0]["host_key"], "jobsearch.api.jobtechdev.se")
+        listing = {
+            "id": "31702286", "headline": "Data Engineer", "employer": {"name": "Example AB"},
+            "application_details": {"url": "https://example.org/apply?id=1"},
+            "publication_date": "2025-07-01T13:45:17",
+            "workplace_address": {"city": "Stockholm", "country": "Sverige"},
+            "description": {"text_formatted": "<p>Requirements</p><ul><li>3+ years of SQL experience.</li></ul>"},
+            "must_have": {"skills": [{"label": "SQL"}]},
+        }
+        invalid_apply = {**listing, "id": "31702287", "application_details": {"url": "javascript:alert(1)"}}
+        closed = {**listing, "id": "31702288", "removed": True}
+        expired = {**listing, "id": "31702289", "application_deadline": "2025-07-01T23:59:59"}
+        with patch.object(radar, "_tracked_source_get", return_value=response({
+            "hits": [listing, listing, invalid_apply, closed, expired],
+        })) as get:
+            direct, fallback = radar.COLLECTORS["platsbanken"](config)
+        get.assert_called_once()
+        self.assertEqual(get.call_args.kwargs["params"]["limit"], 100)
+        self.assertEqual(direct["source_job_id"], "platsbanken:data-it:31702286")
+        self.assertEqual(direct["url"], "https://example.org/apply?id=1")
+        self.assertEqual(direct["source_posted_at"], "2025-07-01T11:45:17+00:00")
+        self.assertEqual(direct["location"], "Stockholm, Sweden")
+        self.assertIn("- 3+ years of SQL experience", direct["description"])
+        self.assertEqual(direct["source_details"]["key_skills"], ["SQL"])
+        self.assertEqual(fallback["url"], url + "/annonser/31702287")
+
     def test_teamtailor_uses_the_same_board_for_discovery_scheduler_and_collection(self):
         candidate = board_discovery.detect_ats_board("https://drdoctor.teamtailor.com/jobs/123-example?ref=public")
         self.assertEqual(candidate["board_url"], "https://drdoctor.teamtailor.com/jobs")
