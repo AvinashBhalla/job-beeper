@@ -5100,7 +5100,9 @@ def instahyre_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
     return jobs
 
 
-GREENHOUSE_SNAPSHOT_CACHE_BYTES = 32 * 1024 * 1024
+# The active development boards already hold about 31 MiB of description
+# strings alone. Leave room for their metadata without growing unbounded.
+GREENHOUSE_SNAPSHOT_CACHE_BYTES = 48 * 1024 * 1024
 _greenhouse_snapshots: OrderedDict[tuple, tuple[str, list[dict[str, Any]], int]] = OrderedDict()
 _greenhouse_snapshot_lock = threading.Lock()
 

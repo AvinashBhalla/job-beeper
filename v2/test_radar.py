@@ -1893,7 +1893,7 @@ class MatcherTests(unittest.TestCase):
             item, {**item, "id": 456, "absolute_url": "https://boards.greenhouse.io/conditional/jobs/456"},
         ]}
         with (
-            TemporaryDirectory() as directory,
+            TemporaryDirectory(ignore_cleanup_errors=True) as directory,
             patch.object(radar, "source_state", {}),
             patch.dict(radar._greenhouse_snapshots, clear=True),
             patch.object(radar, "DB_PATH", Path(directory) / "jobs.db"),
