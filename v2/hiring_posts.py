@@ -24,6 +24,7 @@ ROLE = re.compile(r"\b(?:engineer|developer|architect|designer|scientist|manager
 HIRING = re.compile(r"\b(?:hir(?:e|ing)|apply|opening[s]?|open roles?|looking for|join (?:us|our)|grow our team)\b", re.I)
 JOB_SEEKER = re.compile(r"\b(?:i am|i['’]m) (?:a |an )?(?:software engineer|developer|looking for work|seeking|available for hire)\b|\b(?:willing to relocate|who['’]s hiring|seeking (?:a |an )?(?:job|role)|for hire)\b", re.I)
 FOREIGN_ONLY = re.compile(r"\b(?:(?:us|u\.s\.|usa|united states|uk|united kingdom|canada|europe)\W{0,3}(?:only|based)\b|(?:except|excluding|outside)\s+india\b)", re.I)
+CLOSED = re.compile(r"\b(?:no longer hiring|(?:the |this )?(?:position|role|opening) (?:has been filled|is filled|is closed)|applications are closed)\b", re.I)
 
 
 def init_db(conn):
@@ -63,7 +64,7 @@ def _lead(item: dict, thread_id: int) -> dict | None:
     for node in soup.select("script, style, template"):
         node.decompose()
     text = " ".join(soup.get_text(" ", strip=True).split())
-    if JOB_SEEKER.search(text) or FOREIGN_ONLY.search(text) or not HIRING.search(text):
+    if JOB_SEEKER.search(text) or FOREIGN_ONLY.search(text) or CLOSED.search(text) or not HIRING.search(text):
         return None
 
     headline_html = re.split(r"<p\b|<br\b", raw, maxsplit=1, flags=re.I)[0]

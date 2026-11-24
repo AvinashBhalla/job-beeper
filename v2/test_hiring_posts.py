@@ -45,7 +45,8 @@ class HiringPostsTests(unittest.TestCase):
                     hiring_posts.scan(radar.DB_PATH)
             self.assertEqual(len(hiring_posts.recent(radar.DB_PATH)), 2)
             updated = {**unlinked, "text": "Example | Junior Engineer | Remote, India<p>We are hiring. Apply in the post."}
-            with patch.object(hiring_posts, "_get_json", side_effect=[search, {**thread, "children": [updated]}]):
+            closed = {**direct, "text": direct["text"] + "<p>Edit: this position has been filled."}
+            with patch.object(hiring_posts, "_get_json", side_effect=[search, {**thread, "children": [updated, closed]}]):
                 self.assertEqual(hiring_posts.scan(radar.DB_PATH), 1)
             self.assertEqual([post["title"] for post in hiring_posts.recent(radar.DB_PATH)], ["Junior Engineer"])
 
