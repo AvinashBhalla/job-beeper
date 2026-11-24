@@ -10835,8 +10835,7 @@ def jobs(
 ):
     preferences = user_preferences.get_user_preferences(DB_PATH, user["id"])
     browsing_without_preferences = not preferences["onboarding_complete"]
-    if not browsing_without_preferences:
-        ensure_user_job_evaluations_initialized(user["id"], preferences)
+    is_admin = user["role"] == "admin"
     minutes = max(1, min(minutes, 10080))
     legacy_limit = max(1, min(limit, 500))
     paginated = page is not None or per_page is not None
@@ -10849,16 +10848,10 @@ def jobs(
         cutoff = "" if all_time else iso(now() - dt.timedelta(minutes=minutes))
 
     query = (search or q or "").strip()[:200]
-    escaped_query = (
-        query.replace("\\", "\\\\")
-        .replace("%", "\\%")
-        .replace("_", "\\_")
-    )
-    search_pattern = f"%{escaped_query.lower()}%"
     source_filter = (source or "").strip().casefold()[:64]
     min_score = max(0, min(int(min_score), 100))
     max_age_hours = None if max_age_hours is None else max(1, min(int(max_age_hours), 72))
-    status = (status or ("all" if user["role"] == "admin" or browsing_without_preferences else "matched")).strip().casefold()
+    status = (status or ("all" if is_admin or browsing_without_preferences else "matched")).strip().casefold()
     if browsing_without_preferences:
         # An empty preference set has no evaluations to match against. This
         # also protects users with a cached dashboard bundle that still sends
@@ -10866,7 +10859,7 @@ def jobs(
         status = "all"
     if status not in {"matched", "all", "unmatched"}:
         raise HTTPException(status_code=422, detail="status must be matched, all, or unmatched.")
-    if user["role"] != "admin" and status != "matched" and not browsing_without_preferences:
+    if not is_admin and status != "matched" and not browsing_without_preferences:
         raise HTTPException(status_code=403, detail="Users can only view their matched opportunities.")
     legacy_sort = sort if sort in {"newest", "match", "company"} else "newest"
     sort_by = sort_by or {
@@ -10880,66 +10873,97 @@ def jobs(
     age_cutoff = iso(now() - dt.timedelta(hours=max_age_hours)) if max_age_hours else None
     threshold = int(preferences.get("match_threshold", 55))
 
-    score_sql = "CASE WHEN ?='admin' AND j.source_owner_user_id IS NULL THEN COALESCE(ge.score, 0) ELSE COALESCE(e.score, 0) END"
-    match_sql = "CASE WHEN ?='admin' AND j.source_owner_user_id IS NULL THEN COALESCE(ge.match, 0) ELSE COALESCE(e.match, 0) END"
-    alertable_sql = "CASE WHEN ?='admin' AND j.source_owner_user_id IS NULL THEN COALESCE(ge.alertable, 0) ELSE COALESCE(e.alertable, 0) END"
-    where_sql = """
-        WHERE (?='all'
-          OR (?='matched' AND (CASE WHEN ?='admin' THEN COALESCE(ge.match, 0) ELSE COALESCE(e.match, 0) END)=1)
-          OR (?='unmatched' AND ?='admin' AND COALESCE(ge.match, 0)=0))
-          AND j.discovered_at >= ?
-          AND (? = '' OR LOWER(
+    if not browsing_without_preferences:
+        with connect_sqlite(DB_PATH) as conn:
+            initialized = conn.execute(
+                "SELECT 1 FROM user_job_evaluations WHERE user_id=? LIMIT 1", (user["id"],)
+            ).fetchone()
+        if initialized is None:
+            ensure_user_job_evaluations_initialized(user["id"], preferences)
+
+    score_sql = "COALESCE(e.score, 0)"
+    match_sql = "COALESCE(e.match, 0)"
+    alertable_sql = "COALESCE(e.alertable, 0)"
+    if is_admin:
+        score_sql = "CASE WHEN j.source_owner_user_id IS NULL THEN COALESCE(ge.score, 0) ELSE COALESCE(e.score, 0) END"
+        match_sql = "CASE WHEN j.source_owner_user_id IS NULL THEN COALESCE(ge.match, 0) ELSE COALESCE(e.match, 0) END"
+        alertable_sql = "CASE WHEN j.source_owner_user_id IS NULL THEN COALESCE(ge.alertable, 0) ELSE COALESCE(e.alertable, 0) END"
+    params = {"user_id": user["id"], "cutoff": cutoff, "is_admin": is_admin}
+    conditions = [
+        "j.discovered_at >= :cutoff",
+        "(j.source_owner_user_id IS NULL OR j.source_owner_user_id=:user_id)",
+    ]
+    if status == "matched":
+        conditions.append("ge.match=1" if is_admin else "e.match=1")
+    elif status == "unmatched":
+        conditions.append("COALESCE(ge.match, 0)=0")
+    if query:
+        escaped_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        params["search_pattern"] = f"%{escaped_query.lower()}%"
+        conditions.append("""
+            LOWER(
                 COALESCE(j.company, '') || ' ' ||
                 COALESCE(j.title, '') || ' ' ||
                 COALESCE(j.location, '') || ' ' ||
                 COALESCE(j.source, '') || ' ' ||
                 COALESCE(j.source_job_id, '') || ' ' ||
                 COALESCE(j.description, '') || ' ' ||
-                COALESCE(j.source_details_json, '{{}}') || ' ' ||
+                COALESCE(j.source_details_json, '{}') || ' ' ||
                 COALESCE(e.reasons_json, '') || ' ' ||
                 COALESCE(ge.reasons_json, '')
-              ) LIKE ? ESCAPE '\\')
-          AND (?='' OR LOWER(j.source)=?)
-          AND (?=0 OR (
-                {score_sql} >= ?
-                AND (? < ? OR {match_sql}=1)
-              ))
-          AND (? IS NULL OR julianday(COALESCE(j.source_posted_at, j.discovered_at)) >= julianday(?))
-          AND (?=0 OR {alertable_sql}=1)
-          AND (?=0 OR LOWER(COALESCE(j.location, '') || ' ' || COALESCE(j.description, '')) LIKE '%remote%')
-          AND (j.source_owner_user_id IS NULL OR j.source_owner_user_id=?)
-    """.format(score_sql=score_sql, match_sql=match_sql, alertable_sql=alertable_sql)
+            ) LIKE :search_pattern ESCAPE '\\'
+        """)
+    if source_filter:
+        params["source"] = source_filter
+        conditions.append("LOWER(j.source)=:source")
+    if min_score:
+        params["min_score"] = min_score
+        conditions.append(f"{score_sql} >= :min_score")
+        if min_score >= threshold:
+            conditions.append(f"{match_sql}=1")
+    if age_cutoff:
+        params["age_cutoff"] = age_cutoff
+        conditions.append("julianday(COALESCE(j.source_posted_at, j.discovered_at)) >= julianday(:age_cutoff)")
+    if alertable_only:
+        conditions.append(f"{alertable_sql}=1")
+    if remote_only:
+        conditions.append("LOWER(COALESCE(j.location, '') || ' ' || COALESCE(j.description, '')) LIKE '%remote%'")
 
-    base_params = (
-        user["id"], status, status, user["role"], status, user["role"],
-        cutoff, query, search_pattern,
-        source_filter, source_filter,
-        min_score, user["role"], min_score, min_score, threshold, user["role"],
-        age_cutoff, age_cutoff,
-        int(bool(alertable_only)), user["role"],
-        int(bool(remote_only)), int(user["id"]),
-    )
+    user_join = " LEFT JOIN user_job_evaluations e ON e.job_id=j.id AND e.user_id=:user_id"
+    admin_join = " LEFT JOIN job_evaluations ge ON ge.job_id=j.id"
+    evaluation_filters = bool(query or min_score or alertable_only)
+    needs_user_join = evaluation_filters or (not is_admin and status == "matched")
+    needs_admin_join = bool(query or (is_admin and (evaluation_filters or status != "all")))
+    where_sql = " WHERE " + " AND ".join(conditions)
+    count_from = " FROM jobs j"
+    if needs_user_join:
+        count_from += user_join
+    if needs_admin_join:
+        count_from += admin_join
+    page_from = count_from
+    if sort_by == "match_score":
+        if not needs_user_join:
+            page_from += user_join
+        if is_admin and not needs_admin_join:
+            page_from += admin_join
 
+    posted_sql = "COALESCE(j.source_posted_at, j.discovered_at)"
     order_expressions = {
-        "created_at": "COALESCE(j.source_posted_at, j.discovered_at)",
+        "created_at": posted_sql,
         "match_score": score_sql,
         "company": "j.company COLLATE NOCASE",
     }
-    order_sql = (
-        "ORDER BY " + order_expressions[sort_by] + " " + sort_order.upper()
-        + ", COALESCE(j.source_posted_at, j.discovered_at) DESC, j.id DESC"
-    )
-    order_params = (user["role"],) if sort_by == "match_score" else ()
+    order_sql = " ORDER BY " + order_expressions[sort_by] + " " + sort_order.upper()
+    if sort_by != "created_at":
+        order_sql += f", {posted_sql} DESC"
+    order_sql += ", j.id DESC"
 
-    count_params = (user["id"], *base_params[1:])
     with connect_sqlite(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
+        # Keep the count, page IDs and details on the same snapshot while ingestion writes.
+        conn.execute("BEGIN")
         total = int(conn.execute(
-            "SELECT COUNT(*) FROM jobs j "
-            "LEFT JOIN user_job_evaluations e ON e.job_id=j.id AND e.user_id=? "
-            "LEFT JOIN job_evaluations ge ON ge.job_id=j.id "
-            + where_sql,
-            count_params,
+            "SELECT COUNT(*)" + count_from + where_sql, params,
         ).fetchone()[0])
         page_count = (total + page_size - 1) // page_size if total else 0
         if paginated and page_count:
@@ -10949,37 +10973,48 @@ def jobs(
             page_number = 1
             offset = 0
 
-        rows = conn.execute(
-            """
-            SELECT
-                j.*,
-                e.match AS evaluation_match,
-                e.score AS evaluation_score,
-                e.reasons_json AS evaluation_reasons_json,
-                e.experience_min_years AS evaluation_experience_min_years,
-                e.experience_max_years AS evaluation_experience_max_years,
-                e.alertable AS evaluation_alertable,
-                e.alertability_reasons_json AS evaluation_alertability_reasons_json,
-                ge.alertable AS admin_evaluation_alertable,
-                ge.alertability_reasons_json AS admin_evaluation_alertability_reasons_json,
-                nl.status AS notification_status,
-                nl.decision_reason_json AS notification_decision_reasons_json,
-                nl.sent_at AS notification_sent_at,
-                nl.last_error AS notification_last_error,
-                nl.candidate_job_id AS notification_candidate_job_id
-            FROM jobs j
-            LEFT JOIN user_job_evaluations e
-              ON e.job_id=j.id AND e.user_id=?
-            LEFT JOIN job_evaluations ge ON ge.job_id=j.id
-            LEFT JOIN notification_ledger nl
-              ON nl.canonical_opportunity_id=j.canonical_opportunity_id
-             AND ?='admin'
-            """
-            + where_sql
-            + " " + order_sql
-            + " LIMIT ? OFFSET ?",
-            (user["id"], user["role"], *base_params[1:], *order_params, page_size, offset),
-        ).fetchall()
+        # Sort narrow rows, then read descriptions and notification data for the page.
+        page_ids = []
+        if total:
+            page_ids = [
+                row[0] for row in conn.execute(
+                    "SELECT j.id" + page_from + where_sql + order_sql + " LIMIT :limit OFFSET :offset",
+                    {**params, "limit": page_size, "offset": offset},
+                )
+            ]
+        rows = {}
+        if page_ids:
+            placeholders = ",".join("?" for _ in page_ids)
+            details = conn.execute(
+                f"""
+                SELECT
+                    j.*,
+                    e.match AS evaluation_match,
+                    e.score AS evaluation_score,
+                    e.reasons_json AS evaluation_reasons_json,
+                    e.experience_min_years AS evaluation_experience_min_years,
+                    e.experience_max_years AS evaluation_experience_max_years,
+                    e.alertable AS evaluation_alertable,
+                    e.alertability_reasons_json AS evaluation_alertability_reasons_json,
+                    ge.alertable AS admin_evaluation_alertable,
+                    ge.alertability_reasons_json AS admin_evaluation_alertability_reasons_json,
+                    nl.status AS notification_status,
+                    nl.decision_reason_json AS notification_decision_reasons_json,
+                    nl.sent_at AS notification_sent_at,
+                    nl.last_error AS notification_last_error,
+                    nl.candidate_job_id AS notification_candidate_job_id
+                FROM jobs j
+                LEFT JOIN user_job_evaluations e
+                  ON e.job_id=j.id AND e.user_id=?
+                LEFT JOIN job_evaluations ge ON ge.job_id=j.id
+                LEFT JOIN notification_ledger nl
+                  ON nl.canonical_opportunity_id=j.canonical_opportunity_id
+                 AND ?
+                WHERE j.id IN ({placeholders})
+                """,
+                (user["id"], is_admin, *page_ids),
+            )
+            rows = {row["id"]: row for row in details}
 
     def parse_json_list(value: Any) -> list[Any]:
         try:
@@ -10989,8 +11024,8 @@ def jobs(
         return parsed if isinstance(parsed, list) else []
 
     result = []
-    for row in rows:
-        item = dict(row)
+    for job_id in page_ids:
+        item = dict(rows[job_id])
         _serialize_job_description(item)
         item.pop("source_details_json", None)
         item["likely_match"] = bool(item.pop("evaluation_match", 0) or 0)

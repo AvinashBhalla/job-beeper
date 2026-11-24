@@ -224,7 +224,6 @@ const { createClient, resolveApiBase } = require('./dashboard/auth.js');
             "page: String(state.feedPage)",
             "per_page: String(state.feedPageSize)",
             "params.set('search', searchQuery)",
-            "status: state.isAdmin || !state.userPreferences?.onboarding_complete ? 'all' : 'matched'",
             "sort_by: sortParameters.sort_by",
             "sort_order: sortParameters.sort_order",
             "params.set('source', state.filters.source)",
@@ -236,6 +235,9 @@ const { createClient, resolveApiBase } = require('./dashboard/auth.js');
             "nextJobsPageBtn",
         ):
             self.assertIn(required, source, f"dashboard feed must implement {required}")
+        feed_params = source.split("function jobsFeedParams()", 1)[1].split("function cancelJobsFeed()", 1)[0]
+        self.assertNotRegex(feed_params, r"""\bstatus\s*:|params\.set\(\s*['"]status['"]""",
+                            "the server must derive feed scope from the authenticated account")
         self.assertIn('id="feedPagination"', (ROOT / "dashboard" / "index.html").read_text(encoding="utf-8"))
         render_feed = source.split("function renderFeed()", 1)[1].split("function updateFeedPagination", 1)[0]
         self.assertIn("rows.innerHTML = jobs.map", render_feed)

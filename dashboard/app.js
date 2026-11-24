@@ -37,7 +37,6 @@
     summary: null,
     currentUser: null,
     isAdmin: false,
-    userPreferences: null,
     sourceStatus: [],
     sourceStatusError: false,
     boardSchedulerStatus: null,
@@ -61,7 +60,12 @@
   const tagInputs = {};
   const dropdowns = {};
   const activeDropdownInstances = [];
-  let jobsFeedRequestSequence = 0;
+  let jobsFeedRequest;
+  let nextJobsPage;
+  let jobsSearchTimer;
+  let dailySummaryRequest;
+  let signingOut = false;
+  let appliedJobsReady;
 
   const SVG_ICONS = {
     briefcase: '<svg class="icon icon-sm" viewBox="0 0 24 24"><rect width="20" height="14" x="2" y="7" rx="2" ry="2"></rect><path d="M16 21V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16"></path></svg>',
@@ -667,6 +671,7 @@
 
   async function toggleMarkJobApplied(job) {
     try {
+      await appliedJobsReady;
       const existing = state.appliedJobs.find(item => String(item.job_id ?? item.id) === String(job.id));
       const url = existing ? `/applications/${encodeURIComponent(existing.id)}` : '/applications';
       const response = await authClient.request(url, existing
@@ -2323,15 +2328,13 @@
 
       const data = await response.json();
       state.config = data.config || data.preferences;
-      state.userPreferences = state.isAdmin ? state.userPreferences : data.preferences;
       populatePreferencesForm();
       if (!state.isAdmin) {
         const notice = $('userOnboardingNotice');
         if (notice) notice.hidden = true;
         window.showSection?.('jobsSection', true);
-        // Do not make preference persistence wait for the much heavier feed refresh.
-        void loadJobsFeed();
       }
+      void loadJobsFeed({ refreshSummary: true });
       showToast('Preferences saved successfully. Your personalized matching has been updated.', 'success');
       if ($('saveStatusMessage')) $('saveStatusMessage').textContent = 'Saved.';
     } catch (e) {
@@ -2349,9 +2352,10 @@
       if (res.status === 401) { window.location.reload(); return; }
       if (!res.ok) throw new Error('Config endpoint unavailable');
       const data = await res.json();
+      const previousThreshold = state.config?.match_threshold ?? 55;
       state.config = data.config || data.preferences;
-      state.userPreferences = state.isAdmin ? state.userPreferences : data.preferences;
       populatePreferencesForm();
+      if (state.isAdmin && state.pagination && previousThreshold !== (state.config?.match_threshold ?? 55)) renderFeed();
       const onboardingNotice = $('userOnboardingNotice');
       if (onboardingNotice) onboardingNotice.hidden = Boolean(data.preferences?.onboarding_complete || state.isAdmin);
       const resumePanel = $('resumeAssistPanel');
@@ -2366,25 +2370,17 @@
     }
   }
 
-  async function loadJobsFeed() {
-    const requestId = ++jobsFeedRequestSequence;
-    const refreshBtn = $('refreshFeedBtn');
-    if (refreshBtn) refreshBtn.classList.add('is-loading');
-    if (!state.pagination) renderFeedLoading();
-    else $('jobsListContainer')?.setAttribute('aria-busy', 'true');
-
+  function jobsFeedParams() {
     const sortParameters = {
       newest: { sort_by: 'created_at', sort_order: 'desc' },
       match: { sort_by: 'match_score', sort_order: 'desc' },
       company: { sort_by: 'company', sort_order: 'asc' },
     }[state.filters.sort] || { sort_by: 'created_at', sort_order: 'desc' };
+    // The API defaults to shared inventory or matches using the session and saved preferences.
     const params = new URLSearchParams({
       minutes: '4320',
       page: String(state.feedPage),
       per_page: String(state.feedPageSize),
-      // Members without preferences browse the shared inventory until they
-      // opt into personalized matching.
-      status: state.isAdmin || !state.userPreferences?.onboarding_complete ? 'all' : 'matched',
       sort_by: sortParameters.sort_by,
       sort_order: sortParameters.sort_order,
     });
@@ -2396,19 +2392,68 @@
     else params.set('all_time', 'true');
     if (state.filters.alertableOnly) params.set('alertable_only', 'true');
     if (state.filters.remoteOnly) params.set('remote_only', 'true');
+    return params;
+  }
+
+  function cancelJobsFeed() {
+    clearTimeout(jobsSearchTimer);
+    jobsSearchTimer = null;
+    jobsFeedRequest?.controller.abort();
+    jobsFeedRequest = null;
+    nextJobsPage?.controller.abort();
+    nextJobsPage = null;
+  }
+
+  function requestJobsPage(path, priority = 'auto') {
+    const controller = new AbortController();
+    const promise = authClient.request(path, { cache: 'no-store', signal: controller.signal, priority })
+      .then(response => {
+        if (response.status === 401) return null;
+        if (!response.ok) throw new Error('Jobs endpoint unavailable');
+        return response.json();
+      });
+    return { path, controller, promise };
+  }
+
+  async function loadDailySummary(refresh) {
+    if (dailySummaryRequest && !refresh) return;
+    dailySummaryRequest?.abort();
+    const controller = new AbortController();
+    dailySummaryRequest = controller;
+    try {
+      const response = await authClient.request('/daily-summary', { cache: 'no-store', signal: controller.signal });
+      if (controller.signal.aborted) return;
+      if (response.status === 401) { window.location.reload(); return; }
+      if (!response.ok) return;
+      const summary = await response.json();
+      if (controller.signal.aborted) return;
+      state.summary = summary;
+      updateTelemetry(summary.total_jobs_discovered ?? 0, summary.matched_jobs ?? 0, summary.alerts_sent ?? 0, 'Live Feed');
+    } catch {
+      // Keep the last counters when the summary is temporarily unavailable.
+    } finally {
+      if (dailySummaryRequest === controller) dailySummaryRequest = null;
+    }
+  }
+
+  async function loadJobsFeed({ usePrefetch = false, prefetchNext = true, refreshSummary = false } = {}) {
+    if (signingOut) return;
+    const params = jobsFeedParams();
+    const path = '/jobs?' + params.toString();
+    const prefetched = usePrefetch && nextJobsPage?.path === path ? nextJobsPage : null;
+    if (prefetched) nextJobsPage = null;
+    cancelJobsFeed();
+    const request = prefetched || requestJobsPage(path);
+    jobsFeedRequest = request;
+    const refreshBtn = $('refreshFeedBtn');
+    refreshBtn?.classList.add('is-loading');
+    if (!state.pagination) renderFeedLoading();
+    else $('jobsListContainer')?.setAttribute('aria-busy', 'true');
 
     try {
-      const [jobsRes, summaryRes] = await Promise.all([
-        authClient.request('/jobs?' + params.toString(), { cache: 'no-store' }),
-        authClient.request('/daily-summary', { cache: 'no-store' }),
-      ]);
-
-      if (jobsRes.status === 401 || summaryRes.status === 401) { window.location.reload(); return; }
-      if (!jobsRes.ok || !summaryRes.ok) throw new Error('V2 API not available');
-
-      const jobsData = await jobsRes.json();
-      const summaryData = await summaryRes.json();
-      if (requestId !== jobsFeedRequestSequence) return;
+      const jobsData = await request.promise;
+      if (jobsFeedRequest !== request) return;
+      if (!jobsData) { window.location.reload(); return; }
 
       const previousSelection = state.jobs.find(job => job.id === state.selectedJobId);
       state.jobs = (jobsData.jobs || []).map(normalizeJob).filter(Boolean);
@@ -2418,23 +2463,27 @@
         has_previous: false, has_next: false,
       };
       state.feedPage = state.pagination.page || state.feedPage;
-      state.summary = summaryData;
       state.isStaticFallback = false;
 
-      updateTelemetry(
-        summaryData.total_jobs_discovered ?? state.jobs.length,
-        summaryData.matched_jobs ?? 0,
-        summaryData.alerts_sent ?? 0,
-        `Live Feed`
-      );
-      populateSourceFilterOptions(state.jobs);
+      if (!state.summary) updateTelemetry(0, 0, 0, 'Live Feed');
       renderFeed();
       const selection = state.jobs.find(job => job.id === state.selectedJobId);
       if (previousSelection && selection && JSON.stringify(previousSelection) !== JSON.stringify(selection)) {
         showJobInspector(selection, false);
       }
+      if (refreshSummary || !state.summary) void loadDailySummary(refreshSummary);
+      if (prefetchNext && state.feedPage === 1 && state.pagination.has_next &&
+          state.activeSection === 'jobsSection' && document.visibilityState === 'visible') {
+        params.set('page', '2');
+        const page = requestJobsPage('/jobs?' + params.toString(), 'low');
+        nextJobsPage = page;
+        void page.promise.catch(() => {
+          if (nextJobsPage === page) nextJobsPage = null;
+        });
+      }
     } catch (err) {
-      if (requestId !== jobsFeedRequestSequence) return;
+      if (jobsFeedRequest !== request) return;
+      state.feedPage = state.pagination?.page || 1;
       if (!state.pagination) {
         updateTelemetry(0, 0, 0, 'Feed Offline');
         renderFeed();
@@ -2443,10 +2492,11 @@
         ? 'Sync failed. Showing the last loaded jobs.'
         : 'Live jobs are unavailable. Try Sync again.', 'error', 5000);
     } finally {
-      if (requestId === jobsFeedRequestSequence && refreshBtn) {
-        refreshBtn.classList.remove('is-loading');
+      if (jobsFeedRequest === request) {
+        jobsFeedRequest = null;
+        refreshBtn?.classList.remove('is-loading');
+        $('jobsListContainer')?.setAttribute('aria-busy', 'false');
       }
-      if (requestId === jobsFeedRequestSequence) $('jobsListContainer')?.setAttribute('aria-busy', 'false');
     }
   }
 
@@ -3030,7 +3080,7 @@
     }
   }
 
-  function populateSourceFilterOptions(_jobs) {
+  function populateSourceFilterOptions() {
     const opts = [
       { value: '', label: 'All Sources' },
       ...Object.entries(sourceLabels).map(([value, label]) => ({ value, label })),
@@ -3046,20 +3096,18 @@
   // 15. DOM Event Listeners & Hotkey (⌘K / Ctrl+K)
   // =========================================================================
   function bindEventListeners() {
-    let searchDebounceTimer;
     const searchInp = $('searchInput');
     const searchClear = $('searchClearBtn');
 
     if (searchInp) {
       searchInp.addEventListener('input', e => {
-        clearTimeout(searchDebounceTimer);
         const val = e.target.value;
         if (searchClear) searchClear.style.display = val ? 'inline-flex' : 'none';
-        searchDebounceTimer = setTimeout(() => {
-          state.filters.search = val.trim();
-          state.feedPage = 1;
-          loadJobsFeed();
-        }, 250);
+        if (state.filters.search === val.trim()) return;
+        cancelJobsFeed();
+        state.filters.search = val.trim();
+        state.feedPage = 1;
+        jobsSearchTimer = setTimeout(loadJobsFeed, 250);
       });
     }
 
@@ -3115,7 +3163,10 @@
     }
 
     // Refresh buttons
-    if ($('refreshFeedBtn')) $('refreshFeedBtn').addEventListener('click', () => loadJobsFeed());
+    $('refreshFeedBtn')?.addEventListener('click', () => {
+      if (state.activeSection === 'hiringPostsSection') void loadHiringPosts();
+      else void loadJobsFeed({ refreshSummary: true });
+    });
     $('refreshSourcesBtn')?.addEventListener('click', () => {
       void loadSourceStatusTelemetry();
       loadOpenSourceTools();
@@ -3148,15 +3199,15 @@
 
     // Server-side job feed pagination.
     if ($('previousJobsPageBtn')) $('previousJobsPageBtn').addEventListener('click', () => {
-      if (state.pagination?.has_previous) {
+      if (!jobsFeedRequest && !jobsSearchTimer && state.pagination?.has_previous) {
         state.feedPage = Math.max(1, state.feedPage - 1);
         loadJobsFeed();
       }
     });
     if ($('nextJobsPageBtn')) $('nextJobsPageBtn').addEventListener('click', () => {
-      if (state.pagination?.has_next) {
+      if (!jobsFeedRequest && !jobsSearchTimer && state.pagination?.has_next) {
         state.feedPage += 1;
-        loadJobsFeed();
+        loadJobsFeed({ usePrefetch: true });
       }
     });
 
@@ -3330,7 +3381,6 @@
     workspaceInitialized = true;
     state.currentUser = user;
     state.isAdmin = user?.role === 'admin';
-    renderFeedLoading();
     document.body.classList.add('auth-ready');
     document.body.classList.remove('user-ready');
     const userWorkspace = $('userWorkspace');
@@ -3346,15 +3396,9 @@
     const saveButton = $('savePreferencesBtn');
     if (saveButton) saveButton.textContent = state.isAdmin ? 'Save Preferences to V2' : 'Save My Preferences';
 
-    try {
-      await loadAppliedJobs();
-    } catch (error) {
-      state.appliedJobs = [];
-      updateAppliedCountBadge();
-      showToast(error.message || 'Application tracking is temporarily unavailable.', 'error', 7000);
-    }
     setupNavigation();
     initFilterDropdowns();
+    populateSourceFilterOptions();
 
     initTagInput('rolesTagContainer', 'rolesInput');
     initTagInput('locationsTagContainer', 'locationsInput');
@@ -3363,25 +3407,28 @@
     initTagInput('excludeRolesTagContainer', 'excludeRolesInput');
 
     bindEventListeners();
+    void loadJobsFeed();
     handlePortalRoute();
-
-    await loadConfig();
-    // Preferences determine the feed scope. Telegram and Gmail status do not.
-    const feedRequest = loadJobsFeed();
-    await loadTelegramStatus();
+    void loadConfig();
+    appliedJobsReady = loadAppliedJobs().then(() => {
+      if (state.pagination) renderFeed();
+      if (state.activeSection === 'appliedSection') renderAppliedTable();
+      const selected = state.jobs.find(job => job.id === state.selectedJobId);
+      if (selected) updateInspectorAppliedButton(selected);
+    }).catch(error => {
+      showToast(error.message || 'Application tracking is temporarily unavailable.', 'error', 7000);
+    });
     if (state.isAdmin) {
       const gmailResult = startupParams.get('gmail_connect');
       if (gmailResult === 'connected') showToast('Personal Gmail connected. Initial sync will start automatically.', 'success');
       else if (gmailResult === 'failed') showToast('Personal Gmail connection failed. Check the owner account, callback configuration and server logs.', 'error', 7000);
       else if (gmailResult === 'cancelled') showToast('Personal Gmail connection was cancelled.', 'info');
-      await loadGoogleAlertsGmailStatus();
+      void loadGoogleAlertsGmailStatus();
     }
-    await feedRequest;
-    await loadSourceStatusTelemetry();
 
     const refreshFeedIfVisible = () => {
-      if (document.visibilityState !== 'visible') return;
-      void loadJobsFeed();
+      if (document.visibilityState !== 'visible' || jobsFeedRequest || jobsSearchTimer) return;
+      void loadJobsFeed({ prefetchNext: false, refreshSummary: true });
     };
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') refreshFeedIfVisible();
@@ -3392,6 +3439,7 @@
       void loadSourceStatusTelemetry();
       if (state.isAdmin) void loadGoogleAlertsGmailStatus();
     }, 30000);
+    await loadTelegramStatus();
   }
 
   async function refreshAuthentication() {
@@ -3413,18 +3461,27 @@
   async function signOut() {
     const buttons = [$('headerLogoutBtn'), $('accountLogoutBtn'), $('authUserLogoutBtn')].filter(Boolean);
     buttons.forEach(button => { button.disabled = true; });
+    signingOut = true;
+    cancelJobsFeed();
+    dailySummaryRequest?.abort();
+    let signedOut = false;
     try {
       const response = await authClient.logout();
       if (!response.ok && response.status !== 401) {
-        buttons.forEach(button => { button.disabled = false; });
         showToast('Could not sign out. Please try again.', 'error');
         return;
       }
+      signedOut = true;
       // Reload clears in-memory job data and stops all dashboard polling timers.
       window.location.reload();
     } catch (_error) {
-      buttons.forEach(button => { button.disabled = false; });
       showToast('Authentication service unavailable. Please try again.', 'error');
+    } finally {
+      if (!signedOut) {
+        signingOut = false;
+        buttons.forEach(button => { button.disabled = false; });
+        if (workspaceInitialized) void loadJobsFeed({ prefetchNext: false, refreshSummary: true });
+      }
     }
   }
 
