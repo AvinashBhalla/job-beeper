@@ -1601,6 +1601,7 @@ def upsert_jobs(
                 and last_seen_at < observed_at
             ):
                 last_seen_at = observed_at
+            last_seen_value = iso(last_seen_at) or j["discovered_at"]
             incoming_posted_at = parse_relative(j.get("source_posted_at"))
             if observed_at and incoming_posted_at and incoming_posted_at > observed_at:
                 j["source_posted_at"] = None
@@ -1649,6 +1650,20 @@ def upsert_jobs(
                     and j.get("jd_experience_source") != "gemini_verified"
                     and (not has_structured_details or source_details_json == existing[15])
                 )
+                if (
+                    experience_inputs_unchanged
+                    and existing[1]
+                    and j["source_posted_at"] == existing[3]
+                    and j["posted_precision"] == existing[4]
+                    and (not public_board_job or not j.get("location") or j["location"] == existing[14])
+                    and (source_details_json == "{}" or source_details_json == existing[15])
+                ):
+                    conn.execute(
+                        "UPDATE jobs SET last_seen_at=? WHERE id=? AND julianday(?) > julianday(last_seen_at)",
+                        (last_seen_value, existing[0], last_seen_value),
+                    )
+                    mark_initial_baseline(int(existing[0]), str(j["source"]))
+                    continue
                 if experience_inputs_unchanged:
                     experience_details = {
                         "min_years": existing[7],
@@ -1751,8 +1766,7 @@ def upsert_jobs(
                     source_owner_user_id=COALESCE(?,source_owner_user_id)
                     WHERE id=?
                 """, (
-                    iso(last_seen_at) or j["discovered_at"],
-                    iso(last_seen_at) or j["discovered_at"],
+                    last_seen_value, last_seen_value,
                     posted_at_for_update, next_precision,
                     incoming_description_format, incoming_description, incoming_description,
                     incoming_description_format, incoming_description, incoming_description_format,
@@ -7516,7 +7530,9 @@ def run_source(
         # extraction for evaluation, but never modify matcher inputs or alerts.
         shadow_started = time.monotonic()
         try:
-            shadow_candidates = [
+            # The extractor checks its feature flag and credentials before
+            # consuming candidates. Keep the matching work lazy too.
+            shadow_candidates = (
                 job for job in jobs
                 if title_allowed(job.get("title", ""), config)
                 and location_allowed(job_location_for_matching(job), config)
@@ -7524,7 +7540,7 @@ def run_source(
                     match_details(job, config)["match"]
                     or phrase_hits(config.get("target_roles", []), job.get("title", ""))
                 )
-            ]
+            )
             try:
                 shadow_extract_jobs(
                     shadow_candidates,

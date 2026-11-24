@@ -54,17 +54,19 @@ class GeminiValidationTests(unittest.TestCase):
         self.assertIn("use unknown", gemini.PROMPT_PREFIX)
 
     def test_skips_when_feature_disabled_without_network(self):
+        candidates = iter([{"title": "Engineer", "description": self.description}])
         with TemporaryDirectory() as tmp:
             with patch.dict(os.environ, {"GEMINI_EXTRACTION_ENABLED": "false", "GEMINI_API_KEY": "not-used"}):
                 with patch.object(gemini.requests, "post") as request:
                     result = gemini.shadow_extract_jobs(
-                        [{"source": "naukri", "source_job_id": "1", "title": "Engineer", "description": self.description}],
+                        candidates,
                         Path(tmp) / "jobs.db",
                         experience_known=lambda job: False,
                         configured_skills=["Python"],
                     )
                     request.assert_not_called()
                     self.assertEqual(result["called"], 0)
+                    self.assertEqual(next(candidates)["title"], "Engineer")
 
     def test_shadow_call_caches_result_and_does_not_mutate_job(self):
         with TemporaryDirectory() as tmp:

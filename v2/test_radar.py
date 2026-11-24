@@ -3979,6 +3979,13 @@ class NaukriRelayFreshnessTests(unittest.TestCase):
         job["discovered_at"] = radar.iso(first_seen)
         radar.upsert_jobs([job], BASE_CONFIG)
 
+        with sqlite3.connect(radar.DB_PATH) as conn:
+            conn.execute("""
+                CREATE TRIGGER reject_replay_description_write BEFORE UPDATE OF description ON jobs
+                BEGIN
+                    SELECT RAISE(ABORT, 'An unchanged observation should only update last_seen_at');
+                END
+            """)
         next_seen = radar.iso(radar.now())
         repeated = {**job, "discovered_at": next_seen}
         with patch.object(radar, "_persist_job_evaluation") as evaluate:
@@ -3989,6 +3996,7 @@ class NaukriRelayFreshnessTests(unittest.TestCase):
             last_seen = conn.execute(
                 "SELECT last_seen_at FROM jobs WHERE source='naukri' AND source_job_id='naukri-2'"
             ).fetchone()[0]
+            conn.execute("DROP TRIGGER reject_replay_description_write")
         self.assertEqual(last_seen, next_seen)
 
         changed = {**repeated, "description": "Build Python services and resilient distributed systems"}

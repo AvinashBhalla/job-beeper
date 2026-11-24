@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import sqlite3
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Callable
 
@@ -286,7 +287,7 @@ def _cache_lookup(
 
 
 def shadow_extract_jobs(
-    jobs: list[dict[str, Any]],
+    jobs: Iterable[dict[str, Any]],
     db_path: str | Path,
     *,
     experience_known: Callable[[dict[str, Any]], bool],
