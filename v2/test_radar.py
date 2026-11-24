@@ -5481,6 +5481,16 @@ class LeverConfigTests(unittest.TestCase):
         self.assertFalse(validated["source_enabled"]["lever"])
         self.assertEqual(validated["poll_seconds"]["lever"], 1800)
 
+    def test_config_validation_keeps_board_interval_overrides(self):
+        config = {**BASE_CONFIG, "source_enabled": {"lever": True}, "lever_boards": [
+            {"site": "example", "company": "Example Global"},
+        ], "poll_seconds": {"lever": 1800, "lever/global:example": 90}}
+        validated = radar.validate_config(config)
+        self.assertEqual(validated["poll_seconds"]["lever"], 1800)
+        self.assertEqual(radar.board_scheduler.configured_boards(validated)[0]["poll_interval_seconds"], 90)
+        with self.assertRaises(radar.HTTPException):
+            radar.validate_config({**config, "poll_seconds": {"lever/global:example": 59}})
+
     def test_config_validation_rejects_duplicate_sites_and_invalid_instance(self):
         base = {**BASE_CONFIG, "lever_boards": [
             {"site": "Example", "company": "Example A"},

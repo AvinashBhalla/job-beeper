@@ -705,6 +705,15 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
             **{source: 600 for source in public_job_boards.LABELS},
         }.items()
     }
+    # Qualified intervals use the same stable identity as the scheduler.
+    for name, interval in poll_seconds.items():
+        if not isinstance(name, str):
+            continue
+        provider, separator, board_key = name.partition("/")
+        if separator and provider in board_scheduler.BOARD_CONFIG_KEYS:
+            if not board_key or "/" in board_key or type(interval) is not int or interval < 60:
+                raise HTTPException(status_code=422, detail="Board poll intervals require a board key and at least 60 seconds.")
+            config["poll_seconds"][name] = interval
 
     return config
 

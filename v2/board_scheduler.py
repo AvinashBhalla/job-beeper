@@ -99,6 +99,8 @@ def _identity(source: str, board: dict[str, Any]) -> tuple[str, str] | None:
 def configured_boards(config: dict[str, Any]) -> list[dict[str, Any]]:
     """Normalize configured collector allowlists into scheduler records."""
     intervals = config.get("poll_seconds", {})
+    if not isinstance(intervals, dict):
+        intervals = {}
     entries: list[dict[str, Any]] = []
     enabled = config.get("source_enabled", {})
     for source, config_key in BOARD_CONFIG_KEYS.items():
@@ -107,7 +109,7 @@ def configured_boards(config: dict[str, Any]) -> list[dict[str, Any]]:
         boards = config.get(config_key, [])
         if not isinstance(boards, list):
             continue
-        interval = max(60, int(intervals.get(source, 600))) if isinstance(intervals, dict) else 600
+        interval = max(60, int(intervals.get(source, 600)))
         for board in boards:
             if not isinstance(board, dict):
                 continue
@@ -127,7 +129,7 @@ def configured_boards(config: dict[str, Any]) -> list[dict[str, Any]]:
                 "host_key": host_key,
                 "company_name": company,
                 "registry_id": registry_id,
-                "poll_interval_seconds": interval,
+                "poll_interval_seconds": max(60, int(intervals.get(f"{source}/{board_key}", interval))),
                 "board_config": dict(board),
             })
     return entries
@@ -194,7 +196,7 @@ def sync_config(db_path: str, config: dict[str, Any], at: dt.datetime | None = N
             source = item["source"]
             board_key = item["board_key"]
             existing = conn.execute(
-                "SELECT is_active,next_due_at,last_finished_at,last_outcome "
+                "SELECT is_active,next_due_at,last_finished_at,last_outcome,poll_interval_seconds "
                 "FROM ats_board_poll_schedule WHERE source=? AND board_key=?",
                 (source, board_key),
             ).fetchone()
@@ -210,13 +212,13 @@ def sync_config(db_path: str, config: dict[str, Any], at: dt.datetime | None = N
                     )
                 else:
                     next_due = existing[1]
-                    # A tighter cadence can advance a healthy board's next poll.
-                    # Failed polls keep their independently calculated backoff.
-                    if existing[2] and existing[3] == "success":
+                    # Reschedule healthy boards when cadence changes. Failed
+                    # polls keep their independently calculated backoff.
+                    if existing[2] and existing[3] == "success" and existing[4] != item["poll_interval_seconds"]:
                         on_new_cadence = dt.datetime.fromisoformat(existing[2]) + dt.timedelta(
                             seconds=item["poll_interval_seconds"]
                         )
-                        next_due = min(next_due, _iso(on_new_cadence))
+                        next_due = _iso(on_new_cadence)
                     conn.execute(
                         "UPDATE ats_board_poll_schedule SET next_due_at=?,poll_interval_seconds=?,config_key=?,board_config_json=?,registry_id=?,company_name=?,host_key=?,updated_at=? WHERE source=? AND board_key=?",
                         (next_due, item["poll_interval_seconds"], item["config_key"], json.dumps(item["board_config"], sort_keys=True), item["registry_id"], item["company_name"], item["host_key"], timestamp, source, board_key),

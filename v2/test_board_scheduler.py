@@ -167,6 +167,30 @@ class BoardSchedulerTests(unittest.TestCase):
         self.assertEqual(row["next_due_at"], throttled["next_due_at"])
         self.assertIsNone(board_scheduler.claim_due_board(db, at=due + dt.timedelta(seconds=60)))
 
+    def test_board_interval_override_and_rollback_leave_other_boards_unchanged(self):
+        db = str(self.db_path)
+        config = self.config()
+        config["source_enabled"] = {"greenhouse": True}
+        board_scheduler.sync_config(db, config, self.now)
+        claim = board_scheduler.claim_due_board(db, at=self.now)
+        board_scheduler.finish_poll(db, claim, outcome="success", at=self.now)
+
+        def schedule():
+            return {row["board_key"]: row for row in board_scheduler.status(db)["boards"]}
+
+        original = schedule()
+        config["poll_seconds"]["greenhouse/alpha"] = 90
+        board_scheduler.sync_config(db, config, self.now)
+        pilot = schedule()
+        self.assertEqual(pilot["alpha"]["next_due_at"], (self.now + dt.timedelta(seconds=90)).isoformat())
+        self.assertFalse(pilot["alpha"]["baseline_pending"])
+        self.assertEqual(pilot["beta"]["next_due_at"], original["beta"]["next_due_at"])
+        self.assertEqual(pilot["beta"]["poll_interval_seconds"], 900)
+
+        del config["poll_seconds"]["greenhouse/alpha"]
+        board_scheduler.sync_config(db, config, self.now)
+        self.assertEqual(schedule()["alpha"]["next_due_at"], original["alpha"]["next_due_at"])
+
     def test_failure_backoff_is_per_board_and_does_not_block_other_host(self):
         board_scheduler.sync_config(str(self.db_path), self.config(), self.now)
         claim = board_scheduler.claim_due_board(str(self.db_path), excluded_sources={"greenhouse", "ashby", "darwinbox", "keka", "lever", "smartrecruiters", "workable"}, at=self.now)
