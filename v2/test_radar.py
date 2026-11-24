@@ -2422,6 +2422,25 @@ class MatcherTests(unittest.TestCase):
             radar.linkedin_fast_target_cursor = original_cursor
 
 
+    def test_linkedin_uses_first_pages_after_cooldown_and_resumes_deep_scans(self):
+        config = {"linkedin_queries": ["software engineer"], "locations": ["India"]}
+        last_limit = radar.time.monotonic() - radar.LINKEDIN_RATE_LIMIT_MAX_COOLDOWN_SECONDS
+        with (
+            patch.object(radar, "linkedin_rate_limited_until_monotonic", 0),
+            patch.object(radar, "linkedin_rate_limit_streak", 7),
+            patch.object(radar, "linkedin_last_rate_limit_monotonic", last_limit),
+            patch.object(radar, "linkedin_last_deep_scan_at", None),
+            patch.object(radar, "linkedin_fast_target_cursor", 0),
+            patch.object(radar, "_linkedin_search_page", return_value=[]) as search,
+        ):
+            radar.linkedin_collect(config)
+            search.assert_called_once_with("software engineer", "India", 0, True)
+            self.assertIsNone(radar.linkedin_last_deep_scan_at)
+            search.reset_mock()
+            radar.linkedin_last_rate_limit_monotonic -= radar.LINKEDIN_RATE_LIMIT_STREAK_RESET_SECONDS
+            radar.linkedin_collect(config)
+            self.assertEqual([call.args[2] for call in search.call_args_list], [0, 10])
+
     def test_linkedin_fast_lane_and_periodic_deep_scan(self):
         original_state = radar.source_state
         radar.source_state = {}

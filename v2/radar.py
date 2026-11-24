@@ -4476,7 +4476,13 @@ def linkedin_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
     jobs: list[dict[str, Any]] = []
     last_deep = linkedin_last_deep_scan_at
     last_deep_at = parse_relative(last_deep) if last_deep else None
-    do_deep = (
+    # Save the request budget for fresh results and their descriptions while
+    # recovering from a recent 429. The same quiet window resets backoff.
+    recovering = (
+        linkedin_rate_limit_streak > 0
+        and scan_started - linkedin_last_rate_limit_monotonic < LINKEDIN_RATE_LIMIT_STREAK_RESET_SECONDS
+    )
+    do_deep = not recovering and (
         last_deep_at is None
         or (now() - last_deep_at).total_seconds() >= LINKEDIN_DEEP_SCAN_SECONDS
     )
