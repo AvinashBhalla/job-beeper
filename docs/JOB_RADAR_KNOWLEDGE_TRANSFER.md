@@ -1,3 +1,10 @@
+## LATEST DIAGNOSIS — 2026-11-28: localhost:8001 is stale local checkout; LinkedIn 429 on VM
+
+- The screenshot at `127.0.0.1:8001` is from a local Windows Uvicorn process (PID 9672), not the rebuilt VM dev. Its served `dashboard/app.js` exactly matches the older `jobwatch-feed-filters/dashboard/app.js` (273,046 bytes), which lacks the new retry copy and safe HTML renderer.
+- Use `http://127.0.0.1:8002` for VM dev. A pre-existing SSH tunnel on local port 8002 forwards to VM `127.0.0.1:8001`. Both `/health` and `/dashboard/app.js` return 200 there; the script contains the current renderer.
+- The VM's latest LinkedIn source run at `2026-11-28T15:05:18Z` received HTTP 429, `cooldown_seconds=14400` (4h), one request and zero jobs seen. Earlier runs at 14:53–15:02Z succeeded. LinkedIn detail rows marked `fetched` increased from 24 at deployment to 35, with recent description lengths 1,155–7,152 characters. The deployed extraction works when LinkedIn returns the detail page; the current upstream cooldown blocks additional attempts and provides no JD to parse.
+- The screenshot's 209-minute notice belongs to the stale local instance and is not the VM's exact cooldown. Use the remote dashboard port and hard refresh. Do not bypass cooldown or mask/rotate identities. No code change or tests this prompt; production untouched.
+
 ## LATEST OVERRIDE — 2026-11-28 dev rebuild: LinkedIn JD extraction and formatting
 
 - Authoritative current branch: `v2-live-radar`, HEAD `1895be924cbc5efb3004808dbe8b91c1ef5f0bdb`. This includes the earlier LinkedIn detail-retry/HTML-formatting work plus a compatibility fix for the existing dotted Ashby slug `mistral.ai`.
