@@ -414,7 +414,11 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
             raise HTTPException(status_code=422, detail="Each Ashby board must be an object.")
         name = board.get("board")
         company = board.get("company")
-        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", name.strip()):
+        if (
+            not isinstance(name, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-](?:[A-Za-z0-9._-]{0,78}[A-Za-z0-9_-])?", name.strip())
+            or ".." in name.strip()
+        ):
             raise HTTPException(status_code=422, detail="Each Ashby board requires a valid public board name.")
         if not isinstance(company, str) or not company.strip() or len(company.strip()) > 120:
             raise HTTPException(status_code=422, detail="Each Ashby board requires a company label of at most 120 characters.")
