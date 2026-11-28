@@ -4100,3 +4100,10 @@ Read docs/DESKTOP_QA_FOLLOWUP_2026-11-10.md. Anonymous scheduler endpoint now in
 - GitHub code baseline before docs-only updates: `v2-live-radar` `18f219dfab4ad6f2c5ad9b9704da5d3a220f7d37`. PR #69 is merged as `18f219dfab4ad6f2c5ad9b9704da5d3a220f7d37`; older unmerged wording is superseded.
 - This turn changed documentation only. No code/tests/deployments/config/database/notification/credential changes; no tests run.
 - Next action: Desktop implementation-readiness audit of the exact local checkout plus the separate network-evidence artifact. Verify source registry/discovery flow, board activation, per-user source preference persistence/filtering, schema/provenance/timestamps and test coverage. Return file/line/test evidence; do not implement until reviewed.
+
+## 2026-11-28 — LinkedIn JD retrieval and formatting follow-up
+
+- Direct dev commit: `c904336ac3ddbc22f6954c24fb20b7189dd45030` on `v2-live-radar` (remote ref verified). It fixes LinkedIn detail enrichment being skipped when a card failed the final match threshold, records bounded success/retry state for full descriptions, and safely formats raw or entity-encoded HTML in the expanded view. Legacy cooldown diagnostics are shown as a retry status, not as a job description.
+- The commit honors LinkedIn's global cooldown; a 429-blocked description cannot be fetched until the cooldown expires. It retries due stored rows on subsequent scans, prioritizing those retries, with at most one JD detail request per scan.
+- No GitHub Actions runs were returned for this SHA. No tests were run and the VM development container was not rebuilt/restarted, so this commit is pushed but not confirmed live. Do not promote to `main` or touch production.
+- Next: use the isolated dev deployment procedure only after verifying the existing dev container and `/data` volume mapping. After deployment and cooldown expiry, verify the Siemens listing's full description and another extracted listing's formatted `<strong>`/`<br>` content in the dashboard.
