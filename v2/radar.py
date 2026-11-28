@@ -58,6 +58,7 @@ LINKEDIN_RATE_LIMIT_BASE_COOLDOWN_SECONDS = 300
 LINKEDIN_RATE_LIMIT_MAX_COOLDOWN_SECONDS = 4 * 60 * 60
 LINKEDIN_RATE_LIMIT_STREAK_RESET_SECONDS = 24 * 60 * 60
 LINKEDIN_DETAIL_WORKERS = 1
+LINKEDIN_DETAIL_JOBS_PER_SCAN = 1
 LINKEDIN_FAST_TARGETS_PER_SCAN = 2
 LINKEDIN_DEEP_SCAN_SECONDS = 1800
 LINKEDIN_DEEP_PAGE_BATCH = 1
@@ -1623,6 +1624,12 @@ def upsert_jobs(
                     posted_at_for_update = None
                     precision_for_update = "unknown"
 
+                replace_stale_linkedin_error = (
+                    j["source"] == "linkedin"
+                    and _linkedin_rate_limit_description_placeholder(str(existing[5] or ""))
+                    and str((j.get("source_details") or {}).get("linkedin_detail_fetch_status") or "") == "fetched"
+                )
+
                 conn.execute("""
                     UPDATE jobs SET
                     last_seen_at=CASE
@@ -1632,11 +1639,11 @@ def upsert_jobs(
                     source_posted_at=COALESCE(?, source_posted_at),
                     posted_precision=CASE WHEN ?='minute' THEN ? ELSE posted_precision END,
                     description=CASE
-                        WHEN ?='markdown' OR (description_format!='markdown' AND length(?) > length(description)) THEN ?
+                        WHEN ?=1 OR ?='markdown' OR (description_format!='markdown' AND length(?) > length(description)) THEN ?
                         ELSE description
                     END,
                     description_format=CASE
-                        WHEN ?='markdown' OR (description_format!='markdown' AND length(?) > length(description)) THEN ?
+                        WHEN ?=1 OR ?='markdown' OR (description_format!='markdown' AND length(?) > length(description)) THEN ?
                         ELSE description_format
                     END,
                     experience_min_years=COALESCE(?, experience_min_years),
@@ -1661,7 +1668,9 @@ def upsert_jobs(
                     iso(last_seen_at) or j["discovered_at"],
                     posted_at_for_update, precision_for_update,
                     precision_for_update,
+                    int(replace_stale_linkedin_error),
                     incoming_description_format, incoming_description, incoming_description,
+                    int(replace_stale_linkedin_error),
                     incoming_description_format, incoming_description, incoming_description_format,
                     j["experience_min_years"], j["experience_max_years"],
                     j["experience_provenance"], j["experience_provenance"],
@@ -3683,6 +3692,16 @@ def enrich_linkedin_job(job: dict[str, Any]) -> dict[str, Any]:
     existing_description = job.get("description") or ""
     detail = _linkedin_job_description(job.get("url", ""))
     if not detail:
+        source_details = dict(job.get("source_details") or {})
+        cooldown_remaining = int(_linkedin_cooldown_remaining())
+        retry_seconds = max(cooldown_remaining, 15 * 60)
+        source_details["linkedin_detail_fetch_status"] = (
+            "rate_limited" if cooldown_remaining else "retry_pending"
+        )
+        source_details["linkedin_detail_retry_at"] = iso(
+            now() + dt.timedelta(seconds=retry_seconds)
+        )
+        job["source_details"] = source_details
         job.pop("needs_jd_enrichment", None)
         return job
 
@@ -3697,6 +3716,11 @@ def enrich_linkedin_job(job: dict[str, Any]) -> dict[str, Any]:
     job["description"] = (
         f"{existing_description} JD: {detail}".strip()
     )[:30000]
+    source_details = dict(job.get("source_details") or {})
+    source_details["linkedin_detail_fetch_status"] = "fetched"
+    source_details["linkedin_details_fetched_at"] = iso(now())
+    source_details.pop("linkedin_detail_retry_at", None)
+    job["source_details"] = source_details
 
     # The labeled LinkedIn metadata is more reliable than incidental years
     # mentioned elsewhere in the JD (for example, '2 years of Python experience').
@@ -3709,6 +3733,114 @@ def enrich_linkedin_job(job: dict[str, Any]) -> dict[str, Any]:
 
     job.pop("needs_jd_enrichment", None)
     return job
+
+
+def _linkedin_existing_detail_states(source_job_ids: list[str]) -> dict[str, dict[str, Any]]:
+    ids = list(dict.fromkeys(str(value) for value in source_job_ids if value))
+    if not ids or not Path(DB_PATH).exists():
+        return {}
+
+    placeholders = ",".join("?" for _ in ids)
+    try:
+        with db_lock, connect_sqlite(DB_PATH) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                f"""SELECT source_job_id, description, description_format,
+                           source_details_json
+                    FROM jobs
+                    WHERE source='linkedin' AND source_job_id IN ({placeholders})""",
+                ids,
+            ).fetchall()
+    except sqlite3.Error:
+        return {}
+
+    states: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        try:
+            details = json.loads(row["source_details_json"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            details = {}
+        states[str(row["source_job_id"])] = {
+            "description": str(row["description"] or ""),
+            "description_format": str(row["description_format"] or "plain"),
+            "source_details": details if isinstance(details, dict) else {},
+        }
+    return states
+
+
+def _linkedin_rate_limit_description_placeholder(value: str) -> bool:
+    return bool(re.search(
+        r"temporarily limiting full-description requests|full-description requests.*cooldown",
+        str(value or ""),
+        re.I,
+    ))
+
+
+def _linkedin_pending_detail_jobs(limit: int = 100) -> list[dict[str, Any]]:
+    """Return previously rate-limited LinkedIn rows whose retry time has passed."""
+    if not Path(DB_PATH).exists():
+        return []
+    try:
+        with db_lock, connect_sqlite(DB_PATH) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """SELECT id, source_job_id, company, title, location, url,
+                          source_posted_at, posted_precision, discovered_at,
+                          description, description_format, source_details_json,
+                          source_owner_user_id
+                   FROM jobs
+                   WHERE source='linkedin'
+                     AND (source_details_json LIKE '%linkedin_detail_fetch_status%'
+                          OR description LIKE '%temporarily limiting full-description requests%')
+                   ORDER BY discovered_at ASC
+                   LIMIT 500"""
+            ).fetchall()
+    except sqlite3.Error:
+        return []
+
+    pending: list[dict[str, Any]] = []
+    current = now()
+    for row in rows:
+        try:
+            details = json.loads(row["source_details_json"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            details = {}
+        if not isinstance(details, dict):
+            details = {}
+
+        status = str(details.get("linkedin_detail_fetch_status") or "").lower()
+        if status == "fetched":
+            continue
+        retry_at = parse_relative(details.get("linkedin_detail_retry_at"))
+        if retry_at and retry_at > current:
+            continue
+        description = str(row["description"] or "")
+        legacy_rate_limit_text = _linkedin_rate_limit_description_placeholder(description)
+        if status not in {"rate_limited", "retry_pending"} and not legacy_rate_limit_text:
+            continue
+
+        pending.append({
+            "id": int(row["id"]),
+            "source": "linkedin",
+            "source_job_id": str(row["source_job_id"]),
+            "company": str(row["company"] or ""),
+            "title": str(row["title"] or ""),
+            "location": str(row["location"] or ""),
+            "url": str(row["url"] or ""),
+            "source_posted_at": row["source_posted_at"],
+            "posted_precision": str(row["posted_precision"] or "unknown"),
+            "discovered_at": str(row["discovered_at"] or iso(current)),
+            "description": description,
+            "description_format": str(row["description_format"] or "plain"),
+            "source_details": details,
+            "source_owner_user_id": row["source_owner_user_id"],
+            "needs_jd_enrichment": True,
+        })
+        if len(pending) >= limit:
+            break
+    return pending
+
+
 def match_details(job: dict[str, Any], config: dict[str, Any] | None = None) -> dict[str, Any]:
     config = config or get_config()
     title = job.get("title") or ""
@@ -4343,9 +4475,20 @@ def linkedin_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
         run_batch(deep_targets)
         linkedin_last_deep_scan_at = iso(now())
 
+    pending_jobs = _linkedin_pending_detail_jobs()
     unique_jobs: dict[str, dict[str, Any]] = {
-        job["source_job_id"]: job for job in jobs
+        str(job["source_job_id"]): job for job in jobs
     }
+    for pending in pending_jobs:
+        source_job_id = str(pending.get("source_job_id") or "")
+        if not source_job_id:
+            continue
+        if source_job_id in unique_jobs:
+            unique_jobs[source_job_id]["_linkedin_retry_pending"] = True
+            unique_jobs[source_job_id]["source_details"] = pending["source_details"]
+        else:
+            pending["_linkedin_retry_pending"] = True
+            unique_jobs[source_job_id] = pending
     jobs = list(unique_jobs.values())
     log.info(
         "linkedin discovery scan: queries=%s locations=%s requests_attempted=%s "
@@ -4359,25 +4502,60 @@ def linkedin_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
         time.monotonic() - scan_started,
     )
 
-    # Keep enrichment bounded so it cannot consume the search worker pool.
-    # Discovery results are returned even when a detail request fails.
+    detail_states = _linkedin_existing_detail_states([
+        str(job.get("source_job_id") or "") for job in jobs
+    ])
+    for job in jobs:
+        state = detail_states.get(str(job.get("source_job_id") or ""))
+        if not state:
+            continue
+        existing_details = state.get("source_details") or {}
+        current_details = job.get("source_details") or {}
+        if isinstance(existing_details, dict):
+            job["source_details"] = {**current_details, **existing_details}
+        status = str(job.get("source_details", {}).get("linkedin_detail_fetch_status") or "").lower()
+        retry_at = parse_relative(job.get("source_details", {}).get("linkedin_detail_retry_at"))
+        if status == "fetched" or (retry_at and retry_at > now()):
+            job.pop("needs_jd_enrichment", None)
+
+    # Enrich independently of the final match threshold. A job can miss that
+    # threshold only because the search card omits skills that are present in
+    # its full description. Hard exclusions, location misses, and explicit
+    # experience mismatches still avoid an unnecessary detail request.
     candidates = []
     for job in jobs:
+        if not job.get("needs_jd_enrichment"):
+            continue
         combined = f"{job.get('title', '')} {job.get('description', '')}"
         labeled_experience = extract_linkedin_labeled_experience(combined)
         if labeled_experience != (None, None):
             job["jd_experience_min_years"] = labeled_experience[0]
             job["jd_experience_max_years"] = labeled_experience[1]
-            job.pop("needs_jd_enrichment", None)
-            continue
-        # Do not skip full JD inspection just because a search snippet contains
-        # an incidental year count; the actual LinkedIn JD may state a different
-        # experience band in its structured metadata.
         preliminary = match_details(job, config)
-        if preliminary["match"]:
+        hard_mismatch_prefixes = (
+            "excluded title",
+            "excluded role/category",
+            "location outside configured targets",
+            "experience minimum ",
+            "job maximum experience ",
+            "experience range exceeds configured maximum",
+        )
+        hard_mismatch = any(
+            str(reason).lower().startswith(hard_mismatch_prefixes)
+            for reason in preliminary.get("reasons", [])
+        )
+        role_or_skill_signal = any(
+            str(reason).lower().startswith(("role (", "skills:"))
+            for reason in preliminary.get("reasons", [])
+        )
+        if not hard_mismatch and (preliminary["match"] or role_or_skill_signal):
             candidates.append(job)
-        else:
-            job.pop("needs_jd_enrichment", None)
+
+    candidates.sort(key=lambda job: (
+        not bool(job.get("_linkedin_retry_pending")),
+        -(parse_relative(job.get("source_posted_at")) or dt.datetime.min.replace(tzinfo=UTC)).timestamp(),
+    ))
+    candidates = candidates[:LINKEDIN_DETAIL_JOBS_PER_SCAN]
 
     with ThreadPoolExecutor(max_workers=LINKEDIN_DETAIL_WORKERS) as executor:
         futures = [executor.submit(enrich_linkedin_job, job) for job in candidates]

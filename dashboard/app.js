@@ -1394,9 +1394,22 @@
     const text = String(description || '');
     if (job?.source !== 'linkedin') return text;
 
+    const marker = /\bJD:\s*/i.exec(text);
+    if (marker) {
+      const detail = text.slice(marker.index + marker[0].length).trim();
+      if (detail && (job.source_details?.linkedin_details_fetched_at || descriptionContainsHtml(detail))) {
+        return detail;
+      }
+    }
+
+    // Older rows stored the cooldown diagnostic inside the description field.
+    // Do not present that diagnostic or the repeated search-card text as a JD.
+    if (/temporarily limiting full-description requests|full-description requests.*cooldown/i.test(text)) {
+      return 'LinkedIn limited access to this full description. Break-up will retry after the cooldown; open Apply Direct to read the original posting meanwhile.';
+    }
+
     // LinkedIn enrichment appends the full employer description after a "JD:" marker.
     // Hide the repeated search-card summary that precedes it in older stored rows.
-    const marker = /\bJD:\s*/i.exec(text);
     if (!marker) return text;
     const detail = text.slice(marker.index + marker[0].length).trim();
     if (!detail) return text;
@@ -1406,12 +1419,20 @@
   }
 
   function descriptionContainsHtml(value) {
-    return /<\/?(?:a|article|blockquote|br|div|h[1-6]|hr|li|ol|p|pre|section|span|strong|b|em|i|u|ul|table|thead|tbody|tr|td|th)\b[^>]*>/i
-      .test(String(value || ''));
+    const text = String(value || '');
+    const decoded = decodeHtmlEntities(text);
+    const htmlTag = /<\/?(?:a|article|blockquote|br|div|h[1-6]|hr|li|ol|p|pre|section|span|strong|b|em|i|u|ul|table|thead|tbody|tr|td|th)\b[^>]*>/i;
+    return htmlTag.test(text) || htmlTag.test(decoded);
+  }
+
+  function decodeHtmlEntities(value) {
+    const decoder = document.createElement('textarea');
+    decoder.innerHTML = String(value || '');
+    return decoder.value;
   }
 
   function renderHtmlDescription(html) {
-    const parsed = new DOMParser().parseFromString(String(html || ''), 'text/html');
+    const parsed = new DOMParser().parseFromString(decodeHtmlEntities(html), 'text/html');
     const fragment = document.createDocumentFragment();
     const droppedTags = new Set([
       'EMBED', 'IFRAME', 'MATH', 'NOSCRIPT', 'OBJECT', 'SCRIPT', 'STYLE', 'SVG', 'TEMPLATE',
