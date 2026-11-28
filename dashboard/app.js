@@ -1299,8 +1299,11 @@
 
     const descEl = $('inspDescription');
     if (descEl) {
-      const description = job.description || 'The source did not expose a full description in this scan. Use the Apply Direct link to view the complete posting.';
-      if (job.description_format === 'markdown') {
+      const sourceDescription = job.description || 'The source did not expose a full description in this scan. Use the Apply Direct link to view the complete posting.';
+      const description = getDisplayJobDescription(job, sourceDescription);
+      if (descriptionContainsHtml(description)) {
+        descEl.replaceChildren(renderHtmlDescription(description));
+      } else if (job.description_format === 'markdown') {
         descEl.innerHTML = renderMarkdownDescription(description);
       } else {
         descEl.textContent = description;
@@ -1385,6 +1388,78 @@
     }
 
     return blocks.join('');
+  }
+
+  function getDisplayJobDescription(job, description) {
+    const text = String(description || '');
+    if (job?.source !== 'linkedin') return text;
+
+    // LinkedIn enrichment appends the full employer description after a "JD:" marker.
+    // Hide the repeated search-card summary that precedes it in older stored rows.
+    const marker = /\bJD:\s*/i.exec(text);
+    if (!marker) return text;
+    const detail = text.slice(marker.index + marker[0].length).trim();
+    if (!detail) return text;
+    return job.source_details?.linkedin_details_fetched_at || descriptionContainsHtml(detail)
+      ? detail
+      : text;
+  }
+
+  function descriptionContainsHtml(value) {
+    return /<\/?(?:a|article|blockquote|br|div|h[1-6]|hr|li|ol|p|pre|section|span|strong|b|em|i|u|ul|table|thead|tbody|tr|td|th)\b[^>]*>/i
+      .test(String(value || ''));
+  }
+
+  function renderHtmlDescription(html) {
+    const parsed = new DOMParser().parseFromString(String(html || ''), 'text/html');
+    const fragment = document.createDocumentFragment();
+    const droppedTags = new Set([
+      'EMBED', 'IFRAME', 'MATH', 'NOSCRIPT', 'OBJECT', 'SCRIPT', 'STYLE', 'SVG', 'TEMPLATE',
+    ]);
+    const safeTags = {
+      A: 'a', ARTICLE: 'div', B: 'strong', BLOCKQUOTE: 'blockquote', BR: 'br',
+      CODE: 'code', DEL: 's', DIV: 'div', EM: 'em', H1: 'h4', H2: 'h4', H3: 'h4',
+      H4: 'h4', H5: 'h4', H6: 'h4', HR: 'hr', I: 'em', LI: 'li', OL: 'ol',
+      P: 'p', PRE: 'pre', SECTION: 'div', S: 's', SPAN: 'span', STRONG: 'strong',
+      TABLE: 'table', TBODY: 'tbody', TD: 'td', TH: 'th', THEAD: 'thead', TR: 'tr',
+      U: 'u', UL: 'ul',
+    };
+
+    const copySafeNode = (source, parent) => {
+      if (source.nodeType === 3) {
+        parent.appendChild(document.createTextNode(source.nodeValue || ''));
+        return;
+      }
+      if (source.nodeType !== 1) return;
+
+      const sourceTag = source.tagName;
+      if (droppedTags.has(sourceTag)) return;
+      const targetTag = safeTags[sourceTag];
+      if (!targetTag) {
+        source.childNodes.forEach(child => copySafeNode(child, parent));
+        return;
+      }
+
+      const target = document.createElement(targetTag);
+      if (sourceTag === 'A') {
+        const href = source.getAttribute('href');
+        try {
+          const safeUrl = new URL(href || '');
+          if (safeUrl.protocol === 'http:' || safeUrl.protocol === 'https:') {
+            target.href = safeUrl.href;
+            target.target = '_blank';
+            target.rel = 'noopener noreferrer';
+          }
+        } catch {
+          // Keep the link text but discard malformed or non-web destinations.
+        }
+      }
+      parent.appendChild(target);
+      source.childNodes.forEach(child => copySafeNode(child, target));
+    };
+
+    parsed.body.childNodes.forEach(child => copySafeNode(child, fragment));
+    return fragment;
   }
 
   function renderSourceDetails(job) {
