@@ -176,17 +176,23 @@ def usage_summary(*, requester=None) -> dict[str, Any]:
     status = str(raw_status or "").lower()
     period_start = body.get("period_start")
     period_end = body.get("period_end")
-    if period_start is None and period_end is None and raw_status is None:
-        # Hirebase Free accounts have no Stripe subscription window. Their
-        # included allowances reset at 00:00 UTC on the first of each month.
-        utc_now = dt.datetime.now(dt.timezone.utc)
-        month_start = utc_now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-        if month_start.month == 12:
-            next_month = month_start.replace(year=month_start.year + 1, month=1)
+    if raw_status is None:
+        # Free accounts may have either no explicit billing window or a
+        # calendar-month window, depending on which Hirebase billing backend
+        # serves the account.
+        if isinstance(period_start, str) and isinstance(period_end, str):
+            pass
+        elif period_start is None and period_end is None:
+            utc_now = dt.datetime.now(dt.timezone.utc)
+            month_start = utc_now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+            if month_start.month == 12:
+                next_month = month_start.replace(year=month_start.year + 1, month=1)
+            else:
+                next_month = month_start.replace(month=month_start.month + 1)
+            period_start = month_start.isoformat()
+            period_end = next_month.isoformat()
         else:
-            next_month = month_start.replace(month=month_start.month + 1)
-        period_start = month_start.isoformat()
-        period_end = next_month.isoformat()
+            raise HirebaseError("Hirebase usage response contained an incomplete billing period.")
         status = "free"
     elif status in {"active", "trialing"} and isinstance(period_start, str) and isinstance(period_end, str):
         pass
