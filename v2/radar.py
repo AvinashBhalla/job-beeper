@@ -31,7 +31,7 @@ from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from v2 import ats_directory, auth, board_discovery, board_scheduler, company_watch_manifest, global_ats_discovery, google_oauth, google_alerts_gmail, google_alerts_job_verifier, hirebase, theirstack_api, resume_parser, telegram_linking, user_preferences, user_notifications, user_applications
+from v2 import ats_directory, auth, board_discovery, board_scheduler, company_watch_manifest, global_ats_discovery, google_oauth, google_alerts_gmail, google_alerts_job_verifier, hirebase, theirstack_api, brightdata_linkedin, resume_parser, telegram_linking, user_preferences, user_notifications, user_applications
 
 from v2.dedupe import auto_link_allowed, canonical_identity, canonical_match_score, canonicalize_url
 from v2.gemini_extractor import cached_matcher_experience, shadow_extract_jobs, shadow_status
@@ -103,8 +103,12 @@ HIREBASE_PROVIDER_DAILY_JOBS = 4
 THEIRSTACK_API_MAX_MONTHLY_CREDITS = 200  # Keep 150 of the 350-credit free balance for other workspace use.
 THEIRSTACK_API_MAX_DAILY_CREDITS = 8
 THEIRSTACK_API_MAX_REQUEST_CREDITS = 8
-PUBLIC_ATS_RATE_LIMIT_SOURCES = frozenset({"workday", "smartrecruiters", "workable", "keka", "darwinbox", "hirebase", "theirstack_api"})
-INITIAL_SNAPSHOT_BASELINE_SOURCES = frozenset({"lever", "workday", "hirebase", "theirstack_api"})
+BRIGHTDATA_MAX_MONTHLY_RECORDS = 4000  # Keep 1,000 of the 5,000 free records unallocated.
+BRIGHTDATA_MAX_DAILY_RECORDS = 150
+BRIGHTDATA_MAX_REQUEST_RECORDS = 6
+BRIGHTDATA_MIN_TRIGGER_INTERVAL_SECONDS = 3600
+PUBLIC_ATS_RATE_LIMIT_SOURCES = frozenset({"workday", "smartrecruiters", "workable", "keka", "darwinbox", "hirebase", "theirstack_api", "brightdata_linkedin"})
+INITIAL_SNAPSHOT_BASELINE_SOURCES = frozenset({"lever", "workday", "hirebase", "theirstack_api", "brightdata_linkedin"})
 
 app = FastAPI(title="Job Radar V2", version="2.0.0")
 
@@ -248,6 +252,12 @@ def _merge_config(defaults: dict[str, Any], current: dict[str, Any]) -> dict[str
     # enable inbound ingestion during a config migration.
     if current_version < 18 <= default_version:
         merged.setdefault("source_enabled", {})["theirstack"] = False
+    # Version 20 adds Bright Data as an independently capped dev backup.
+    # Honor the environment's repository default (enabled only in dev).
+    if current_version < 20 <= default_version:
+        merged.setdefault("source_enabled", {})["brightdata_linkedin"] = bool(
+            defaults.get("source_enabled", {}).get("brightdata_linkedin", False)
+        )
     # Version 19 adds budgeted TheirStack API polling. The environment's
     # explicit repository default decides whether it is enabled (dev only).
     if isinstance(defaults.get("source_enabled"), dict):
@@ -278,6 +288,10 @@ def _merge_config(defaults: dict[str, Any], current: dict[str, Any]) -> dict[str
             merged["source_enabled"]["hirebase"] = False
         if current_version < 18 <= default_version:
             merged["source_enabled"]["theirstack"] = False
+        if current_version < 20 <= default_version:
+            merged["source_enabled"]["brightdata_linkedin"] = bool(
+                defaults.get("source_enabled", {}).get("brightdata_linkedin", False)
+            )
     return merged
 
 
@@ -628,6 +642,7 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
         "hirebase": bool(source_enabled.get("hirebase", False)),
         "theirstack": bool(source_enabled.get("theirstack", False)),
         "theirstack_api": bool(source_enabled.get("theirstack_api", False)),
+        "brightdata_linkedin": bool(source_enabled.get("brightdata_linkedin", False)),
     }
     if config["source_enabled"]["hirebase"] and not hirebase.api_key_configured():
         raise HTTPException(status_code=422, detail="Configure HIREBASE_API_KEY in the isolated server environment before enabling Hirebase.")
@@ -640,6 +655,11 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(
             status_code=422,
             detail="Configure THEIRSTACK_API_KEY in the isolated server environment before enabling TheirStack API polling.",
+        )
+    if config["source_enabled"]["brightdata_linkedin"] and not brightdata_linkedin.api_key_configured():
+        raise HTTPException(
+            status_code=422,
+            detail="Configure BRIGHTDATA_API_KEY in the isolated server environment before enabling Bright Data LinkedIn discovery.",
         )
     if config["source_enabled"]["workday"] and not normalized_workday_boards:
         raise HTTPException(
@@ -674,6 +694,7 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
             "darwinbox": 120,
             "hirebase": 86400,
             "theirstack_api": 3600,
+            "brightdata_linkedin": 300,
         }.items()
     }
 
@@ -1257,6 +1278,36 @@ def init_db() -> None:
         )
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_theirstack_api_job_queue_status ON theirstack_api_job_queue(status, received_at)")
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS brightdata_linkedin_usage_ledger (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT NOT NULL,
+            period_start TEXT NOT NULL,
+            requested_records INTEGER NOT NULL,
+            charged_records INTEGER,
+            reserved_records INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL,
+            snapshot_id TEXT,
+            completed_at TEXT
+        )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_brightdata_linkedin_usage_period ON brightdata_linkedin_usage_ledger(period_start, created_at)")
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS brightdata_linkedin_job_queue (
+            provider_job_id TEXT PRIMARY KEY,
+            payload_json TEXT NOT NULL,
+            received_at TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending'
+        )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_brightdata_linkedin_job_queue_status ON brightdata_linkedin_job_queue(status, received_at)")
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS brightdata_linkedin_runtime (
+            state_key TEXT PRIMARY KEY,
+            state_value TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """)
         conn.execute("""
         CREATE TABLE IF NOT EXISTS source_feed_state (
             source TEXT PRIMARY KEY,
@@ -7522,6 +7573,299 @@ def theirstack_api_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
     return _theirstack_api_pending_jobs()
 
 
+def _brightdata_period_start(at: dt.datetime | None = None) -> str:
+    current = (at or dt.datetime.now(UTC)).astimezone(UTC)
+    return current.replace(day=1, hour=0, minute=0, second=0, microsecond=0).isoformat()
+
+
+def _brightdata_reserve(now_iso: str, period_start: str, today_start: str) -> tuple[int, int] | None:
+    with db_lock, connect_sqlite(DB_PATH) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        monthly, daily = conn.execute(
+            """SELECT
+                 COALESCE(SUM(CASE WHEN period_start=? THEN
+                   CASE WHEN status IN ('reserved','running','unknown') THEN reserved_records ELSE COALESCE(charged_records,0) END
+                   ELSE 0 END),0),
+                 COALESCE(SUM(CASE WHEN created_at>=? THEN
+                   CASE WHEN status IN ('reserved','running','unknown') THEN reserved_records ELSE COALESCE(charged_records,0) END
+                   ELSE 0 END),0)
+               FROM brightdata_linkedin_usage_ledger
+               WHERE status IN ('reserved','running','unknown','complete')""",
+            (period_start, today_start),
+        ).fetchone()
+        amount = min(
+            BRIGHTDATA_MAX_REQUEST_RECORDS,
+            BRIGHTDATA_MAX_MONTHLY_RECORDS - int(monthly or 0),
+            BRIGHTDATA_MAX_DAILY_RECORDS - int(daily or 0),
+        )
+        if amount <= 0:
+            conn.rollback()
+            return None
+        cursor = conn.execute(
+            """INSERT INTO brightdata_linkedin_usage_ledger(
+                   created_at,period_start,requested_records,reserved_records,status
+               ) VALUES(?,?,?,?,'reserved')""",
+            (now_iso, period_start, amount, amount),
+        )
+        conn.commit()
+        return int(cursor.lastrowid), amount
+
+
+def _brightdata_finish_reservation(
+    ledger_id: int, *, status: str, charged_records: int | None = None,
+    snapshot_id: str | None = None, completed_at: str | None = None,
+) -> None:
+    allowed = {"running", "unknown", "failed", "complete"}
+    if status not in allowed:
+        raise ValueError("Invalid Bright Data usage status.")
+    with db_lock, connect_sqlite(DB_PATH) as conn:
+        conn.execute(
+            """UPDATE brightdata_linkedin_usage_ledger SET status=?,charged_records=?,
+                   snapshot_id=COALESCE(?,snapshot_id),completed_at=? WHERE id=?""",
+            (status, charged_records, snapshot_id, completed_at, ledger_id),
+        )
+        conn.commit()
+
+
+def _brightdata_state_get(key: str, default: str = "0") -> str:
+    with connect_sqlite(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT state_value FROM brightdata_linkedin_runtime WHERE state_key=?", (key,)
+        ).fetchone()
+    return str(row[0]) if row else default
+
+
+def _brightdata_state_set(key: str, value: str) -> None:
+    with db_lock, connect_sqlite(DB_PATH) as conn:
+        conn.execute(
+            """INSERT INTO brightdata_linkedin_runtime(state_key,state_value,updated_at)
+               VALUES(?,?,?) ON CONFLICT(state_key) DO UPDATE SET
+                 state_value=excluded.state_value,updated_at=excluded.updated_at""",
+            (key, value, iso(now()) or ""),
+        )
+        conn.commit()
+
+
+def _brightdata_request(method: str, endpoint: str, **kwargs):
+    started = time.monotonic()
+    try:
+        response = requests.request(method, endpoint, **kwargs)
+    except Exception:
+        _record_source_request(
+            "brightdata_linkedin", status_code=None,
+            duration_ms=(time.monotonic() - started) * 1000, exception=True,
+        )
+        raise
+    _record_source_request(
+        "brightdata_linkedin", status_code=getattr(response, "status_code", None),
+        duration_ms=(time.monotonic() - started) * 1000,
+    )
+    return response
+
+
+def _brightdata_query_inputs(config: dict[str, Any], limit: int) -> tuple[list[dict[str, str]], int]:
+    roles = config.get("target_roles", [])
+    locations = config.get("locations", [])
+    country_codes = {
+        "india": "IN", "canada": "CA", "united states": "US", "usa": "US",
+        "united kingdom": "GB", "uk": "GB", "australia": "AU", "germany": "DE",
+        "france": "FR", "singapore": "SG", "netherlands": "NL",
+    }
+    pairs: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for role in roles if isinstance(roles, list) else []:
+        if not isinstance(role, str) or not role.strip():
+            continue
+        for raw_location in locations if isinstance(locations, list) else []:
+            if not isinstance(raw_location, str) or not raw_location.strip():
+                continue
+            parts = [part.strip() for part in raw_location.split(",") if part.strip()]
+            country = parts[-1] if parts else raw_location.strip()
+            code = country_codes.get(country.casefold())
+            location = parts[0] if len(parts) > 1 else parts[0]
+            keyword = re.sub(r"\s+", " ", role).strip()[:100]
+            if "remote" in raw_location.casefold():
+                location = country
+                keyword = f"remote {keyword}"[:120]
+            identity = (location.casefold(), keyword.casefold())
+            if identity in seen:
+                continue
+            seen.add(identity)
+            item = {"location": location[:120], "keyword": keyword}
+            if code:
+                item["country"] = code
+            pairs.append(item)
+    if not pairs:
+        return [], 0
+    try:
+        cursor = max(0, int(_brightdata_state_get("query_cursor"))) % len(pairs)
+    except (TypeError, ValueError):
+        cursor = 0
+    count = min(limit, len(pairs))
+    selected = [pairs[(cursor + offset) % len(pairs)] for offset in range(count)]
+    return selected, (cursor + count) % len(pairs)
+
+
+def _brightdata_pending_jobs() -> list[dict[str, Any]]:
+    with connect_sqlite(DB_PATH) as conn:
+        rows = conn.execute(
+            """SELECT provider_job_id,payload_json FROM brightdata_linkedin_job_queue
+               WHERE status='pending' ORDER BY received_at LIMIT 50"""
+        ).fetchall()
+    normalized: list[dict[str, Any]] = []
+    pending_ids: list[str] = []
+    rejected: list[str] = []
+    for provider_id, payload in rows:
+        try:
+            raw = json.loads(payload)
+        except (TypeError, json.JSONDecodeError):
+            raw = None
+        parsed = brightdata_linkedin.normalize_provider_job(raw) if isinstance(raw, dict) else None
+        if not parsed:
+            rejected.append(str(provider_id))
+            continue
+        normalized.append(normalize_job(
+            "brightdata_linkedin", parsed["source_job_id"], parsed["company"],
+            parsed["title"], parsed["location"], parsed["url"],
+            parsed["posted_at"], parsed["posted_precision"], parsed["description"],
+            description_format="plain", source_details=parsed["source_details"],
+        ))
+        pending_ids.append(str(provider_id))
+    if rejected:
+        with db_lock, connect_sqlite(DB_PATH) as conn:
+            conn.executemany(
+                "UPDATE brightdata_linkedin_job_queue SET status='rejected' WHERE provider_job_id=?",
+                ((value,) for value in rejected),
+            )
+            conn.commit()
+    source_state.setdefault("brightdata_linkedin", {})["pending_job_ids"] = pending_ids
+    return normalized
+
+
+def _brightdata_commit_pending_jobs() -> None:
+    ids = source_state.setdefault("brightdata_linkedin", {}).pop("pending_job_ids", [])
+    clean_ids = [str(value) for value in ids if str(value).isdigit()]
+    if clean_ids:
+        with db_lock, connect_sqlite(DB_PATH) as conn:
+            conn.executemany(
+                "UPDATE brightdata_linkedin_job_queue SET status='ingested' WHERE provider_job_id=? AND status='pending'",
+                ((value,) for value in clean_ids),
+            )
+            conn.commit()
+
+
+def brightdata_linkedin_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
+    """Supplement LinkedIn discovery with one budgeted async Bright Data batch."""
+    if not brightdata_linkedin.api_key_configured():
+        raise RuntimeError("Bright Data LinkedIn source enabled but BRIGHTDATA_API_KEY is not configured")
+    pending_jobs = _brightdata_pending_jobs()
+    if pending_jobs:
+        return pending_jobs
+
+    with connect_sqlite(DB_PATH) as conn:
+        running = conn.execute(
+            """SELECT id,snapshot_id,reserved_records FROM brightdata_linkedin_usage_ledger
+               WHERE status='running' AND snapshot_id IS NOT NULL ORDER BY id LIMIT 1"""
+        ).fetchone()
+    if running:
+        ledger_id, snapshot_id, reserved = int(running[0]), str(running[1]), int(running[2])
+        try:
+            progress = brightdata_linkedin.snapshot_progress(snapshot_id, requester=_brightdata_request)
+            if progress["status"] in {"starting", "running"}:
+                return []
+            if progress["status"] in {"failed", "canceled"}:
+                _brightdata_finish_reservation(
+                    ledger_id, status="failed", charged_records=0, completed_at=iso(now()) or "",
+                )
+                log.warning("brightdata_linkedin snapshot ended with status=%s", progress["status"])
+                return []
+            records = brightdata_linkedin.download_snapshot(
+                snapshot_id, max_records=reserved, requester=_brightdata_request,
+            )
+        except brightdata_linkedin.BrightDataApiError as exc:
+            response = getattr(exc, "response", None)
+            status_code = getattr(response, "status_code", None)
+            if status_code == 429:
+                _set_source_rate_limit("brightdata_linkedin", response, default_seconds=900, maximum_seconds=21_600)
+            elif status_code in {400, 401, 402, 403, 404}:
+                _brightdata_finish_reservation(
+                    ledger_id, status="failed", charged_records=0, completed_at=iso(now()) or "",
+                )
+            log.warning("brightdata_linkedin snapshot retrieval failed: %s", str(exc))
+            return []
+        received_at = iso(now()) or ""
+        with db_lock, connect_sqlite(DB_PATH) as conn:
+            for record in records:
+                normalized = brightdata_linkedin.normalize_provider_job(record)
+                if not normalized:
+                    continue
+                conn.execute(
+                    """INSERT OR IGNORE INTO brightdata_linkedin_job_queue(
+                           provider_job_id,payload_json,received_at,status
+                       ) VALUES(?,?,?,'pending')""",
+                    (normalized["source_job_id"], json.dumps(record, ensure_ascii=False, separators=(",", ":")), received_at),
+                )
+            conn.execute(
+                "UPDATE brightdata_linkedin_usage_ledger SET status='complete',charged_records=?,completed_at=? WHERE id=?",
+                (len(records), received_at, ledger_id),
+            )
+            conn.commit()
+        _record_source_page("brightdata_linkedin", True)
+        return _brightdata_pending_jobs()
+
+    current = dt.datetime.now(UTC)
+    now_iso = current.isoformat()
+    with connect_sqlite(DB_PATH) as conn:
+        last = conn.execute(
+            "SELECT created_at FROM brightdata_linkedin_usage_ledger ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    if last:
+        try:
+            last_at = dt.datetime.fromisoformat(str(last[0]).replace("Z", "+00:00"))
+            if last_at.tzinfo is None:
+                last_at = last_at.replace(tzinfo=UTC)
+            if (current - last_at.astimezone(UTC)).total_seconds() < BRIGHTDATA_MIN_TRIGGER_INTERVAL_SECONDS:
+                return []
+        except ValueError:
+            return []
+    period_start = _brightdata_period_start(current)
+    today_start = current.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+    query_inputs, _ = _brightdata_query_inputs(config, BRIGHTDATA_MAX_REQUEST_RECORDS)
+    if not query_inputs:
+        log.info("brightdata_linkedin: no configured target role/location queries")
+        return []
+    reservation = _brightdata_reserve(now_iso, period_start, today_start)
+    if reservation is None:
+        log.info("brightdata_linkedin: poll skipped; local daily or monthly record cap reached")
+        return []
+    ledger_id, reserved_records = reservation
+    query_inputs, next_cursor = _brightdata_query_inputs(config, reserved_records)
+    try:
+        snapshot_id = brightdata_linkedin.trigger_keyword_discovery(
+            query_inputs, max_records=reserved_records, requester=_brightdata_request,
+        )
+    except brightdata_linkedin.BrightDataApiError as exc:
+        response = getattr(exc, "response", None)
+        status_code = getattr(response, "status_code", None)
+        uncertain = (
+            response is None or status_code is None or status_code >= 500 or status_code == 200
+        )
+        _brightdata_finish_reservation(
+            ledger_id, status="unknown" if uncertain else "failed",
+            charged_records=None if uncertain else 0,
+            completed_at=None if uncertain else (iso(now()) or ""),
+        )
+        if status_code == 429:
+            _set_source_rate_limit("brightdata_linkedin", response, default_seconds=900, maximum_seconds=21_600)
+        _record_source_page("brightdata_linkedin", False)
+        raise
+    _brightdata_finish_reservation(ledger_id, status="running", snapshot_id=snapshot_id)
+    _brightdata_state_set("query_cursor", str(next_cursor))
+    _record_source_page("brightdata_linkedin", True)
+    log.info("brightdata_linkedin: snapshot started; reserved_records=%s", reserved_records)
+    return []
+
+
 def _text_or_empty(value: Any) -> str:
     return value.strip()[:80] if isinstance(value, str) else ""
 
@@ -7540,6 +7884,7 @@ COLLECTORS = {
     "darwinbox": darwinbox_collect,
     "hirebase": hirebase_collect,
     "theirstack_api": theirstack_api_collect,
+    "brightdata_linkedin": brightdata_linkedin_collect,
 }
 SOURCE_NAMES = (*tuple(COLLECTORS), "theirstack")
 
@@ -7570,6 +7915,8 @@ def run_source(
     if source == "hirebase":
         runtime_at_start.pop("pending_watermarks", None)
     elif source == "theirstack_api":
+        runtime_at_start.pop("pending_job_ids", None)
+    elif source == "brightdata_linkedin":
         runtime_at_start.pop("pending_job_ids", None)
     elif source == "workday":
         runtime_at_start.pop("pending_board_states", None)
@@ -7638,6 +7985,8 @@ def run_source(
             _hirebase_commit_pending_watermarks()
         elif source == "theirstack_api":
             _theirstack_api_commit_pending_jobs()
+        elif source == "brightdata_linkedin":
+            _brightdata_commit_pending_jobs()
         elif source == "workday":
             _workday_commit_pending_board_states()
         board_baseline_suppressed = suppress_activated_board_inventory(source)
@@ -8089,6 +8438,7 @@ async def startup() -> None:
     restore_source_rate_limit_state("darwinbox")
     restore_source_rate_limit_state("hirebase")
     restore_source_rate_limit_state("theirstack_api")
+    restore_source_rate_limit_state("brightdata_linkedin")
     ensure_runtime_config()
     config = get_config()
     refresh_job_evaluations(config)
@@ -10512,6 +10862,55 @@ def theirstack_api_status():
             "pending_jobs": int(pending[0] or 0) if pending else 0,
         },
         "note": "Hourly dev-only backup polling. Each returned job costs one TheirStack credit; webhook/API usage outside this app is not counted in the local ledger.",
+    }
+
+
+@app.get("/api/brightdata-linkedin/status", dependencies=[Depends(require_admin)])
+def brightdata_linkedin_status():
+    """Return safe Bright Data dev-poller status without exposing its API key."""
+    config = get_config()
+    current = dt.datetime.now(UTC)
+    period_start = _brightdata_period_start(current)
+    today_start = current.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+    with connect_sqlite(DB_PATH) as conn:
+        usage = conn.execute(
+            """SELECT
+                 COALESCE(SUM(CASE WHEN period_start=? AND status IN ('reserved','running','unknown','complete')
+                   THEN CASE WHEN status IN ('reserved','running','unknown') THEN reserved_records ELSE COALESCE(charged_records,0) END ELSE 0 END),0),
+                 COALESCE(SUM(CASE WHEN created_at>=? AND status IN ('reserved','running','unknown','complete')
+                   THEN CASE WHEN status IN ('reserved','running','unknown') THEN reserved_records ELSE COALESCE(charged_records,0) END ELSE 0 END),0),
+                 SUM(CASE WHEN period_start=? AND status='unknown' THEN 1 ELSE 0 END),
+                 COUNT(*),MAX(created_at),
+                 SUM(CASE WHEN status='running' THEN 1 ELSE 0 END)
+               FROM brightdata_linkedin_usage_ledger""",
+            (period_start, today_start, period_start),
+        ).fetchone()
+        pending = conn.execute(
+            "SELECT COUNT(*) FROM brightdata_linkedin_job_queue WHERE status='pending'"
+        ).fetchone()
+    monthly_used, daily_used = int(usage[0] or 0), int(usage[1] or 0)
+    return {
+        "api_key_configured": brightdata_linkedin.api_key_configured(),
+        "source_enabled": bool(config.get("source_enabled", {}).get("brightdata_linkedin", False)),
+        "poll_seconds": int(config.get("poll_seconds", {}).get("brightdata_linkedin", 300)),
+        "dataset_id": brightdata_linkedin.LINKEDIN_JOBS_DATASET_ID,
+        "budget": {
+            "monthly_hard_cap": BRIGHTDATA_MAX_MONTHLY_RECORDS,
+            "daily_hard_cap": BRIGHTDATA_MAX_DAILY_RECORDS,
+            "max_records_per_snapshot": BRIGHTDATA_MAX_REQUEST_RECORDS,
+            "free_monthly_allowance": 5000,
+            "reserved_for_other_account_use": 1000,
+            "locally_counted_period_records": monthly_used,
+            "locally_counted_today_records": daily_used,
+            "remaining_local_monthly_records": max(0, BRIGHTDATA_MAX_MONTHLY_RECORDS - monthly_used),
+            "remaining_local_daily_records": max(0, BRIGHTDATA_MAX_DAILY_RECORDS - daily_used),
+            "uncertain_requests": int(usage[2] or 0),
+            "ledger_rows": int(usage[3] or 0),
+            "last_request_at": usage[4],
+            "running_snapshots": int(usage[5] or 0),
+            "pending_jobs": int(pending[0] or 0) if pending else 0,
+        },
+        "note": "Dev-only backup search. Triggered snapshots are limited to one per hour and six records each; Bright Data account usage outside this service is not included in the local ledger.",
     }
 
 

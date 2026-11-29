@@ -7,7 +7,8 @@
     "ashby": 1800,
     "lever": 1800,
     "hirebase": 86400,
-    "theirstack_api": 3600
+    "theirstack_api": 3600,
+    "brightdata_linkedin": 300
   },
   "locations": [
     "Bengaluru, Karnataka, India",
@@ -113,9 +114,10 @@
     "lever": false,
     "hirebase": false,
     "theirstack": false,
-    "theirstack_api": true
+    "theirstack_api": true,
+    "brightdata_linkedin": true
   },
-  "config_version": 19,
+  "config_version": 20,
   "greenhouse_boards": [
     {
       "token": "coinbase",
