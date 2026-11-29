@@ -292,6 +292,13 @@ def _merge_config(defaults: dict[str, Any], current: dict[str, Any]) -> dict[str
             merged["source_enabled"]["brightdata_linkedin"] = bool(
                 defaults.get("source_enabled", {}).get("brightdata_linkedin", False)
             )
+    # Version 22 changes Hirebase from a once-daily sampler to a cheap,
+    # five-minute fallback check. Actual metered searches remain gated by
+    # upstream availability, a LinkedIn-only query, and the monthly hard cap.
+    if current_version < 22 <= default_version:
+        merged.setdefault("poll_seconds", {})["hirebase"] = max(
+            300, int(defaults.get("poll_seconds", {}).get("hirebase", 300) or 300)
+        )
     return merged
 
 

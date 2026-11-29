@@ -117,7 +117,7 @@
     "theirstack_api": true,
     "brightdata_linkedin": true
   },
-  "config_version": 21,
+  "config_version": 22,
   "greenhouse_boards": [
     {
       "token": "coinbase",
