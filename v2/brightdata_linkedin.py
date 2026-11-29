@@ -7,6 +7,7 @@ budget before starting a snapshot.
 from __future__ import annotations
 
 import datetime as dt
+import html
 import json
 import os
 import re
@@ -14,6 +15,7 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import requests
+from bs4 import BeautifulSoup
 
 API_BASE = "https://api.brightdata.com"
 LINKEDIN_JOBS_DATASET_ID = "gd_lpfll7v5hcqtkxl6l"
@@ -103,17 +105,27 @@ def trigger_keyword_discovery(
         raise ValueError("Bright Data discovery requires between 1 and 20 query inputs.")
     if isinstance(max_records, bool) or not isinstance(max_records, int) or not 1 <= max_records <= 20:
         raise ValueError("Bright Data max_records must be between 1 and 20.")
-    clean_inputs: list[dict[str, str]] = []
+    clean_inputs: list[dict[str, Any]] = []
     for item in inputs:
         location = str(item.get("location") or "").strip()[:160]
         keyword = re.sub(r"\s+", " ", str(item.get("keyword") or "")).strip()[:120]
         country = str(item.get("country") or "").strip().upper()
         if not location or not keyword:
             raise ValueError("Bright Data query inputs require both location and keyword.")
-        clean = {"location": location, "keyword": keyword}
+        clean: dict[str, Any] = {
+            "location": location,
+            "keyword": keyword,
+            "time_range": "Past 24 hours",
+            "job_type": "",
+            "experience_level": "",
+            "remote": "",
+            "company": "",
+            "selective_search": False,
+            "jobs_to_not_include": [],
+            "location_radius": "",
+        }
         if re.fullmatch(r"[A-Z]{2}", country):
             clean["country"] = country
-        clean["time_range"] = "Past 24 hours"
         clean_inputs.append(clean)
 
     response = _request(
@@ -124,9 +136,13 @@ def trigger_keyword_discovery(
             "include_errors": "true",
             "type": "discover_new",
             "discover_by": "keyword",
-            "limit_multiple_results": max_records,
+            # The number of inputs is already capped by the local reservation;
+            # one result per input keeps provider billing within that budget.
+            "limit_per_input": "1",
         },
-        json_body={"input": clean_inputs, "limit_per_input": 1},
+        # Bright Data's LinkedIn keyword-discovery scraper expects a bare list
+        # of discovery inputs (unlike the generic wrapped dataset examples).
+        json_body=clean_inputs,
         requester=requester,
     )
     body = _response_json(response, description="discovery trigger")
@@ -245,13 +261,32 @@ def normalize_provider_job(item: dict[str, Any]) -> dict[str, Any] | None:
     location = _bounded_text(item.get("job_location") or item.get("location"), 240)
     if not posting_id or not url or not title or not company:
         return None
-    description = _bounded_text(
-        item.get("job_description") or item.get("description") or item.get("job_summary") or item.get("summary"),
-        6000,
+    description_raw = (
+        item.get("job_description_formatted")
+        or item.get("job_description")
+        or item.get("description")
+        or item.get("job_summary")
+        or item.get("summary")
     )
-    posted_at, precision = _posted_at(
-        item.get("timestamp") or item.get("date_posted") or item.get("date_posted_parsed")
-    )
+    description = ""
+    if isinstance(description_raw, str):
+        # The LinkedIn Jobs dataset returns its richest JD in
+        # job_description_formatted, which may contain HTML markup. Store
+        # readable plain text so expanded views never expose raw tags.
+        parsed_description = BeautifulSoup(html.unescape(description_raw), "html.parser")
+        lines = [
+            re.sub(r"\s+", " ", line).strip()
+            for line in parsed_description.get_text("\n", strip=True).splitlines()
+        ]
+        description = "\n".join(line for line in lines if line)[:6000]
+    posted_at, precision = None, "unknown"
+    for posted_value in (
+        item.get("job_posted_date"), item.get("date_posted_parsed"),
+        item.get("date_posted"), item.get("timestamp"),
+    ):
+        posted_at, precision = _posted_at(posted_value)
+        if posted_at is not None:
+            break
     return {
         "source_job_id": posting_id,
         "company": company,
@@ -267,5 +302,6 @@ def normalize_provider_job(item: dict[str, Any]) -> dict[str, Any] | None:
             ),
             "brightdata_company_id": _bounded_text(item.get("company_id"), 80),
             "brightdata_job_posting_id": posting_id,
+            "brightdata_apply_link": _bounded_text(item.get("apply_link"), 1000),
         },
     }
