@@ -7353,6 +7353,7 @@ Owner Desktop report reviewed and supplemented in docs/DESKTOP_QA_FOLLOWUP_2026-
 
 ## 2026-11-29 — TheirStack webhook integration
 
+- Code commit `106620c18a3511c0ce83e4902f871bbf42b9914e` is pushed to `origin/v2-live-radar`; the remote branch head was verified at that SHA. This is a Git dev-branch update only. The VM service on port 8001 has not been rebuilt, so the running app does not yet include this feature.
 - Added TheirStack as an additive inbound `job.new` webhook source on `v2-live-radar`; existing LinkedIn, relay and ATS collectors are unchanged. The signed webhook handler stores the provider job ID, Markdown description when supplied, employer final URL (when valid HTTPS), location, seniority/work-mode metadata and technology slugs, then uses existing dedupe, matching, and notification decisions. Provider technology slugs contribute to skill scoring only; they do not assign a role category.
 - Security/operations: HMAC-SHA256 raw-body verification with constant-time comparison; 1 MiB JSON cap; URL validation without fetching URLs; idempotency table for event IDs; source health/latency/dedupe inclusion. No API key or provider call is used by this inbound path. Provider webhook events still consume account credits; keep TheirStack daily limits configured.
 - Disabled by default as config version 18. Admin source toggle cannot be enabled unless `THEIRSTACK_WEBHOOK_SECRET` is configured in the isolated server environment. `.env.feature.example` contains only an empty placeholder. No secret was accessed or added.

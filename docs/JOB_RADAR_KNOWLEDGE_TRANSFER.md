@@ -4119,6 +4119,7 @@ Read docs/DESKTOP_QA_FOLLOWUP_2026-11-10.md. Anonymous scheduler endpoint now in
 
 ## 2026-11-29 — TheirStack provider integration handoff
 
+- Code commit `106620c18a3511c0ce83e4902f871bbf42b9914e` is pushed to `origin/v2-live-radar`, and the remote branch head matches. This does not mean the shared VM service on port 8001 has been rebuilt; the running dev app is unchanged so far.
 - Implemented on `v2-live-radar`: disabled-by-default `theirstack` source, signed inbound `job.new` route, event/job idempotency, source-health reporting, and admin toggle. It routes payloads through existing shared dedupe/evaluation/notification logic. TheirStack technology slugs are skill-scoring evidence only and do not infer a role category.
 - Required server secret: `THEIRSTACK_WEBHOOK_SECRET` (minimum 16 characters; recommend 32+). Never put its value in source control or chat. The default dev config stays disabled until secret is present and admin enables the source.
 - Required network setup: the VM dev server is loopback-only on `127.0.0.1:8001`; TheirStack needs a public HTTPS callback to `/api/webhooks/theirstack`. Do not expose port 8001 directly. Configure a narrowly scoped tunnel or HTTPS proxy before enabling the webhook.

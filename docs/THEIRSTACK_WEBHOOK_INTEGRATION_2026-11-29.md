@@ -2,7 +2,7 @@
 
 ## Decision
 
-Use TheirStack's `job.new` webhook as an additive, vendor-provided job feed. It does not replace LinkedIn or the existing ATS/relay collectors. It does not poll TheirStack's search API; webhook events still consume credits according to the account plan. TheirStack documents one job record per event, full job fields including Markdown description, a stable event ID, and a job ID. The receiver stores the employer posting URL, description, location, seniority/work mode metadata, and technology slugs, then sends the job through the existing dedupe, evaluation, and notification pipeline.
+Use TheirStack's `job.new` webhook as an additive, vendor-provided job feed. It does not replace LinkedIn or the existing ATS/relay collectors. It does not poll TheirStack's search API; webhook events still consume credits according to the account plan. TheirStack documents one job record per event, a stable event ID and job ID, and a Markdown description field that may be absent. When present, the receiver stores the description alongside the employer posting URL, location, seniority/work-mode metadata, and technology slugs, then sends the job through the existing dedupe, evaluation, and notification pipeline.
 
 This is an ingestion integration, not a freshness guarantee. TheirStack's webhook event is sent when a job in a saved search is discovered by TheirStack. Its documentation describes a default scan interval of 10 minutes, while upstream sources can be refreshed on different schedules. It therefore cannot promise discovery within 120 seconds or that it will always beat applicants.
 
