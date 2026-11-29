@@ -101,7 +101,9 @@ class HirebaseLedgerTests(unittest.TestCase):
 
         def search(payload, requester=None):
             calls.append(("search", payload["job_board"][0], dict(payload)))
-            self.assertEqual(payload["limit"], 4)  # fixed page size preserves page boundaries
+            # Never request beyond the provider's estimate, even when the
+            # configured per-request page cap is larger.
+            self.assertEqual(payload["limit"], 1)
             return [item], {"included_used": 1, "included_remaining": 499}, {
                 "page": 3, "total_pages": 5, "total_count": 18,
             }
