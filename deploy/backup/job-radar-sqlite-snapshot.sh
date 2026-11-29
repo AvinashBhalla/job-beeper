@@ -18,7 +18,9 @@ docker inspect "$CONTAINER" >/dev/null
 [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER")" == "true" ]]
 docker exec "$CONTAINER" true >/dev/null
 
-inside="/tmp/production-jobs-$TODAY.$$"
+# Keep large snapshots on the persistent data volume. The application image
+# uses a small, bounded /tmp tmpfs and production databases exceed that size.
+inside="/data/.production-jobs-$TODAY.$$"
 staged="$BACKUP_DIR/.production-jobs-$TODAY.sqlite3.tmp.$$"
 alias_staged="$BACKUP_DIR/.production-jobs.sqlite3.tmp.$$"
 cleanup() {
@@ -80,7 +82,7 @@ current_db="$BACKUP_DIR/production-jobs.sqlite3"
 # database bytes) and is deliberately outside the dated retention pattern.
 legacy_db="$BACKUP_DIR/production-jobs-legacy-pre-retention.sqlite3"
 if [[ -f "$current_db" && ! -e "$legacy_db" ]]; then
-  legacy_tmp="$BACKUP_DIR/.production-jobs-legacy-pre-retention.tmp.$"
+  legacy_tmp="$BACKUP_DIR/.production-jobs-legacy-pre-retention.tmp.$$"
   ln "$current_db" "$legacy_tmp"
   chown root:root "$legacy_tmp"
   chmod 0600 "$legacy_tmp"
@@ -111,7 +113,7 @@ snapshot_file() {
   local dated_name="$2"
   local current_name="$3"
   local tmp="$BACKUP_DIR/.$dated_name.tmp.$$"
-  local alias_tmp="$BACKUP_DIR/.$current_name.tmp.$"
+  local alias_tmp="$BACKUP_DIR/.$current_name.tmp.$$"
   (
     trap 'rm -f "$tmp" "$alias_tmp"' EXIT
     cp -- "$source" "$tmp"

@@ -134,7 +134,11 @@ class ProfileTaxonomyRequestTests(unittest.TestCase):
                 request = Request(scope)
                 request.state.auth_method = "clerk"
                 with patch.object(radar.candidate_profile, "onboarding_state", return_value={"required": True}):
-                    self.assertEqual(radar.require_authenticated(request, self.member), self.member)
+                    dependency = radar.require_authenticated(request, self.member)
+                    try:
+                        self.assertEqual(next(dependency), self.member)
+                    finally:
+                        dependency.close()
 
         request = Request({
             "type": "http", "http_version": "1.1", "method": "GET", "scheme": "http",
@@ -143,8 +147,12 @@ class ProfileTaxonomyRequestTests(unittest.TestCase):
         })
         request.state.auth_method = "clerk"
         with patch.object(radar.candidate_profile, "onboarding_state", return_value={"required": True}):
-            with self.assertRaises(HTTPException) as raised:
-                radar.require_authenticated(request, self.member)
+            dependency = radar.require_authenticated(request, self.member)
+            try:
+                with self.assertRaises(HTTPException) as raised:
+                    next(dependency)
+            finally:
+                dependency.close()
         self.assertEqual(raised.exception.status_code, 428)
 
 

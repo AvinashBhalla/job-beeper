@@ -74,7 +74,11 @@ def parse_manifest(
     """Parse, validate and classify all manifest rows without mutating state."""
     path = Path(path)
     raw = path.read_bytes()
-    digest = hashlib.sha256(raw).hexdigest()
+    # Git stores text with LF, while Windows archive/extract workflows can
+    # produce CRLF. Pin the logical CSV content so line-ending conversion does
+    # not invalidate the integrity check.
+    canonical_raw = raw.replace(b"\r\n", b"\n")
+    digest = hashlib.sha256(canonical_raw).hexdigest()
     text = raw.decode("utf-8-sig")
     reader = csv.DictReader(text.splitlines())
     if tuple(reader.fieldnames or ()) != REQUIRED_COLUMNS:

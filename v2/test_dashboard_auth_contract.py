@@ -29,6 +29,10 @@ class DashboardAuthContractTests(unittest.TestCase):
     def test_dashboard_auth_client_module_exists(self):
         self.assertTrue(AUTH_MODULE.is_file(), "dashboard/auth.js must provide the cookie-session client")
 
+    def test_password_sign_in_remains_available_when_clerk_is_not_configured(self):
+        source = (ROOT / "dashboard" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("setAuthPanel(clerkEnabled ? 'authClerkPanel' : 'authLoginPanel')", source)
+
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for the dashboard auth-client contract test")
     def test_auth_client_sends_cookie_credentials_and_csrf_without_bearer_tokens(self):
         script = r"""
@@ -131,10 +135,10 @@ const { createClient, resolveApiBase } = require('./dashboard/auth.js');
         html = (ROOT / "dashboard" / "index.html").read_text(encoding="utf-8")
         self.assertNotIn("Configuration Token", html)
         self.assertNotIn("config_token", html)
-        auth_index = next(i for i, src in enumerate(parser.scripts) if src.startswith("/dashboard/auth.js"))
-        app_index = next(i for i, src in enumerate(parser.scripts) if src.startswith("/dashboard/app.js"))
+        auth_index = next(i for i, src in enumerate(parser.scripts) if src.lstrip("/").startswith("dashboard/auth.js") or src.startswith("auth.js"))
+        app_index = next(i for i, src in enumerate(parser.scripts) if src.lstrip("/").startswith("dashboard/app.js") or src.startswith("app.js"))
         self.assertLess(auth_index, app_index, "auth client must load before the dashboard application")
-        onboarding_index = next(i for i, src in enumerate(parser.scripts) if src.startswith("/dashboard/onboarding.js"))
+        onboarding_index = next(i for i, src in enumerate(parser.scripts) if src.lstrip("/").startswith("dashboard/onboarding.js") or src.startswith("onboarding.js"))
         self.assertLess(auth_index, onboarding_index)
         self.assertLess(onboarding_index, app_index)
         self.assertIn("/auth/signup", (ROOT / "dashboard" / "app.js").read_text(encoding="utf-8"))
@@ -207,7 +211,9 @@ const { createClient, resolveApiBase } = require('./dashboard/auth.js');
             "if (!catalogOnly && input.value.trim()) addTag(input.value)",
             "if (catalogOnly) return;",
             "if (!payload.target_roles?.length) missing.push('at least one target role')",
-            "if (!payload.locations?.length && !payload.remote_only) missing.push('a target location or enable Remote only for worldwide remote jobs')",
+            "const missingScopes = []",
+            "const invalid = required && !values.length",
+            "Choose a location scope for each selected mode",
             "const errorData = await response.json().catch(() => ({}))",
             "const detail = typeof errorData.detail === 'string' ? errorData.detail.trim() : ''",
             "showToast(message, 'error', 7000)",

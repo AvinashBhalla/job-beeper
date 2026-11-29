@@ -1,7 +1,6 @@
 """Per-board first-inventory suppression must not affect neighbouring boards."""
 from __future__ import annotations
 
-import json
 import sqlite3
 import tempfile
 import unittest

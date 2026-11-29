@@ -17,6 +17,10 @@ services:
     env_file:
       - path: /home/ubuntu/.config/job-beeper/dev-hirebase.env
         required: false
+      - path: /home/ubuntu/.config/job-beeper/dev-theirstack.env
+        required: false
+      - path: /home/ubuntu/.config/job-beeper/dev-brightdata.env
+        required: false
     environment:
       JOB_RADAR_DB: /data/jobs.db
       POSTHOG_PROJECT_TOKEN: ${POSTHOG_PROJECT_TOKEN:-}

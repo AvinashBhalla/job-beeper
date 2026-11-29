@@ -698,6 +698,23 @@
     };
   }
 
+  function displayJobSource(job) {
+    const source = String(job?.source || '').trim().toLowerCase();
+    const details = job?.source_details || {};
+    const provider = String(details.job_board || details.provider || '').trim().toLowerCase();
+    const linkedInSources = new Set([
+      'linkedin',
+      'brightdata_linkedin',
+      'hirebase_linkedin',
+      'theirstack_linkedin',
+      'theirstack_api_linkedin',
+    ]);
+    if (linkedInSources.has(source) || (['hirebase', 'theirstack', 'theirstack_api'].includes(source) && provider === 'linkedin')) {
+      return 'LinkedIn';
+    }
+    return String(job?.source || 'Direct').replace(/_/g, ' ');
+  }
+
   function jobTimestamp(job) {
     return job.source_posted_at || job.discovered_at || null;
   }
@@ -1674,7 +1691,7 @@
           <div class="opportunity-main-col">
             <div class="opportunity-headline-row">
               <span class="opportunity-title">${esc(job.title)}</span>
-              <span class="opportunity-source-text" title="${job.canonical_opportunity_id ? 'This listing belongs to a canonical opportunity that may combine equivalent postings from multiple sources.' : 'Original job source'}">${esc(job.source)}${job.canonical_opportunity_id ? ' · aggregated' : ''}</span>
+              <span class="opportunity-source-text">${esc(displayJobSource(job))}${job.canonical_opportunity_id ? ' · Multi-Source' : ''}</span>
             </div>
             <div class="opportunity-company-row">
               <span class="opportunity-company">${esc(job.company)}</span>
@@ -1865,7 +1882,7 @@
 
     pane.classList.remove('is-hidden');
 
-    $('inspSource').textContent = (job.source || 'DIRECT').toUpperCase();
+    $('inspSource').textContent = displayJobSource(job);
     $('inspPostedAgo').textContent = fmtAge(jobTimestamp(job));
     $('inspTitle').textContent = job.title;
     $('inspCompany').textContent = job.company;
@@ -1949,20 +1966,14 @@
 
     const descEl = $('inspDescription');
     if (descEl) {
-      const blockedInstahyre = job.source === 'instahyre'
-        && String(job.source_details?.instahyre_detail_fetch_status || '').startsWith('blocked_http_');
-      const description = job.description || (blockedInstahyre
-        ? 'Instahyre restricted automated access to the full posting. Open Apply Direct to read it.'
-        : job.source === 'instahyre'
-          ? 'The complete Instahyre description is pending verification. Open Apply Direct to read the original posting.'
-          : 'No full description is available for this listing. Open Apply Direct to read the complete posting.');
-      const displayDescription = getDisplayJobDescription(job, description);
-      if (descriptionContainsHtml(displayDescription)) {
-        descEl.replaceChildren(renderHtmlDescription(displayDescription));
+      const sourceDescription = job.description || 'The source did not expose a full description in this scan. Use the Apply Direct link to view the complete posting.';
+      const description = getDisplayJobDescription(job, sourceDescription);
+      if (descriptionContainsHtml(description)) {
+        descEl.replaceChildren(renderHtmlDescription(description));
       } else if (job.description_format === 'markdown') {
-        descEl.innerHTML = renderMarkdownDescription(displayDescription);
+        descEl.innerHTML = renderMarkdownDescription(description);
       } else {
-        descEl.textContent = displayDescription;
+        descEl.replaceChildren(renderPlainJobDescription(description));
       }
     }
 
@@ -2046,13 +2057,96 @@
     return blocks.join('');
   }
 
+  function renderPlainJobDescription(value) {
+    const fragment = document.createDocumentFragment();
+    let text = String(value || '')
+      .replace(/\r\n?/g, '\n')
+      .replace(/\u00a0/g, ' ')
+      .replace(/[ \t]*•[ \t]*/g, '\n• ');
+
+    const headings = [
+      'Key Responsibilities', 'Basic Qualifications', 'Preferred Qualifications',
+      'Minimum Qualifications', 'What You Will Do', 'What You’ll Do',
+      "What You'll Do", 'What We’re Looking For', "What We're Looking For",
+      'About the Role', 'About the Job', 'About Us', 'Position Summary',
+      'Responsibilities', 'Requirements', 'Qualifications', 'Nice to Have',
+      'What You’ll Bring', "What You'll Bring", 'Who You Are', 'Your Impact',
+      'Required Skills', 'Education', 'Benefits', 'Our Mission', 'Why Join Us',
+    ];
+    const headingPattern = headings
+      .slice()
+      .sort((a, b) => b.length - a.length)
+      .map(label => label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+      .join('|');
+
+    // Split section names that were flattened into the preceding paragraph.
+    text = text.replace(
+      new RegExp(`\\s+(?=(?:About the Role|About the Job|About Us|Position Summary)\\b)`, 'gi'),
+      '\n\n',
+    );
+    text = text.replace(
+      new RegExp(`\\s+(?=(?:${headingPattern})(?:\\s*[:—–-]\\s*|\\s*\\n|\\s*$))`, 'gi'),
+      '\n\n',
+    );
+    // Keep a recognizable heading on its own line even when the source omits
+    // punctuation, e.g. "About the Role We're looking for...".
+    text = text.replace(
+      /(^|\n)(About the Role|About the Job|About Us|Position Summary)\s+(?=\S)/gim,
+      '$1$2\n',
+    );
+
+    const lines = text.split('\n').map(line => line.trim()).filter(Boolean);
+    let list = null;
+    const flushList = () => {
+      if (list) fragment.appendChild(list);
+      list = null;
+    };
+    const isBullet = line => /^(?:•|[-*+])\s+/.test(line);
+
+    for (const line of lines) {
+      if (isBullet(line)) {
+        if (!list) list = document.createElement('ul');
+        const item = document.createElement('li');
+        item.textContent = line.replace(/^(?:•|[-*+])\s+/, '');
+        list.appendChild(item);
+        continue;
+      }
+      flushList();
+      const heading = line.replace(/\s*[:—–-]+\s*$/, '');
+      if (headings.some(label => label.toLowerCase() === heading.toLowerCase())) {
+        const element = document.createElement('h4');
+        element.textContent = heading;
+        fragment.appendChild(element);
+      } else {
+        const paragraph = document.createElement('p');
+        paragraph.textContent = line;
+        fragment.appendChild(paragraph);
+      }
+    }
+    flushList();
+    return fragment;
+  }
+
   function getDisplayJobDescription(job, description) {
     const text = String(description || '');
     if (job?.source !== 'linkedin') return text;
 
+    const marker = /\bJD:\s*/i.exec(text);
+    if (marker) {
+      const detail = text.slice(marker.index + marker[0].length).trim();
+      if (detail && (job.source_details?.linkedin_details_fetched_at || descriptionContainsHtml(detail))) {
+        return detail;
+      }
+    }
+
+    // Older rows stored the cooldown diagnostic inside the description field.
+    // Do not present that diagnostic or the repeated search-card text as a JD.
+    if (/temporarily limiting full-description requests|full-description requests.*cooldown/i.test(text)) {
+      return 'LinkedIn limited access to this full description. Break-up will retry after the cooldown; open Apply Direct to read the original posting meanwhile.';
+    }
+
     // LinkedIn enrichment appends the full employer description after a "JD:" marker.
     // Hide the repeated search-card summary that precedes it in older stored rows.
-    const marker = /\bJD:\s*/i.exec(text);
     if (!marker) return text;
     const detail = text.slice(marker.index + marker[0].length).trim();
     if (!detail) return text;
@@ -2062,12 +2156,20 @@
   }
 
   function descriptionContainsHtml(value) {
-    return /<\/?(?:a|article|blockquote|br|div|h[1-6]|hr|li|ol|p|pre|section|span|strong|b|em|i|u|ul|table|thead|tbody|tr|td|th)\b[^>]*>/i
-      .test(String(value || ''));
+    const text = String(value || '');
+    const decoded = decodeHtmlEntities(text);
+    const htmlTag = /<\/?(?:a|article|blockquote|br|div|h[1-6]|hr|li|ol|p|pre|section|span|strong|b|em|i|u|ul|table|thead|tbody|tr|td|th)\b[^>]*>/i;
+    return htmlTag.test(text) || htmlTag.test(decoded);
+  }
+
+  function decodeHtmlEntities(value) {
+    const decoder = document.createElement('textarea');
+    decoder.innerHTML = String(value || '');
+    return decoder.value;
   }
 
   function renderHtmlDescription(html) {
-    const parsed = new DOMParser().parseFromString(String(html || ''), 'text/html');
+    const parsed = new DOMParser().parseFromString(decodeHtmlEntities(html), 'text/html');
     const fragment = document.createDocumentFragment();
     const droppedTags = new Set([
       'EMBED', 'IFRAME', 'MATH', 'NOSCRIPT', 'OBJECT', 'SCRIPT', 'STYLE', 'SVG', 'TEMPLATE',
@@ -2128,6 +2230,8 @@
     if (title) title.textContent = sourceLabel ? `${sourceLabel} Listing Details` : 'Listing Details';
 
     const details = job.source_details || {};
+    const sourceHeading = $('inspSourceDetailsHeading');
+    if (sourceHeading) sourceHeading.textContent = `${displayJobSource(job)} Listing Details`;
     const education = details.education && typeof details.education === 'object'
       ? details.education
       : {};
@@ -2537,6 +2641,22 @@
       const isError = Boolean(errorText) && !isPartial;
       const isRunning = Boolean(runtime.running);
       const isDisabled = src.enabled === false;
+      const sourceLabels = {
+        linkedin: 'LinkedIn',
+        naukri: 'Naukri (Relay)',
+        instahyre: 'Instahyre',
+        greenhouse: 'Greenhouse',
+        ashby: 'Ashby',
+        lever: 'Lever',
+        workday: 'Workday',
+        smartrecruiters: 'SmartRecruiters',
+        workable: 'Workable',
+        keka: 'Keka',
+        darwinbox: 'Darwinbox',
+        hirebase: 'Hirebase (budgeted index)',
+        theirstack: 'TheirStack (webhook)',
+        theirstack_api: 'TheirStack API (budgeted polling)',
+      };
       const sourceName = sourceLabels[src.source] || src.source;
       let statusBadge = `<span class="signal-pill signal-success">${SVG_ICONS.check} ACTIVE</span>`;
       if (isDisabled) {
@@ -3586,6 +3706,28 @@
     setFeedRefreshing(true);
   }
 
+  const sourceToolLoaders = {
+    sourceBoardTools: loadDiscoveredBoards,
+    sourceImportTools: () => Promise.all([
+      loadDirectoryCoverageSummary(), loadGlobalDiscoveryCompanies(),
+      loadGlobalDiscoveryCandidates(), loadCompanyWatchManifest(),
+    ]),
+    sourceDiagnostics: () => {
+      renderSourceDiagnostics();
+      return Promise.all([
+        loadWorkdayInventoryStatus(), loadBoardSchedulerStatus(),
+        loadTheirStackApiBudgetStatus(),
+      ]);
+    },
+    hirebaseBudgetPanel: loadHirebaseBudgetStatus,
+  };
+
+  function loadOpenSourceTools() {
+    for (const [id, load] of Object.entries(sourceToolLoaders)) {
+      if ($(id)?.open) void load();
+    }
+  }
+
   async function loadSourceStatusTelemetry(force = false) {
     if (!state.isAdmin) {
       state.sourceStatus = [];
@@ -3605,28 +3747,17 @@
       state.sourceStatus = data.sources || [];
       state.sourceStatusError = false;
     } catch (e) {
-      state.sourceStatus = [];
-      state.sourceStatusError = true;
+      state.sourceStatus = [
+        { source: 'linkedin', runtime: { running: false, error: 'Dashboard API unavailable', last_success: null }, jobs_seen: 0, new_jobs: 0 },
+        { source: 'naukri', runtime: { running: false, error: 'Dashboard API unavailable', last_success: null }, jobs_seen: 0, new_jobs: 0 },
+        { source: 'greenhouse', runtime: { running: false, error: 'Dashboard API unavailable', last_success: null }, jobs_seen: 0, new_jobs: 0 },
+        { source: 'instahyre', runtime: { running: false, error: 'Dashboard API unavailable', last_success: null }, jobs_seen: 0, new_jobs: 0 },
+        { source: 'theirstack_api', runtime: { running: false, error: 'Dashboard API unavailable', last_success: null }, jobs_seen: 0, new_jobs: 0 },
+      ];
     }
-    if (state.activeSection === 'sourcesSection' && !sourceHealthSaving && (force || !tree.contains(document.activeElement))) renderSourceHealth();
-  }
-
-  const sourceToolLoaders = {
-    sourceBoardTools: loadDiscoveredBoards,
-    sourceImportTools: () => Promise.all([
-      loadDirectoryCoverageSummary(), loadGlobalDiscoveryCompanies(),
-      loadGlobalDiscoveryCandidates(), loadCompanyWatchManifest(),
-    ]),
-    sourceDiagnostics: () => {
-      renderSourceDiagnostics();
-      return loadWorkdayInventoryStatus();
-    },
-    hirebaseBudgetPanel: loadHirebaseBudgetStatus,
-  };
-
-  function loadOpenSourceTools() {
-    for (const [id, load] of Object.entries(sourceToolLoaders)) {
-      if ($(id)?.open) void load();
+    if (state.activeSection === 'sourcesSection') {
+      renderSourceHealth();
+      loadOpenSourceTools();
     }
   }
 
@@ -3698,14 +3829,30 @@
       const budget = data.budget || {};
       const usage = Number(budget.locally_counted_period_jobs || 0);
       const today = Number(budget.locally_counted_today_jobs || 0);
-      const provider = budget.provider_today || {};
-      document.querySelectorAll('.hirebase-estimate-btn').forEach(button => {
-        button.disabled = !data.api_key_configured;
-        button.title = data.api_key_configured ? 'Run a zero-job-credit estimate.' : 'Add HIREBASE_API_KEY to the isolated development server environment first.';
-      });
-      target.textContent = `API key: ${data.api_key_configured ? 'configured on server' : 'not configured'} · Source: ${data.source_enabled ? 'enabled' : 'disabled'} · Local budget: ${usage}/${budget.monthly_hard_cap || 400} this billing period · ${today}/${budget.daily_hard_cap || 12} today · per ATS: ${budget.per_provider_daily_cap || 4}/day (Workday ${provider.workday || 0}, Keka ${provider.keka || 0}, Darwinbox ${provider.darwinbox || 0}). Uncertain requests remain reserved.`;
+      const linkedinToday = Number((budget.provider_today || {}).linkedin || 0);
+      target.textContent = `LinkedIn fallback: ${data.source_enabled ? 'enabled' : 'disabled'} · API key: ${data.api_key_configured ? 'configured on server' : 'not configured'} · Local budget: ${usage}/${budget.monthly_hard_cap || 500} this billing period · ${today}/${budget.daily_hard_cap || 20} today · LinkedIn: ${linkedinToday}/${budget.per_provider_daily_cap || 20} today. Queries are estimated before search; uncertain requests remain reserved.`;
     } catch (error) {
       target.textContent = error.message || 'Hirebase budget status unavailable.';
+    }
+  }
+
+  async function loadTheirStackApiBudgetStatus() {
+    if (!state.isAdmin) return;
+    const target = $('theirStackApiBudgetStatus');
+    if (!target) return;
+    try {
+      const response = await authClient.request('/theirstack-api/status', { cache: 'no-store' });
+      if (!response.ok) throw new Error(`Budget status unavailable (HTTP ${response.status}).`);
+      const data = await response.json();
+      const budget = data.budget || {};
+      const pending = Number(budget.pending_jobs || 0);
+      const uncertain = Number(budget.uncertain_requests || 0);
+      const remaining = budget.last_provider_credits_remaining != null && Number.isFinite(Number(budget.last_provider_credits_remaining))
+        ? ` · Last provider balance: ${budget.last_provider_credits_remaining}`
+        : '';
+      target.textContent = `API key: ${data.api_key_configured ? 'configured on server' : 'not configured'} · Source: ${data.source_enabled ? 'enabled' : 'disabled'} · Local usage: ${budget.locally_counted_period_credits || 0}/${budget.monthly_hard_cap || 200} this UTC month · ${budget.locally_counted_today_credits || 0}/${budget.daily_hard_cap || 8} today · pending jobs: ${pending} · uncertain reservations: ${uncertain}${remaining} · last request: ${budget.last_request_at || 'not yet run'}. Each returned job costs one provider credit.`;
+    } catch (error) {
+      target.textContent = error.message || 'TheirStack API budget status unavailable.';
     }
   }
 
@@ -4382,6 +4529,14 @@
         hirebaseSourceToggle.checked = false;
       }
     });
+    const theirStackApiToggle = document.querySelector('#cfgSourcesWrap input[data-source="theirstack_api"]');
+    if (theirStackApiToggle) theirStackApiToggle.addEventListener('change', () => {
+      if (theirStackApiToggle.checked && !window.confirm(
+        'Enable TheirStack API polling in this environment? Every returned job costs one provider credit. The local hard cap is 8 credits per UTC day and 200 per UTC month; provider usage from outside this app is separate. The source starts only after saving configuration.'
+      )) {
+        theirStackApiToggle.checked = false;
+      }
+    });
     document.querySelectorAll('.hirebase-estimate-btn').forEach(button => {
       button.addEventListener('click', () => estimateHirebase(button.dataset.provider, button));
     });
@@ -4836,8 +4991,11 @@
   }
 
   function showLoginPanel(message = '') {
-    setAuthPanel(clerkEnabled ? 'authClerkPanel' : 'authUnavailablePanel');
+    // Production Clerk requires an owned, DNS-verified domain. Until one is
+    // configured, keep the existing first-party password flow available.
+    setAuthPanel(clerkEnabled ? 'authClerkPanel' : 'authLoginPanel');
     if (clerkEnabled && $('clerkAuthStatus')) $('clerkAuthStatus').textContent = message;
+    if (!clerkEnabled && message && $('authStatusMsg')) $('authStatusMsg').textContent = message;
   }
 
   function showUserPanel(user) {

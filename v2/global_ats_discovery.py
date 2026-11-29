@@ -12,7 +12,6 @@ import re
 import time
 import uuid
 import xml.etree.ElementTree as ET
-from email.utils import parsedate_to_datetime
 from typing import Any, Callable
 from urllib.parse import urljoin, urlsplit
 

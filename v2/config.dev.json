@@ -3,37 +3,12 @@
     "linkedin": 180,
     "naukri": 300,
     "instahyre": 600,
-    "greenhouse": 120,
-    "ashby": 600,
-    "lever": 600,
-    "workday": 900,
-    "smartrecruiters": 1200,
-    "workable": 600,
-    "keka": 600,
-    "darwinbox": 600,
-    "recruitee": 300,
-    "teamtailor": 300,
-    "breezy": 600,
-    "bamboohr": 600,
-    "jobvite": 600,
-    "hireology": 600,
-    "rippling": 600,
-    "oraclecloud": 900,
-    "avature": 900,
-    "ycombinator": 600,
-    "icims": 900,
-    "freshteam": 600,
-    "cutshort": 600,
-    "hrsmart": 900,
-    "ukg": 900,
-    "phenom": 900,
-    "zoho": 600,
-    "taleo": 900,
-    "successfactors": 900,
-    "peoplestrong": 900,
-    "eightfold": 900,
-    "jibe": 900,
-    "hirebase": 86400
+    "greenhouse": 900,
+    "ashby": 1800,
+    "lever": 1800,
+    "hirebase": 300,
+    "theirstack_api": 3600,
+    "brightdata_linkedin": 120
   },
   "locations": [
     "Bengaluru, Karnataka, India",
@@ -132,41 +107,17 @@
   "notifications_enabled": false,
   "source_enabled": {
     "linkedin": false,
-    "naukri": false,
-    "instahyre": true,
-    "greenhouse": true,
-    "ashby": true,
-    "lever": true,
-    "workday": false,
-    "smartrecruiters": true,
-    "workable": true,
-    "keka": true,
-    "darwinbox": true,
-    "recruitee": true,
-    "teamtailor": true,
-    "breezy": true,
-    "bamboohr": true,
-    "jobvite": true,
-    "hireology": true,
-    "rippling": true,
-    "oraclecloud": true,
-    "avature": true,
-    "ycombinator": true,
-    "icims": true,
-    "freshteam": true,
-    "cutshort": true,
-    "hrsmart": true,
-    "ukg": true,
-    "phenom": true,
-    "zoho": true,
-    "taleo": true,
-    "successfactors": true,
-    "peoplestrong": true,
-    "eightfold": true,
-    "jibe": true,
-    "hirebase": false
+    "naukri": true,
+    "instahyre": false,
+    "greenhouse": false,
+    "ashby": false,
+    "lever": false,
+    "hirebase": false,
+    "theirstack": false,
+    "theirstack_api": false,
+    "brightdata_linkedin": false
   },
-  "config_version": 17,
+  "config_version": 24,
   "greenhouse_boards": [
     {
       "token": "coinbase",
@@ -179,22 +130,6 @@
     {
       "token": "zocdoc",
       "company": "Zocdoc"
-    },
-    {
-      "token": "cloudflare",
-      "company": "Cloudflare"
-    },
-    {
-      "token": "databricks",
-      "company": "Databricks"
-    },
-    {
-      "token": "mongodb",
-      "company": "MongoDB"
-    },
-    {
-      "token": "rubrik",
-      "company": "Rubrik"
     }
   ],
   "ashby_boards": [
@@ -205,107 +140,7 @@
     {
       "board": "posthog",
       "company": "PostHog"
-    },
-    {
-      "board": "ramp",
-      "company": "Ramp"
-    },
-    {
-      "board": "mistral.ai",
-      "company": "Mistral AI"
     }
   ],
-  "lever_boards": [
-    {"site": "palantir", "company": "Palantir Technologies"},
-    {"site": "spotify", "company": "Spotify"},
-    {"site": "toku", "company": "Toku"},
-    {"site": "cyderes", "company": "Cyderes"}
-  ],
-  "workday_boards": [
-    {"url": "https://nvidia.wd5.myworkdayjobs.com/NVIDIAExternalCareerSite", "company": "NVIDIA"}
-  ],
-  "smartrecruiters_boards": [
-    {"company_identifier": "boschgroup", "company": "Bosch Group"},
-    {"company_identifier": "canva", "company": "Canva"},
-    {"company_identifier": "axiado", "company": "Axiado"}
-  ],
-  "workable_boards": [
-    {"account": "huggingface", "company": "Hugging Face"},
-    {"account": "caxton", "company": "Caxton Associates"}
-  ],
-  "keka_boards": [
-    {"careers_url": "https://bridgestone1.keka.com/careers", "company": "Bridgestone"}
-  ],
-  "darwinbox_boards": [
-    {"careers_url": "https://arvind.darwinbox.in/ms/candidatev2/main/careers", "company": "Arvind Group"}
-  ],
-  "recruitee_boards": [
-    {"board": "tether", "company": "Tether"}
-  ],
-  "teamtailor_boards": [
-    {"careers_url": "https://career.teamtailor.com/jobs", "company": "Teamtailor"},
-    {"careers_url": "https://drdoctor.teamtailor.com/jobs", "company": "DrDoctor"}
-  ],
-  "breezy_boards": [
-    {"careers_url": "https://themis-insight.breezy.hr", "company": "Themis Insight"}
-  ],
-  "bamboohr_boards": [
-    {"careers_url": "https://flyio.bamboohr.com/careers", "company": "Fly.io"}
-  ],
-  "jobvite_boards": [
-    {"careers_url": "https://jobs.jobvite.com/aarete/", "company": "AArete"}
-  ],
-  "hireology_boards": [
-    {"careers_url": "https://careers.hireology.com/smartstart", "company": "Smart Start"}
-  ],
-  "rippling_boards": [
-    {"careers_url": "https://ats.rippling.com/realwork/jobs", "company": "RealWork"}
-  ],
-  "oraclecloud_boards": [
-    {"careers_url": "https://eoje.fa.us2.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX_1001/jobs", "company": "Black Box"}
-  ],
-  "avature_boards": [
-    {"careers_url": "https://bloomberg.avature.net/careers/SearchJobs", "company": "Bloomberg"}
-  ],
-  "ycombinator_boards": [
-    {"careers_url": "https://www.ycombinator.com/jobs/role/all/india", "company": "Y Combinator"}
-  ],
-  "icims_boards": [
-    {"careers_url": "https://careers-amyx.icims.com/jobs/search", "company": "Amyx"}
-  ],
-  "freshteam_boards": [
-    {"careers_url": "https://getinz-people.freshteam.com/jobs", "company": "Getinz"}
-  ],
-  "cutshort_boards": [
-    {"careers_url": "https://cutshort.io/jobs/software-engineering-jobs", "company": "Cutshort"}
-  ],
-  "hrsmart_boards": [
-    {"careers_url": "https://bcpublicservice.hua.hrsmart.com/hr/ats/JobSearch/index", "company": "BC Public Service"}
-  ],
-  "ukg_boards": [
-    {"careers_url": "https://recruiting.ultipro.ca/TVO5000TVOO/JobBoard/5ff80775-069d-4e87-9adc-94455820b5c9", "company": "TVO"}
-  ],
-  "phenom_boards": [
-    {"careers_url": "https://www.careers.philips.com/global/en/search-results", "company": "Philips"}
-  ],
-  "zoho_boards": [
-    {"careers_url": "https://madiffpl.zohorecruit.com/jobs/careers", "company": "MADIFF Polska"},
-    {"careers_url": "https://exoscale.zohorecruit.com/jobs/Careers", "company": "Exoscale"}
-  ],
-  "taleo_boards": [
-    {"careers_url": "https://chicago.taleo.net/careersection/100/jobsearch.ftl", "company": "City of Chicago"}
-  ],
-  "successfactors_boards": [
-    {"careers_url": "https://jobs.bostonscientific.com/search/", "company": "Boston Scientific"},
-    {"careers_url": "https://jobs.lubrizol.com/search/", "company": "Lubrizol"}
-  ],
-  "peoplestrong_boards": [
-    {"careers_url": "https://mpgcareers.peoplestrong.com/job/joblist", "company": "Muthoot Pappachan Group"}
-  ],
-  "eightfold_boards": [
-    {"careers_url": "https://app.eightfold.ai/careers/search", "company": "Eightfold AI"}
-  ],
-  "jibe_boards": [
-    {"careers_url": "https://www.pepsicojobs.com/main/jobs?country=India", "company": "PepsiCo"}
-  ]
+  "lever_boards": []
 }

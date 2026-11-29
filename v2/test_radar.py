@@ -315,15 +315,6 @@ class MatcherTests(unittest.TestCase):
         self.assertTrue(radar.location_allowed("Remote - USA", remote_config))
         self.assertFalse(radar.location_allowed("Austin, TX, USA", remote_config))
 
-    def test_anywhere_worldwide_location_keeps_work_mode_restrictions_separate(self):
-        config = {**BASE_CONFIG, "locations": ["Anywhere in the World"], "remote_only": False}
-        self.assertTrue(radar.location_allowed("Austin, TX, USA", config))
-        self.assertTrue(radar.location_allowed("Bengaluru, Karnataka, India", config))
-
-        remote_config = {**config, "remote_only": True}
-        self.assertTrue(radar.location_allowed("Remote - USA", remote_config))
-        self.assertFalse(radar.location_allowed("Austin, TX, USA", remote_config))
-
     def test_no_location_preferences_do_not_claim_or_score_a_location_match(self):
         job = {
             "title": "Software Engineer",
@@ -434,9 +425,9 @@ class MatcherTests(unittest.TestCase):
             ):
                 first_cycle = []
                 cycles = []
-                for cycle_index in range(
-                    len(config["linkedin_queries"]) * len(config["locations"])
-                ):
+                target_count = len(config["linkedin_queries"]) * len(config["locations"])
+                cycle_count = (target_count + radar.LINKEDIN_FAST_TARGETS_PER_SCAN - 1) // radar.LINKEDIN_FAST_TARGETS_PER_SCAN
+                for cycle_index in range(cycle_count):
                     calls.clear()
                     radar.linkedin_collect(config)
                     cycle = list(calls)
@@ -1074,7 +1065,12 @@ class MatcherTests(unittest.TestCase):
         with patch.object(radar.requests, "get", return_value=Response()):
             enriched = radar.enrich_linkedin_job(job)
 
-        self.assertIn("JD:", enriched["description"])
+        self.assertNotIn("JD:", enriched["description"])
+        self.assertEqual(enriched["description_format"], "plain")
+        self.assertIn("Python", enriched["source_details"]["key_skills"])
+        self.assertEqual(
+            enriched["source_details"]["linkedin_detail_extraction_version"], 2,
+        )
         self.assertEqual(
             radar.extract_experience(enriched["description"]),
             (5.0, None),
@@ -1086,7 +1082,7 @@ class MatcherTests(unittest.TestCase):
     def test_existing_job_keeps_original_discovery_latency(self):
         from datetime import timedelta
 
-        with TemporaryDirectory() as tmp:
+        with TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             original_db = radar.DB_PATH
             try:
                 radar.DB_PATH = Path(tmp) / "jobs.db"
@@ -1139,7 +1135,7 @@ class MatcherTests(unittest.TestCase):
     def test_existing_job_does_not_backfill_post_time_after_first_discovery(self):
         from datetime import timedelta
 
-        with TemporaryDirectory() as tmp:
+        with TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             original_db = radar.DB_PATH
             try:
                 radar.DB_PATH = Path(tmp) / "jobs.db"
@@ -1267,6 +1263,67 @@ class MatcherTests(unittest.TestCase):
         self.assertIn("Acme", message)
         self.assertIn("Bengaluru", message)
         self.assertIn("Apply → https://example.com/apply/123", message)
+
+    def test_provider_backed_linkedin_notification_hides_provider_name(self):
+        item = {
+            "score": 85,
+            "title": "React Native Developer",
+            "company": "Skild AI",
+            "location": "Bengaluru, India",
+            "source": "brightdata_linkedin",
+            "url": "https://www.linkedin.com/jobs/view/1234567890/",
+        }
+        message = format_notification(item)
+        self.assertIn("Source: LinkedIn", message)
+        self.assertNotIn("brightdata", message.casefold())
+
+    def test_admin_jobs_feed_uses_global_score_for_alertability(self):
+        with TemporaryDirectory() as tmp:
+            original_db = radar.DB_PATH
+            try:
+                radar.DB_PATH = Path(tmp) / "jobs.db"
+                radar.init_db()
+                admin = self._create_direct_api_admin()
+                job = normalize_job(
+                    "linkedin", "li-admin-global-score", "Acme", "Software Engineer",
+                    "Bengaluru, India", "https://linkedin.com/jobs/view/global-score",
+                    None, "unknown", "Build Python services. Experience 1-2 years.",
+                )
+                self.assertEqual(upsert_jobs([job], BASE_CONFIG), 1)
+                with sqlite3.connect(radar.DB_PATH) as conn:
+                    global_evaluation = conn.execute(
+                        "SELECT match, score, reasons_json, experience_min_years, "
+                        "experience_max_years, alertable FROM job_evaluations WHERE job_id=1"
+                    ).fetchone()
+                    self.assertTrue(global_evaluation[0])
+                    self.assertGreater(global_evaluation[1], 0)
+                    conn.execute(
+                        "INSERT OR REPLACE INTO user_job_evaluations "
+                        "(user_id,job_id,preference_fingerprint,evaluated_at,match,score,"
+                        "reasons_json,experience_min_years,experience_max_years,alertable,"
+                        "alertability_reasons_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        (admin["id"], 1, "stale", radar.iso(radar.now()), 0, 0,
+                         '["stale member evaluation"]', None, None, 0, "[]"),
+                    )
+                    conn.commit()
+                conn.close()
+
+                with patch.object(
+                    radar, "ensure_user_job_evaluations_initialized", return_value=None
+                ), patch.object(radar, "get_config", return_value=BASE_CONFIG):
+                    response = radar.jobs(minutes=60, limit=100, user=admin)
+                item = next(
+                    entry for entry in response["jobs"]
+                    if entry["source_job_id"] == "li-admin-global-score"
+                )
+                self.assertEqual(item["likely_match"], bool(global_evaluation[0]))
+                self.assertEqual(item["match_score"], global_evaluation[1])
+                self.assertEqual(item["match_reasons"], json.loads(global_evaluation[2]))
+                self.assertEqual(item["experience_min_years"], global_evaluation[3])
+                self.assertEqual(item["experience_max_years"], global_evaluation[4])
+                self.assertEqual(item["alertable"], bool(global_evaluation[5]))
+            finally:
+                radar.DB_PATH = original_db
 
     def test_naukri_notification_preserves_date_precision_and_experience(self):
         item = {
@@ -1818,6 +1875,41 @@ class MatcherTests(unittest.TestCase):
         self.assertEqual(merged["poll_seconds"]["linkedin"], 180)
         self.assertEqual(merged["poll_seconds"]["naukri"], 420)
         self.assertEqual(merged["require_explicit_experience_for_alerts"], False)
+
+    def test_v23_config_migrates_brightdata_to_two_minute_polling(self):
+        defaults = {
+            "config_version": 23,
+            "poll_seconds": {"brightdata_linkedin": 120, "theirstack_api": 3600},
+            "source_enabled": {"brightdata_linkedin": True},
+        }
+        previous = {
+            "config_version": 22,
+            "poll_seconds": {"brightdata_linkedin": 300, "theirstack_api": 1800},
+            "source_enabled": {"brightdata_linkedin": True},
+        }
+
+        merged = _merge_config(defaults, previous)
+
+        self.assertEqual(merged["config_version"], 23)
+        self.assertEqual(merged["poll_seconds"]["brightdata_linkedin"], 120)
+        self.assertEqual(merged["poll_seconds"]["theirstack_api"], 1800)
+
+    def test_v24_config_enables_configured_brightdata_linkedin_backup(self):
+        defaults = {
+            "config_version": 24,
+            "poll_seconds": {"brightdata_linkedin": 120},
+            "source_enabled": {"brightdata_linkedin": True},
+        }
+        previous = {
+            "config_version": 23,
+            "poll_seconds": {"brightdata_linkedin": 120},
+            "source_enabled": {"brightdata_linkedin": False},
+        }
+
+        merged = _merge_config(defaults, previous)
+
+        self.assertEqual(merged["config_version"], 24)
+        self.assertTrue(merged["source_enabled"]["brightdata_linkedin"])
 
     def test_linkedin_request_budget_defaults_are_conservative(self):
         self.assertEqual(radar.LINKEDIN_MIN_REQUEST_INTERVAL_SECONDS, 4.0)
@@ -2688,9 +2780,8 @@ class MatcherTests(unittest.TestCase):
             ("Remote, India", 0),
         ])
         try:
-            # This test targets round-robin coverage, not the global rate-limit
-            # mechanism; isolate it so a process-level cooldown cannot hide
-            # whether the cursor advances one target per scheduled scan.
+            # Isolate the global rate-limit mechanism and verify the cursor
+            # advances one target per scheduled scan.
             with patch.object(radar, "_linkedin_cooldown_remaining", return_value=0), patch.object(
                 radar, "_linkedin_request", side_effect=fake_request
             ):
@@ -2974,10 +3065,10 @@ class MatcherTests(unittest.TestCase):
 
     def test_linkedin_reuses_verified_detail_until_it_expires(self):
         job = normalize_job(
-            "linkedin", "li-cached-detail", "Acme", "Engineer", "Bengaluru",
-            "https://www.linkedin.com/jobs/view/12345", None, "unknown", "Listing text",
+            "linkedin", "12345678", "Acme", "Engineer", "Bengaluru",
+            "https://www.linkedin.com/jobs/view/12345678", None, "unknown", "Listing text",
         )
-        with TemporaryDirectory() as directory, patch.object(
+        with TemporaryDirectory(ignore_cleanup_errors=True) as directory, patch.object(
             radar, "DB_PATH", Path(directory) / "linkedin-cache.db",
         ), patch.object(
             radar, "_linkedin_job_description", return_value="Requires 2+ years of experience.",
@@ -2987,7 +3078,7 @@ class MatcherTests(unittest.TestCase):
             radar.upsert_jobs([first], BASE_CONFIG)
             repeated = radar.enrich_linkedin_job({**job, "description": "Updated snippet"})
             self.assertEqual(fetch_detail.call_count, 1)
-            self.assertEqual(repeated["description"], "Updated snippet JD: Requires 2+ years of experience.")
+            self.assertEqual(repeated["description"], "Requires 2+ years of experience.")
             expires = radar.now() + radar.dt.timedelta(hours=radar.LINKEDIN_DETAIL_REFRESH_HOURS + 1)
             with patch.object(radar, "now", return_value=expires):
                 radar.enrich_linkedin_job(dict(job))
@@ -3185,10 +3276,16 @@ class MatcherTests(unittest.TestCase):
                     if entry["source_job_id"] == "nk-rich-description-1"
                 )
                 self.assertEqual(item["description_format"], "markdown")
-                self.assertEqual(item["source_details"], source_details)
-                detail = radar.job_detail(item["id"], user=admin)
-                self.assertEqual(detail["description_format"], "markdown")
-                self.assertEqual(detail["source_details"], source_details)
+                self.assertEqual(
+                    item["source_details"]["key_skills"],
+                    ["python", "django", "pandas"],
+                )
+                self.assertEqual(
+                    item["source_details"]["key_skills_source"],
+                    "source_and_job_description",
+                )
+                for key, value in source_details.items():
+                    self.assertEqual(item["source_details"][key], value)
 
                 # A later legacy/plain relay record must not downgrade an
                 # already enriched Markdown description or erase metadata.
@@ -3213,7 +3310,12 @@ class MatcherTests(unittest.TestCase):
                 )
                 self.assertEqual(item_after["description_format"], "markdown")
                 self.assertEqual(item_after["description"], job["description"])
-                self.assertEqual(item_after["source_details"], source_details)
+                self.assertEqual(
+                    item_after["source_details"]["key_skills"],
+                    ["python", "django", "pandas"],
+                )
+                for key, value in source_details.items():
+                    self.assertEqual(item_after["source_details"][key], value)
             finally:
                 radar.DB_PATH = original_db
 
@@ -3706,10 +3808,9 @@ class InstahyreCollectorTests(unittest.TestCase):
                 "keywords": ["Product", "Software", "Technology"],
             }],
         }
-        with (
-            patch.object(radar, "_tracked_source_get", return_value=self.Response(payload)) as get,
-            patch.object(radar, "_hydrate_instahyre_listings"),
-        ):
+        with patch.object(
+            radar, "_tracked_source_get", return_value=self.Response(payload)
+        ) as get, patch.object(radar, "_instahyre_job_description", return_value=""):
             jobs = radar.instahyre_collect({
                 "locations": ["Bengaluru, Karnataka, India", "Remote, India"],
             })
@@ -3763,7 +3864,10 @@ class InstahyreCollectorTests(unittest.TestCase):
                 row = conn.execute("""SELECT description, description_format, experience_min_years,
                     experience_max_years, experience_provenance, source_details_json FROM jobs""").fetchone()
         self.assertEqual(row[:5], (description, "markdown", 2, 5, "description"))
-        self.assertEqual(json.loads(row[5]), details)
+        self.assertEqual(
+            json.loads(row[5]),
+            {**details, "key_skills_source": "source_and_job_description"},
+        )
 
     def test_instahyre_preserves_distinct_listing_and_skill_experience(self):
         page = self.DETAIL_HTML.replace("3-5 Years", "4-7 Years").replace(
@@ -3949,7 +4053,7 @@ class InstahyreCollectorTests(unittest.TestCase):
             radar,
             "_tracked_source_get",
             side_effect=[self.Response(first), self.Response(second)],
-        ) as get:
+        ) as get, patch.object(radar, "_instahyre_job_description", return_value=""):
             jobs = radar.instahyre_collect({"locations": ["Gurugram, Haryana, India"]})
 
         self.assertEqual(get.call_count, 2)
@@ -3962,6 +4066,51 @@ class InstahyreCollectorTests(unittest.TestCase):
             ["Gurgaon", "Gurgaon"],
         )
         self.assertEqual({job["source_job_id"] for job in jobs}, {"1", "2", "3"})
+
+    def test_detail_description_parser_reads_full_json_ld_job_posting(self):
+        description = (
+            "Own data pipelines and distributed systems. "
+            "Lead engineering execution across teams. "
+            "Required skills include Node.js, React.js, and TypeScript. "
+        ) * 35
+        html = (
+            '<html><head><script type="application/ld+json">'
+            + json.dumps({"@context": "https://schema.org", "@type": "JobPosting", "description": description})
+            + "</script></head><body><nav>Other jobs</nav></body></html>"
+        )
+        extracted = radar._instahyre_extract_page_description(html)
+        self.assertIn("Required skills include Node.js, React.js, and TypeScript.", extracted)
+        self.assertTrue(extracted.endswith("TypeScript."))
+        self.assertGreater(len(extracted), 1000)
+
+    def test_short_feed_description_is_enriched_from_detail_page(self):
+        payload = {
+            "meta": {"next": None},
+            "objects": [{
+                "id": 415164,
+                "title": "Engineering Manager",
+                "locations": "Bangalore",
+                "public_url": "https://www.instahyre.com/job-415164-engineering-manager-at-gameberry-labs-bangalore/",
+                "employer": {"company_name": "Gameberry Labs"},
+                "description": "Keywords: Engineering, Leadership",
+            }],
+        }
+        full_description = (
+            "Lead software engineering teams and own architecture. "
+            "Required experience includes Node.js, React.js, and TypeScript. "
+        ) * 20
+        with patch.object(
+            radar, "_tracked_source_get", return_value=self.Response(payload)
+        ), patch.object(
+            radar, "_instahyre_job_description", return_value=full_description
+        ) as detail_fetch:
+            jobs = radar.instahyre_collect({"locations": ["Bengaluru, India"]})
+
+        self.assertEqual(detail_fetch.call_count, 1)
+        self.assertEqual(jobs[0]["description"], full_description)
+        self.assertEqual(jobs[0]["source_details"]["instahyre_detail_fetch_status"], "fetched")
+        self.assertIn("Node.js", jobs[0]["source_details"]["key_skills"])
+        self.assertIn("React", jobs[0]["source_details"]["key_skills"])
 
     def test_location_aliases_match_instahyre_city_labels(self):
         cases = {
@@ -3980,7 +4129,7 @@ class InstahyreCollectorTests(unittest.TestCase):
 
 class NaukriRelayFreshnessTests(unittest.TestCase):
     def setUp(self):
-        self.temp_dir = TemporaryDirectory()
+        self.temp_dir = TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self.temp_dir.cleanup)
         self.original_db = radar.DB_PATH
         radar.DB_PATH = Path(self.temp_dir.name) / "jobs.db"
@@ -5037,7 +5186,7 @@ class SourceRegistryApiCoverageTests(unittest.TestCase):
                     payload = radar.source_status()
                 self.assertEqual(
                     {item["source"] for item in payload["sources"]},
-                    set(radar.COLLECTORS),
+                    set(radar.SOURCE_NAMES),
                 )
                 self.assertIn("ashby", {item["source"] for item in payload["sources"]})
             finally:

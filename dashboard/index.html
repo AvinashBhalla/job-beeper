@@ -9,8 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/dashboard/styles.css?v=breakup_hybrid_inheritance_v2">
-  <link rel="stylesheet" href="/dashboard/onboarding.css?v=breakup_hybrid_inheritance_v2">
+  <link rel="stylesheet" href="styles.css?v=obsidian_v5">
 </head>
 
 <body>
@@ -26,7 +25,7 @@
           <input id="authEmail" name="email" type="email" autocomplete="username" maxlength="254" required>
           <label for="authPassword">Password</label>
           <div class="auth-password-field">
-            <input id="authPassword" name="password" type="password" autocomplete="current-password" minlength="5" maxlength="1024" required>
+            <input id="authPassword" name="password" type="password" autocomplete="current-password" maxlength="1024" required>
             <button type="button" class="auth-password-toggle" id="authPasswordToggle" aria-controls="authPassword" aria-pressed="false">Show</button>
           </div>
           <button type="submit" class="btn-pill btn-pill-primary" id="authLoginBtn">Sign in</button>
@@ -427,7 +426,7 @@
 
                 <!-- Structured fields supplied by the job source -->
                 <div class="inspector-section is-hidden" id="inspSourceDetailsSection">
-                  <span class="inspector-section-title" id="inspSourceDetailsTitle">Listing Details</span>
+                  <span class="inspector-section-title" id="inspSourceDetailsHeading">Job Listing Details</span>
                   <div class="source-details-grid" id="inspSourceDetailsMeta"></div>
                   <span class="inspector-section-title source-key-skills-heading" id="inspSourceKeySkillsHeading">Key Skills</span>
                   <div class="opportunity-signals-row" id="inspSourceKeySkills"></div>
@@ -718,12 +717,14 @@
                   <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="peoplestrong"> PeopleStrong</label>
                   <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="eightfold"> Eightfold AI</label>
                   <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="jibe"> Jibe (iCIMS)</label>
-                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="hirebase"> Hirebase (optional, budgeted)</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="hirebase"> Hirebase LinkedIn fallback (budgeted)</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="theirstack"> TheirStack (webhook)</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="theirstack_api"> TheirStack API polling (budgeted)</label>
                 </div>
-                <details class="source-disclosure">
-                  <summary>Advanced board configuration (JSON)</summary>
-                  <div class="source-disclosure-content">
-                <div class="form-field-group">
+                <p class="auth-description" style="margin:0;">Hirebase is used only as a LinkedIn backup when configured LinkedIn collection paths cannot provide results. Queries are estimated before search and locally capped at 500 returned jobs per billing period / 20 per day. Its key is server-side only.</p>
+                <p class="auth-description" style="margin:0;">TheirStack is inbound webhook-only: it does not poll the search API, but webhook events may use account credits. Enable it only after a signing secret is configured on the server and a public HTTPS callback is ready. Use a saved job search with the <code>job_new</code> event.</p>
+                <p class="auth-description" style="margin:0;">TheirStack API polling is a separate hourly LinkedIn backup source. It uses a server-only key, is capped locally at 8 credits per day and 200 per UTC month, searches recent jobs against configured target roles, and sends results through the existing matcher. Each returned job costs one provider credit; this does not guarantee real-time delivery.</p>
+                <div class="admin-only-setting" style="display:flex;flex-direction:column;gap:6px;margin-top:var(--space-6);">
                   <label class="form-field-label" for="cfgWorkdayBoards">Workday public career boards (JSON)</label>
                   <textarea id="cfgWorkdayBoards" rows="4" spellcheck="false" placeholder='[{"url":"https://company.wd5.myworkdayjobs.com/CareerSite","company":"Company"}]' style="width:100%;font-family:var(--font-mono);font-size:12px;"></textarea>
                   <span style="font-size:11px;color:var(--text-muted);">Add only verified public myworkdayjobs.com URLs. Use the employer's real careers URL; tenant and site identifiers are derived from it. Workday remains off until a board is added and the source is enabled.</span>
@@ -826,6 +827,12 @@
             <div class="source-overview">
               <p id="sourceOverviewStatus" class="auth-description" role="status">Loading sources…</p>
               <div id="sourceOverviewTable" class="source-overview" aria-label="Job platforms and company boards"></div>
+            </div>
+
+            <div class="settings-block" id="theirStackApiBudgetPanel" style="margin-top:var(--space-10);">
+              <span class="settings-block-title">TheirStack LinkedIn fallback budget</span>
+              <p class="auth-description">This hourly LinkedIn backup complements the primary collector. Each returned job uses one credit; local limits are 8 credits per UTC day and 200 per UTC month. Uncertain requests remain reserved. API credentials stay on the server.</p>
+              <div id="theirStackApiBudgetStatus" class="auth-description" role="status" aria-live="polite">Loading TheirStack API configuration and local credit usage…</div>
             </div>
 
             <details class="source-disclosure" id="sourceBoardTools">
@@ -966,15 +973,11 @@
               </div>
             </details>
             <details class="source-disclosure" id="hirebaseBudgetPanel">
-              <summary>Optional Hirebase index</summary>
+              <summary>LinkedIn fallback budget</summary>
               <div class="source-disclosure-content">
-                <div id="hirebaseBudgetStatus" class="auth-description" role="status" aria-live="polite">Loading Hirebase configuration…</div>
-                <div class="source-health-actions">
-                  <button type="button" class="btn-pill btn-pill-secondary hirebase-estimate-btn" data-provider="workday">Estimate Workday (free)</button>
-                  <button type="button" class="btn-pill btn-pill-secondary hirebase-estimate-btn" data-provider="keka">Estimate Keka (free)</button>
-                  <button type="button" class="btn-pill btn-pill-secondary hirebase-estimate-btn" data-provider="darwinbox">Estimate Darwinbox (free)</button>
-                </div>
-                <div id="hirebaseEstimateResults" class="auth-description" role="status" aria-live="polite">Estimates do not use job credits. The API key is configured on the server.</div>
+                <p class="auth-description">Hirebase is reserved for LinkedIn fallback discovery. Its budget and status are shown below; the API key is never returned to the browser.</p>
+                <div id="hirebaseBudgetStatus" class="auth-description" role="status" aria-live="polite">Loading LinkedIn fallback budget…</div>
+                <div id="hirebaseEstimateResults" class="auth-description" role="status" aria-live="polite"></div>
               </div>
             </details>
           </div>
@@ -1060,10 +1063,9 @@
   <!-- Toast Notification Mount Host -->
   <div class="toast-notifications-host" id="toastContainer" aria-live="polite"></div>
 
-  <script src="/dashboard/auth.js?v=clerk_auth_v4"></script>
-  <script src="/dashboard/onboarding.js?v=resume_replacement_v3"></script>
-  <script src="/dashboard/apply-preferences.js?v=1"></script>
-  <script src="/dashboard/app.js?v=feed_role_apply_v1"></script>
+  <script src="auth.js?v=auth_v3"></script>
+  <script src="onboarding.js?v=profile_taxonomy_v2"></script>
+  <script src="app.js?v=shared_workspace_v4"></script>
 </body>
 
 </html>

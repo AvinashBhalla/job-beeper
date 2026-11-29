@@ -346,7 +346,7 @@ class UserScopedJobFeedTests(unittest.TestCase):
         from types import SimpleNamespace
 
         owner = auth.create_first_admin(self.db_path, "gmail-owner@example.com", "admin-password-long")
-        other_admin = auth.create_user(self.db_path, "other-admin@example.com", "other-admin-password-long", role="admin")
+        auth.create_user(self.db_path, "other-admin@example.com", "other-admin-password-long", role="admin")
         self.assertEqual(self._login("other-admin@example.com", "other-admin-password-long").status_code, 200)
         csrf = self.client.cookies.get("job_beeper_csrf")
         with patch.object(radar.google_alerts_gmail, "load_config", return_value=SimpleNamespace(owner_user_id=owner["id"])):

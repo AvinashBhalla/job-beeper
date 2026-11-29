@@ -9,7 +9,6 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import requests
 
 from v2 import global_ats_discovery as discovery
 from v2 import board_discovery, radar
@@ -306,7 +305,6 @@ Sitemap: https://example.com/sitemap.xml
 
     def test_commoncrawl_batch_never_exceeds_candidate_importer_limit(self):
         self.assertEqual(discovery.COMMONCRAWL_MAX_RECORDS, 200)
-        url = "https://nvidia.wd5.myworkdayjobs.com/en-US/NVIDIAExternalCareerSite"
         body = "\n".join(
             json.dumps(cdx_record(
                 f"https://nvidia.wd5.myworkdayjobs.com/en-US/NVIDIAExternalCareerSite/job-{index}",

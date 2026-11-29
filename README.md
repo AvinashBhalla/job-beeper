@@ -31,11 +31,12 @@ JobBeeper is evolving into an end-to-end job-search product: discover relevant j
 
 - Compose file: `v2/docker-compose.dev.yml`; safe defaults: `v2/config.dev.json`.
 - Loopback-only host port: `8001`; use an SSH tunnel to view it from your computer.
-- Independent database volume: `job-beeper-dev-migrated-data` (declared external in the dev Compose file so deploys reuse the verified volume); independent generated config and config token.
+- The standard Compose dev setup creates `job-radar-dev_radar-dev-data`. The running dev container inspected on 2026-11-28 is a manually managed rollout using `job-beeper-dev-migrated-data:/data`, a read-only bind of `/home/ubuntu/dev-backups/extraction-20261128/config.dev.json`, and loopback port `127.0.0.1:8001`. These volume names are not interchangeable; inspect the live container before every rebuild and preserve its actual `/data` mount.
 - Dev defaults: Naukri relay ingestion only; LinkedIn, Instahyre and Greenhouse disabled; Telegram notifications disabled and credentials blank. This keeps dev data separate, prevents test notifications, and avoids doubling LinkedIn requests/raising its 429 risk.
-- The development Compose file needs the VM-local ignored `.env` explicitly supplied: host-side checks showed that Compose's default dotenv discovery did not resolve `GEMINI_API_KEY`, while `--env-file .env` did. These commands must run only from an account/session already authorized to access the Docker socket; do not use `sudo` or weaken socket/group permissions as a workaround.
-- Before any create/recreate/restart, verify the existing dev container and actual `/data` volume mapping. On the current dev VM, `/data` is `job-beeper-dev-migrated-data`; the Compose volume is external so it cannot silently create an empty database. Keep an integrity-checked SQLite backup before schema migrations.
-- Build/start from the dev clone root **only after the volume and running environment have been verified by an authorized Docker operator**:
+- The standard Compose dev file needs the VM-local ignored `.env` explicitly supplied: host-side checks showed that Compose's default dotenv discovery did not resolve `GEMINI_API_KEY`, while `--env-file .env` did.
+- Before any create/recreate/restart, inspect the running dev container and verify its `/data` volume, config bind, port, and environment source. Never use `down -v` or attach the production database to dev.
+- Docker access should use an already authorized operator account. If the owner explicitly authorizes a dev deployment from an account without Docker-group access, targeted `sudo docker`/`sudo docker compose` commands are permitted for the named dev service only. Do not add users to the Docker group or change Docker socket permissions as a workaround; do not apply this dev authorization to production.
+- For a standard Compose dev install, build/start from the dev clone root **only after verifying the current container and persistent volume**:
   ```bash
   docker compose --env-file .env -p job-radar-dev -f v2/docker-compose.dev.yml up -d --build
   docker compose --env-file .env -p job-radar-dev -f v2/docker-compose.dev.yml ps

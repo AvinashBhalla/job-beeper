@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import sys
 import tempfile
 import unittest
@@ -49,7 +50,8 @@ class BackupRetentionTests(unittest.TestCase):
             self.assertIn(f"{legacy_hash}  production-jobs-legacy-pre-retention.sqlite3", manifest)
             self.assertIn(f"{reboot_hash}  pre-reboot-20261118.sqlite3", manifest)
             self.assertNotIn("production-jobs.sqlite3", manifest)
-            self.assertEqual((root / "SHA256SUMS").stat().st_mode & 0o777, 0o600)
+            if os.name != "nt":
+                self.assertEqual((root / "SHA256SUMS").stat().st_mode & 0o777, 0o600)
 
     def test_rejects_zero_or_negative_retention(self):
         with tempfile.TemporaryDirectory() as temp:

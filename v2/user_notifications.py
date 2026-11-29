@@ -270,9 +270,10 @@ def _claim_one(
             )""", (stamp,))
         row = conn.execute(f"""SELECT l.id,l.user_id,l.attempt_count,l.backlog_override,
           l.canonical_opportunity_id,t.chat_id,j.title,j.company,j.location,j.url,
-          j.source,j.source_posted_at,j.posted_precision,j.discovered_at,j.source_details_json,
-          j.description, j.description != '' AS has_description,
-          {ALERT_EXPERIENCE_COLUMNS},
+          j.source,j.source_posted_at,j.posted_precision,j.discovered_at,
+          j.experience_min_years,j.experience_max_years,j.experience_provenance,
+          j.description,j.source_details_json,
+          CASE WHEN length(trim(COALESCE(j.description,'')))>0 THEN 1 ELSE 0 END AS has_description,
           e.score,e.reasons_json AS match_reasons_json
           FROM user_notification_ledger l
           JOIN user_notification_settings s ON s.user_id=l.user_id AND s.enabled=1
@@ -399,8 +400,6 @@ def dispatch(
     matcher_rules_version: int = 3,
     excluded_chat_id: str | None = None,
 ) -> int:
-    from v2.telegram import format_notification
-
     token = os.getenv("JOB_RADAR_TELEGRAM_BOT_TOKEN", "")
     batch_limit = max(0, min(int(limit), 100))
     if not token or batch_limit == 0:
@@ -450,10 +449,15 @@ def dispatch(
                 )
             continue
 
+        # Keep member opt-in deliveries byte-for-byte consistent with the
+        # system notification template (posted/discovered/experience included).
+        # Import lazily because telegram imports radar's database helpers.
+        from v2.telegram import format_notification as format_member_notification
+
         try:
             response = requests.post(
                 f"{API}/bot{token}/sendMessage",
-                json={"chat_id": item["chat_id"], "text": format_notification(item)},
+                json={"chat_id": item["chat_id"], "text": format_member_notification(item)},
                 timeout=15,
             )
             if response.status_code == 429 or response.status_code >= 500:

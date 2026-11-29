@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from fastapi.testclient import TestClient
 
-from v2 import auth, google_oauth, radar, user_preferences
+from v2 import auth, candidate_profile, google_oauth, radar, user_preferences
 
 
 class GoogleOAuthStateTests(unittest.TestCase):
@@ -140,8 +140,12 @@ class GoogleIdentityLinkTests(unittest.TestCase):
         user = auth.create_user(
             self.db_path, "disabled@example.com", "long-password-for-test"
         )
-        with __import__("sqlite3").connect(self.db_path) as conn:
+        conn = __import__("sqlite3").connect(self.db_path)
+        try:
             conn.execute("UPDATE users SET status='disabled' WHERE id=?", (user["id"],))
+            conn.commit()
+        finally:
+            conn.close()
         with self.assertRaisesRegex(ValueError, "disabled"):
             auth.create_or_link_google_user(
                 self.db_path, "disabled@example.com", "google-sub-disabled"
@@ -156,6 +160,7 @@ class GoogleOAuthApiTests(unittest.TestCase):
         self.db_patch = patch.object(radar, "DB_PATH", self.db_path)
         self.db_patch.start()
         auth.init_auth_schema(self.db_path)
+        candidate_profile.init_schema(self.db_path)
         user_preferences.init_preferences_schema(self.db_path)
         self.client = TestClient(radar.app, base_url="https://jobs.example")
 
@@ -170,7 +175,7 @@ class GoogleOAuthApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertFalse(response.json()["enabled"])
 
-    def test_callback_creates_user_session_and_initializes_preferences(self):
+    def test_callback_creates_session_and_routes_new_user_to_onboarding(self):
         config = google_oauth.GoogleOAuthConfig(
             "client-id", "client-secret",
             "https://jobs.example/api/auth/google/callback",
@@ -200,8 +205,7 @@ class GoogleOAuthApiTests(unittest.TestCase):
         self.assertEqual(current.status_code, 200)
         self.assertEqual(current.json()["user"]["role"], "user")
         preferences = self.client.get("/api/preferences")
-        self.assertEqual(preferences.status_code, 200)
-        self.assertFalse(preferences.json()["preferences"]["onboarding_complete"])
+        self.assertEqual(preferences.status_code, 428)
 
     def test_callback_rejects_replayed_state(self):
         config = google_oauth.GoogleOAuthConfig(

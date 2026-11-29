@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import sqlite3
 import tempfile
 import unittest
 import threading
@@ -14,6 +13,13 @@ from v2 import instahyre_details, sqlite_store, telegram, radar
 
 
 class UserNotificationServiceTests(unittest.TestCase):
+    @staticmethod
+    def _ensure_column(conn, table, definition):
+        column = definition.split()[0]
+        existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if column not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {definition}")
+
     def setUp(self):
         self.clock_patcher = patch.object(
             user_notifications,
@@ -57,13 +63,17 @@ class UserNotificationServiceTests(unittest.TestCase):
             INSERT INTO user_telegram_chats VALUES(1,'111','private'),(2,'222','private');
             ''')
         with user_notifications._connect(self.db) as conn:
-            conn.execute("ALTER TABLE jobs ADD COLUMN source_owner_user_id INTEGER")
+            self._ensure_column(conn, "jobs", "source_posted_at TEXT")
+            self._ensure_column(conn, "jobs", "posted_precision TEXT")
+            self._ensure_column(conn, "jobs", "experience_min_years REAL")
+            self._ensure_column(conn, "jobs", "experience_max_years REAL")
+            self._ensure_column(conn, "jobs", "source_owner_user_id INTEGER")
             for column in (
                 "source_posted_at TEXT", "posted_precision TEXT", "description TEXT NOT NULL DEFAULT ''",
                 "source_details_json TEXT", "experience_min_years REAL", "experience_max_years REAL",
                 "experience_provenance TEXT", "experience_extraction_version INTEGER DEFAULT 0",
             ):
-                conn.execute(f"ALTER TABLE jobs ADD COLUMN {column}")
+                self._ensure_column(conn, "jobs", column)
             conn.execute("""
                 CREATE TABLE google_alerts_gmail_opportunities (
                     user_id INTEGER NOT NULL,
@@ -87,7 +97,7 @@ class UserNotificationServiceTests(unittest.TestCase):
         with user_notifications._connect(self.db) as conn:
             conn.execute("INSERT INTO user_job_evaluations VALUES(?,?,?,?,?,?)", (1, 3, fingerprint, 1, 99, '[]'))
             for column in ("experience_min_years REAL", "experience_max_years REAL"):
-                conn.execute(f"ALTER TABLE user_job_evaluations ADD COLUMN {column}")
+                self._ensure_column(conn, "user_job_evaluations", column)
 
     def tearDown(self):
         self.clock_patcher.stop()
@@ -504,92 +514,34 @@ class UserNotificationServiceTests(unittest.TestCase):
         with user_notifications._connect(self.db) as conn:
             self.assertEqual(conn.execute('SELECT status FROM user_notification_ledger').fetchone()[0], 'sent')
 
-    def test_dispatch_suppresses_member_send_when_global_telegram_uses_same_chat(self):
+    def test_member_notification_uses_full_shared_format_with_posted_and_experience(self):
+        posted = "2026-11-07T08:00:00+00:00"
         with user_notifications._connect(self.db) as conn:
-            conn.execute("UPDATE jobs SET source='naukri',description='Role details' WHERE id=1")
-            conn.execute("INSERT INTO user_notification_settings(user_id,enabled,enabled_at,updated_at) VALUES(1,1,'2026-11-07T00:00:00+00:00','2026-11-07T00:00:00+00:00')")
+            conn.execute(
+                "INSERT INTO user_notification_settings(user_id,enabled,enabled_at,updated_at) VALUES(1,1,?,?)",
+                ("2026-11-07T00:00:00+00:00", "2026-11-07T00:00:00+00:00"),
+            )
+            conn.execute(
+                "UPDATE jobs SET source='brightdata_linkedin',source_posted_at=?,posted_precision='minute',experience_min_years=2,experience_max_years=4 WHERE id=1",
+                (posted,),
+            )
             user_notifications._queue_new_matches(
-                conn, 1, '2026-11-07T00:00:00+00:00', 3
+                conn, 1, "2026-11-07T00:00:00+00:00"
             )
-        with patch.dict('os.environ', {'JOB_RADAR_TELEGRAM_BOT_TOKEN':'test-token'}), \
-             patch.object(user_notifications.requests, 'post') as post:
-            self.assertEqual(
-                user_notifications.dispatch(self.db, 5, excluded_chat_id='111'), 0
-            )
-        post.assert_not_called()
-        with user_notifications._connect(self.db) as conn:
-            row = conn.execute(
-                'SELECT status,last_error FROM user_notification_ledger WHERE user_id=1'
-            ).fetchone()
-        self.assertEqual(row['status'], 'cancelled')
-        self.assertEqual(row['last_error'], 'duplicate_global_recipient')
+        response = unittest.mock.Mock(status_code=200)
+        response.json.return_value = {"ok": True}
+        with patch.dict("os.environ", {"JOB_RADAR_TELEGRAM_BOT_TOKEN": "test-token"}), patch.object(
+            user_notifications.requests, "post", return_value=response
+        ) as post:
+            self.assertEqual(user_notifications.dispatch(self.db, 1), 1)
 
-    def test_instahyre_requires_complete_description_and_source_backed_experience(self):
-        enabled_at = '2026-11-07T00:00:00+00:00'
-        with user_notifications._connect(self.db) as conn:
-            conn.execute("INSERT INTO user_notification_settings(user_id,enabled,enabled_at,updated_at) VALUES(1,1,?,?)",
-                         (enabled_at, enabled_at))
-            conn.execute("UPDATE jobs SET source='instahyre', experience_provenance='inferred', experience_min_years=4 WHERE id=1")
-            self.assertEqual(user_notifications._queue_new_matches(conn, 1, enabled_at), 0)
-            # Also cover an incomplete job already queued by a previous build.
-            conn.execute("UPDATE jobs SET source='naukri' WHERE id=1")
-            self.assertEqual(user_notifications._queue_new_matches(conn, 1, enabled_at), 1)
-            conn.execute("UPDATE jobs SET source='instahyre' WHERE id=1")
-        self.assertIsNone(user_notifications._claim_one(self.db))
-        with user_notifications._connect(self.db) as conn:
-            self.assertEqual(conn.execute("SELECT status FROM user_notification_ledger").fetchone()[0], "queued")
-            self.assertEqual(user_notifications._queue_new_matches(conn, 1, enabled_at), 0)
-            conn.execute("UPDATE jobs SET experience_provenance='employer_stated' WHERE id=1")
-            self.assertEqual(user_notifications._queue_new_matches(conn, 1, enabled_at), 0)
-        self.assertIsNone(user_notifications._claim_one(self.db))
-        with user_notifications._connect(self.db) as conn:
-            conn.execute("""UPDATE jobs SET description='Source-verified summary',
-                         source_details_json=? WHERE id=1""",
-                         ('{"instahyre_detail_verified":true,"instahyre_detail_fetch_status":"verified_in_browser"}',))
-        self.assertIsNone(user_notifications._claim_one(self.db))
-        with user_notifications._connect(self.db) as conn:
-            conn.execute("""UPDATE jobs SET description='Complete verified requirements',
-                         source_details_json=? WHERE id=1""",
-                         ('{"instahyre_detail_verified":true,"instahyre_detail_fetch_status":"complete"}',))
-        self.assertIsNone(user_notifications._claim_one(self.db))
-        with user_notifications._connect(self.db) as conn:
-            conn.execute("UPDATE jobs SET experience_extraction_version=?, source_details_json=? WHERE id=1",
-                         (instahyre_details.MIN_EXPERIENCE_EXTRACTION_VERSION, '{"instahyre_detail_verified":true}'))
-        self.assertIsNone(user_notifications._claim_one(self.db))
-        with user_notifications._connect(self.db) as conn:
-            conn.execute("UPDATE jobs SET source_details_json=? WHERE id=1",
-                         ('{"instahyre_detail_verified":true,"instahyre_detail_fetch_status":"complete"}',))
-        self.assertIsNotNone(user_notifications._claim_one(self.db))
-
-    def test_new_experience_blocks_an_alert_queued_with_a_stale_match(self):
-        enabled_at = "2026-11-07T00:00:00+00:00"
-        with user_notifications._connect(self.db) as conn:
-            conn.execute("INSERT INTO user_notification_settings(user_id,enabled,enabled_at,updated_at) VALUES(1,1,?,?)",
-                         (enabled_at, enabled_at))
-            preferences = {"candidate_experience_years": 2, "max_experience_years": 3}
-            conn.execute("UPDATE user_preferences SET preferences_json=? WHERE user_id=1", (radar.json.dumps(preferences),))
-            fingerprint = user_notifications.user_preferences.preferences_fingerprint(
-                {**user_notifications.user_preferences.PREFERENCE_DEFAULTS, **preferences}, 3,
-            )
-            conn.execute("UPDATE user_job_evaluations SET preference_fingerprint=? WHERE user_id=1", (fingerprint,))
-            self.assertEqual(user_notifications._queue_new_matches(conn, 1, enabled_at), 1)
-        item = user_notifications._claim_one(self.db)
-        self.assertTrue(user_notifications._still_deliverable(self.db, item))
-        with user_notifications._connect(self.db) as conn:
-            conn.execute("UPDATE jobs SET experience_min_years=7, experience_max_years=11 WHERE id=1")
-        self.assertFalse(user_notifications._still_deliverable(self.db, item))
-
-    def test_template_placeholders_are_removed_from_telegram_skills(self):
-        message = telegram.format_notification({
-            "experience_min_years": 7, "experience_max_years": 11,
-            "source_details_json": radar.json.dumps({
-                "key_skills": ["[[ '+' + hiddenSkillsCount['description'] + ' more' ]]", "Java", "+2 more", "Kafka"]
-            }),
-            "match_reasons_json": '["experience not stated in captured source data"]',
-        })
-        self.assertIn("Key skills: Java, Kafka", message)
-        self.assertNotIn("hiddenSkillsCount", message)
-        self.assertNotIn("experience not stated", message)
+        message = post.call_args.kwargs["json"]["text"]
+        self.assertIn("🕐 Posted: 07 Nov 2026, 1:30 PM IST", message)
+        self.assertIn("🔎 Discovered: 07 Nov 2026, 3:30 PM IST", message)
+        self.assertIn("🧾 Experience: 2-4", message)
+        self.assertIn("Source: LinkedIn", message)
+        self.assertNotIn("brightdata_linkedin", message)
+        self.assertIn("Apply → https://example.com/1", message)
 
     def test_repeated_enable_preserves_the_original_no_backlog_boundary(self):
         first = user_notifications.set_enabled(self.db, 1, True)

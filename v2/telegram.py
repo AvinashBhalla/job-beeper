@@ -6,7 +6,6 @@ import logging
 import os
 import re
 import sqlite3
-import time
 from zoneinfo import ZoneInfo
 from typing import Any
 
@@ -14,7 +13,13 @@ import requests
 
 from v2.radar import DB_PATH, UTC, db_lock, iso, now
 from v2.instahyre_details import ALERT_EXPERIENCE_READY_SQL
-from v2.job_requirements import ALERT_EXPERIENCE_COLUMNS, clean_skills, experience_mismatch, listed_skills
+from v2.job_requirements import (
+    ALERT_EXPERIENCE_COLUMNS,
+    clean_skills,
+    experience_mismatch,
+    listed_skills,
+)
+from v2.source_labels import display_source_name
 from v2.sqlite_store import connect as connect_sqlite
 
 log = logging.getLogger("job-radar.telegram")
@@ -80,7 +85,7 @@ def format_notification(item: dict[str, Any]) -> str:
     title = item.get("title") or "Untitled role"
     company = item.get("company") or "Unknown company"
     location = item.get("location") or "Unknown location"
-    source = item.get("source") or "unknown"
+    source = display_source_name(item.get("source"))
     url = item.get("url") or ""
 
     posted = item.get("source_posted_at")
@@ -98,6 +103,7 @@ def format_notification(item: dict[str, Any]) -> str:
         posted_precision = "unknown"
     experience_min = item.get("experience_min_years")
     experience_max = item.get("experience_max_years")
+    experience_provenance = str(item.get("experience_provenance") or "").strip().casefold()
 
     experience = "Not captured" if item.get("has_description") == 0 else "Not stated"
     if experience_min is not None:
@@ -119,12 +125,20 @@ def format_notification(item: dict[str, Any]) -> str:
     key_skills = source_skills or listed_skills(item.get("description") or "")
     skills = ", ".join(key_skills[:8])
     listing_experience = details.get("listing_experience")
+    if (
+        experience_min is not None or experience_max is not None
+    ) and experience_provenance == "description":
+        experience += " (JD)"
     if isinstance(listing_experience, str) and listing_experience.strip():
         header_experience = re.sub(r"\s*[-–—]\s*", "-", listing_experience.strip().casefold())
         if experience_min is None and experience_max is None:
             experience = f"{listing_experience[:40]} (listing header)"
-        elif header_experience != experience:
-            experience = f"{experience} (JD) · Listing header: {listing_experience[:40]}"
+        else:
+            normalized_experience = re.sub(
+                r"\s*[-–—]\s*", "-", experience.casefold().removesuffix(" (jd)")
+            )
+            if header_experience != normalized_experience:
+                experience += f" · Listing header: {listing_experience[:40]}"
 
     try:
         reasons = json.loads(item.get("match_reasons_json") or "[]")
@@ -176,7 +190,7 @@ def send_message(token: str, chat_id: str, text: str) -> None:
             retry_after = response.json().get("parameters", {}).get("retry_after")
         except ValueError:
             pass
-        detail = f"Telegram rate limited"
+        detail = "Telegram rate limited"
         if retry_after is not None:
             detail += f" for {retry_after}s"
         raise TelegramDeliveryError(detail, retryable=True)

@@ -5,15 +5,30 @@ services:
       context: ..
       dockerfile: v2/Dockerfile
     restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    env_file:
+      - path: /home/ubuntu/.config/job-beeper/prod-hirebase.env
+        required: false
+      - path: /home/ubuntu/.config/job-beeper/prod-theirstack.env
+        required: false
+      - path: /home/ubuntu/.config/job-beeper/prod-brightdata.env
+        required: false
     # Preserve production's loopback-only listener and existing data volume.
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
+      - ./config.prod.json:/app/v2/config.json:ro
       - radar-data:/data
     environment:
       JOB_RADAR_DB: /data/jobs.db
-      POSTHOG_PROJECT_TOKEN: ${POSTHOG_PROJECT_TOKEN:-}
-      POSTHOG_HOST: ${POSTHOG_HOST:-}
+      JOB_RADAR_CORS_ORIGINS: ""
       # Preserve current authentication origin/cookie behaviour from the private env.
       JOB_BEEPER_COOKIE_SECURE: ${JOB_BEEPER_COOKIE_SECURE:-true}
       JOB_BEEPER_PUBLIC_ORIGIN: ${JOB_BEEPER_PUBLIC_ORIGIN:-}

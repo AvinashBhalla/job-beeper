@@ -1,13 +1,11 @@
 from __future__ import annotations
 
-import json
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-import requests
 from fastapi.testclient import TestClient
 
 from v2 import ats_directory, auth, hirebase, radar
@@ -33,29 +31,27 @@ class HirebaseLedgerTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_reservation_enforces_monthly_daily_and_provider_caps(self):
-        reservation = radar._hirebase_reserve("workday", 4, self.usage)
-        self.assertIsNotNone(reservation)
-        self.assertIsNone(radar._hirebase_reserve("workday", 1, self.usage))
-        second = radar._hirebase_reserve("keka", 4, self.usage)
-        third = radar._hirebase_reserve("darwinbox", 4, self.usage)
-        self.assertIsNotNone(second)
-        self.assertIsNotNone(third)
-        self.assertIsNone(radar._hirebase_reserve("workday", 1, self.usage))
+        for _ in range(5):
+            self.assertIsNotNone(radar._hirebase_reserve("linkedin", 4, self.usage))
+        self.assertIsNone(radar._hirebase_reserve("linkedin", 1, self.usage))
 
-    def test_monthly_cap_keeps_one_hundred_credit_safety_buffer(self):
+    def test_monthly_cap_enforces_hirebase_free_tier_budget(self):
         with sqlite3.connect(self.db) as conn:
             conn.execute(
                 """INSERT INTO hirebase_usage_ledger
                    (provider,created_at,period_start,period_end,estimated_jobs,returned_jobs,
                     reserved_jobs,status,included_used,included_remaining,response_verified)
                    VALUES(?,?,?,?,?,NULL,?,'reserved',NULL,NULL,0)""",
-                ("workday", radar.iso(radar.now()), self.usage["period_start"],
-                 self.usage["period_end"], 400, 400),
+                ("linkedin", radar.iso(radar.now()), self.usage["period_start"],
+                 self.usage["period_end"], 500, 500),
             )
-        self.assertIsNone(radar._hirebase_reserve("keka", 1, self.usage))
+        with patch.object(radar, "HIREBASE_MAX_DAILY_JOBS", 1000), \
+             patch.object(radar, "HIREBASE_PROVIDER_DAILY_JOBS", 1000):
+            self.assertIsNone(radar._hirebase_reserve("linkedin", 1, self.usage))
 
     def test_unknown_search_outcome_retains_full_reservation(self):
-        reservation = radar._hirebase_reserve("workday", 4, self.usage)
+        with patch.object(radar, "HIREBASE_PROVIDER_DAILY_JOBS", 4):
+            reservation = radar._hirebase_reserve("linkedin", 4, self.usage)
         radar._hirebase_finish_reservation(
             reservation, jobs_returned=None, usage_headers=None, uncertain=True
         )
@@ -65,10 +61,11 @@ class HirebaseLedgerTests(unittest.TestCase):
                 (reservation,),
             ).fetchone()
         self.assertEqual(row, ("unknown", 4, None))
-        self.assertIsNone(radar._hirebase_reserve("workday", 1, self.usage))
+        with patch.object(radar, "HIREBASE_PROVIDER_DAILY_JOBS", 4):
+            self.assertIsNone(radar._hirebase_reserve("linkedin", 1, self.usage))
 
     def test_verified_search_replaces_estimate_with_actual_return_count(self):
-        reservation = radar._hirebase_reserve("workday", 4, self.usage)
+        reservation = radar._hirebase_reserve("linkedin", 4, self.usage)
         radar._hirebase_finish_reservation(
             reservation, jobs_returned=3,
             usage_headers={"included_used": 3, "included_remaining": 497},
@@ -83,14 +80,14 @@ class HirebaseLedgerTests(unittest.TestCase):
     def test_hirebase_collector_estimates_before_search_and_stores_normalized_jobs(self):
         item = {
             "_id": "job-1", "company_name": "Example", "job_title": "Python Engineer",
-            "application_link": "https://jobs.example.com/apply/1", "job_board": "workday",
+            "application_link": "https://www.linkedin.com/jobs/view/1", "job_board": "linkedin",
             "location_raw": "Bengaluru", "locations": [
                 {"city": "Bengaluru", "region": "Karnataka", "country": "India"}
             ], "date_posted": "2026-11-09T12:00:00Z",
             "first_ingested": "2026-11-09T12:05:00Z", "description": "Python services",
         }
         radar._hirebase_set_window(
-            "workday", last_polled_at="2026-11-09T10:00:00+00:00",
+            "linkedin", last_polled_at="2026-11-09T10:00:00+00:00",
             window_start="2026-11-09T08:00:00+00:00", next_page=3,
         )
         calls = []
@@ -98,11 +95,13 @@ class HirebaseLedgerTests(unittest.TestCase):
 
         def estimate(payload, requester=None):
             calls.append(("estimate", payload["job_board"][0], dict(payload)))
-            return 1 if payload["job_board"] == ["workday"] else 0
+            return 1 if payload["job_board"] == ["linkedin"] else 0
 
         def search(payload, requester=None):
             calls.append(("search", payload["job_board"][0], dict(payload)))
-            self.assertEqual(payload["limit"], 4)  # fixed page size preserves page boundaries
+            # Never request beyond the provider's estimate, even when the
+            # configured per-request page cap is larger.
+            self.assertEqual(payload["limit"], 1)
             return [item], {"included_used": 1, "included_remaining": 499}, {
                 "page": 3, "total_pages": 5, "total_count": 18,
             }
@@ -111,6 +110,7 @@ class HirebaseLedgerTests(unittest.TestCase):
              patch.object(hirebase, "usage_summary", return_value=dict(self.usage)), \
              patch.object(hirebase, "estimate", side_effect=estimate), \
              patch.object(hirebase, "search", side_effect=search), \
+             patch.object(radar, "_hirebase_linkedin_fallback_needed", return_value=True), \
              patch.object(radar, "source_state", state), \
              patch.object(radar, "_record_source_page"), \
              patch.object(radar, "_record_source_board"):
@@ -125,13 +125,13 @@ class HirebaseLedgerTests(unittest.TestCase):
             # Cursor is committed only after the caller has persisted/upserted jobs.
             radar._hirebase_commit_pending_watermarks()
 
-        self.assertEqual([x[0] for x in calls], ["estimate", "search", "estimate", "estimate"])
+        self.assertEqual([x[0] for x in calls], ["estimate", "search"])
         self.assertEqual(len(jobs), 1)
         self.assertEqual(jobs[0]["source"], "hirebase")
-        self.assertEqual(jobs[0]["source_job_id"], "workday:job-1")
+        self.assertEqual(jobs[0]["source_job_id"], "linkedin:job-1")
         self.assertEqual(jobs[0]["company"], "Example")
         self.assertEqual(jobs[0]["source_details"]["first_ingested"], "2026-11-09T12:05:00Z")
-        stored = radar._hirebase_get_window("workday")
+        stored = radar._hirebase_get_window("linkedin")
         self.assertEqual(stored["next_page"], 4)
         self.assertEqual(stored["window_start"], "2026-11-09T08:00:00+00:00")
         self.assertNotEqual(stored["last_polled_at"], "2026-11-09T10:00:00+00:00")
@@ -139,7 +139,7 @@ class HirebaseLedgerTests(unittest.TestCase):
             row = conn.execute(
                 "SELECT provider,estimated_jobs,returned_jobs,status FROM hirebase_usage_ledger"
             ).fetchone()
-        self.assertEqual(row, ("workday", 1, 1, "complete"))
+        self.assertEqual(row, ("linkedin", 1, 1, "complete"))
 
     def test_zero_estimate_advances_provider_watermark_without_metered_search(self):
         calls = []
@@ -147,16 +147,16 @@ class HirebaseLedgerTests(unittest.TestCase):
              patch.object(hirebase, "usage_summary", return_value=dict(self.usage)), \
              patch.object(hirebase, "estimate", side_effect=lambda payload, requester=None: calls.append(payload["job_board"][0]) or 0), \
              patch.object(hirebase, "search", side_effect=AssertionError("search must not run for zero estimate")), \
+             patch.object(radar, "_hirebase_linkedin_fallback_needed", return_value=True), \
              patch.object(radar, "source_state", {}), \
              patch.object(radar, "_record_source_page"), \
              patch.object(radar, "_record_source_board"):
             jobs = radar.hirebase_collect({})
         self.assertEqual(jobs, [])
-        self.assertEqual(calls, ["workday", "keka", "darwinbox"])
-        for provider in ("workday", "keka", "darwinbox"):
-            cursor = radar._hirebase_get_window(provider)
-            self.assertIsNotNone(cursor)
-            self.assertEqual(cursor["next_page"], 1)
+        self.assertEqual(calls, ["linkedin"])
+        cursor = radar._hirebase_get_window("linkedin")
+        self.assertIsNotNone(cursor)
+        self.assertEqual(cursor["next_page"], 1)
 
     def test_collector_stops_all_provider_searches_after_429(self):
         response = Mock(status_code=429, headers={"Retry-After": "300"})
@@ -166,16 +166,23 @@ class HirebaseLedgerTests(unittest.TestCase):
         def estimate(payload, requester=None):
             calls.append(payload["job_board"][0])
             return 1
-        with patch.object(hirebase, "api_key_configured", return_value=True),              patch.object(hirebase, "usage_summary", return_value=dict(self.usage)),              patch.object(hirebase, "estimate", side_effect=estimate),              patch.object(hirebase, "search", side_effect=exc),              patch.object(radar, "_set_source_rate_limit") as set_limit,              patch.object(radar, "_record_source_page"),              patch.object(radar, "_record_source_board"):
+        with patch.object(hirebase, "api_key_configured", return_value=True), \
+             patch.object(hirebase, "usage_summary", return_value=dict(self.usage)), \
+             patch.object(hirebase, "estimate", side_effect=estimate), \
+             patch.object(hirebase, "search", side_effect=exc), \
+             patch.object(radar, "_hirebase_linkedin_fallback_needed", return_value=True), \
+             patch.object(radar, "_set_source_rate_limit") as set_limit, \
+             patch.object(radar, "_record_source_page"), \
+             patch.object(radar, "_record_source_board"):
             jobs = radar.hirebase_collect({})
         self.assertEqual(jobs, [])
-        self.assertEqual(calls, ["workday"])
+        self.assertEqual(calls, ["linkedin"])
         set_limit.assert_called_once()
 
-    def test_default_config_has_optional_hirebase_off_and_daily_poll(self):
+    def test_default_config_has_optional_hirebase_off_and_five_minute_poll(self):
         base = radar._default_config()
         self.assertFalse(base["source_enabled"]["hirebase"])
-        self.assertEqual(base["poll_seconds"]["hirebase"], 86400)
+        self.assertEqual(base["poll_seconds"]["hirebase"], 300)
         with patch.object(hirebase, "api_key_configured", return_value=False):
             with self.assertRaisesRegex(radar.HTTPException, "HIREBASE_API_KEY"):
                 radar.validate_config({
@@ -194,7 +201,7 @@ class HirebaseLedgerTests(unittest.TestCase):
                    (provider,created_at,period_start,period_end,estimated_jobs,returned_jobs,
                     reserved_jobs,status,included_used,included_remaining,response_verified)
                    VALUES(?,?,?,?,?,NULL,?,'reserved',NULL,NULL,0)""",
-                ("workday", "2026-10-01T00:00:00+00:00", "2026-10-01T00:00:00Z",
+                ("linkedin", "2026-10-01T00:00:00+00:00", "2026-10-01T00:00:00Z",
                  "2026-11-01T00:00:00Z", 120, 120),
             )
             conn.execute(
@@ -202,7 +209,7 @@ class HirebaseLedgerTests(unittest.TestCase):
                    (provider,created_at,period_start,period_end,estimated_jobs,returned_jobs,
                     reserved_jobs,status,included_used,included_remaining,response_verified)
                    VALUES(?,?,?,?,?,NULL,?,'reserved',NULL,NULL,0)""",
-                ("keka", "2026-11-05T00:00:00+00:00", self.usage["period_start"],
+                ("linkedin", "2026-11-05T00:00:00+00:00", self.usage["period_start"],
                  self.usage["period_end"], 4, 4),
             )
         with patch.object(hirebase, "api_key_configured", return_value=False):
@@ -751,7 +758,7 @@ class GlobalDirectoryApiTests(unittest.TestCase):
         self.assertIn("api_key_configured", body)
         self.assertNotIn("api_key", body)
         self.assertFalse(body["source_enabled"])
-        self.assertEqual(body["budget"]["monthly_hard_cap"], 400)
+        self.assertEqual(body["budget"]["monthly_hard_cap"], 500)
 
     @patch.object(radar.hirebase, "estimate", return_value=2)
     def test_admin_hirebase_estimate_is_zero_job_credit_and_small_bounded(self, estimate):

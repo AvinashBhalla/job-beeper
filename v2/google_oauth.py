@@ -6,7 +6,6 @@ import hashlib
 import hmac
 import os
 import secrets
-import sqlite3
 import time
 from dataclasses import dataclass
 from urllib.parse import urlencode, urlsplit

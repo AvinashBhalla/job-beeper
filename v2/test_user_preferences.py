@@ -287,7 +287,7 @@ class UserPreferencesTests(unittest.TestCase):
         self.assertNotIn("notifications_enabled", preferences)
 
     def test_new_user_never_inherits_admin_profile(self):
-        admin = auth.create_first_admin(self.db_path, "admin@example.com", "a-strong-test-password")
+        auth.create_first_admin(self.db_path, "admin@example.com", "a-strong-test-password")
         user_preferences.migrate_first_admin_preferences(
             self.db_path,
             {"target_roles": ["Software Engineer"], "locations": ["Gurugram"]},

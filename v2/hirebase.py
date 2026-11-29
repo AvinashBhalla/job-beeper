@@ -7,10 +7,11 @@ reservation before search. The API key is read only from HIREBASE_API_KEY.
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 import json
+import math
 import os
 from typing import Any
+from v2.skills_extractor import description_to_text
 from urllib.parse import urlsplit
 
 import requests
@@ -18,10 +19,10 @@ import requests
 API_BASE = "https://api.hirebase.org"
 API_TIMEOUT_SECONDS = 20
 MAX_RESULT_LIMIT = 4
-MONTHLY_JOB_BUDGET = 400  # Free plan is 500; retain a 100-result safety buffer.
-DAILY_JOB_BUDGET = 12
-PROVIDER_DAILY_BUDGET = 4
-ALLOWED_PROVIDERS = frozenset({"workday", "keka", "darwinbox"})
+MONTHLY_JOB_BUDGET = 500
+DAILY_JOB_BUDGET = 20
+PROVIDER_DAILY_BUDGET = 20
+ALLOWED_PROVIDERS = frozenset({"workday", "keka", "darwinbox", "linkedin"})
 USAGE_METER = "m_jobs_api_calls"
 
 
@@ -47,8 +48,9 @@ def _api_key() -> str:
 
 
 def provider_query(provider: str, *, limit: int = MAX_RESULT_LIMIT,
-                   ingested_after: str | None = None, page: int = 1) -> dict[str, Any]:
-    """Build a broad, non-user-specific India query for one ATS platform."""
+                   ingested_after: str | None = None, page: int = 1,
+                   job_titles: list[str] | None = None) -> dict[str, Any]:
+    """Build a bounded India query for one job board or ATS index."""
     name = str(provider or "").strip().lower()
     if name not in ALLOWED_PROVIDERS:
         raise ValueError("Unsupported Hirebase ATS provider.")
@@ -65,6 +67,21 @@ def provider_query(provider: str, *, limit: int = MAX_RESULT_LIMIT,
         "hide_recruiting_agencies": "true",
         "filter_incomplete_jobs": "true",
     }
+    if job_titles is not None:
+        titles: list[str] = []
+        seen_titles: set[str] = set()
+        for value in job_titles:
+            if not isinstance(value, str):
+                continue
+            title = " ".join(value.split()).strip()[:100]
+            identity = title.casefold()
+            if title and identity not in seen_titles:
+                seen_titles.add(identity)
+                titles.append(title)
+            if len(titles) >= 40:
+                break
+        if titles:
+            payload["job_titles"] = titles
     if ingested_after:
         # Hirebase recommends an ingested_after cursor with a two-hour overlap;
         # sort oldest-first so a small result limit does not starve earlier jobs.
@@ -131,9 +148,11 @@ def estimate(payload: dict[str, Any], *, requester=None) -> int:
     response = _request("POST", "/v2/jobs/estimate", payload=payload, requester=requester)
     body = _json_object(response)
     cost = body.get("cost")
-    if isinstance(cost, bool) or not isinstance(cost, int) or cost < 0:
+    if isinstance(cost, bool) or not isinstance(cost, (int, float)) or cost < 0:
         raise HirebaseError("Hirebase estimate response did not contain a valid cost.")
-    return cost
+    if isinstance(cost, float) and (not math.isfinite(cost) or not cost.is_integer()):
+        raise HirebaseError("Hirebase estimate response did not contain a whole-job cost.")
+    return int(cost)
 
 
 def usage_summary(*, requester=None) -> dict[str, Any]:
@@ -157,17 +176,23 @@ def usage_summary(*, requester=None) -> dict[str, Any]:
     status = str(raw_status or "").lower()
     period_start = body.get("period_start")
     period_end = body.get("period_end")
-    if period_start is None and period_end is None and raw_status is None:
-        # Hirebase Free accounts have no Stripe subscription window. Their
-        # included allowances reset at 00:00 UTC on the first of each month.
-        utc_now = dt.datetime.now(dt.timezone.utc)
-        month_start = utc_now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-        if month_start.month == 12:
-            next_month = month_start.replace(year=month_start.year + 1, month=1)
+    if raw_status is None:
+        # Free accounts may have either no explicit billing window or a
+        # calendar-month window, depending on which Hirebase billing backend
+        # serves the account.
+        if isinstance(period_start, str) and isinstance(period_end, str):
+            pass
+        elif period_start is None and period_end is None:
+            utc_now = dt.datetime.now(dt.timezone.utc)
+            month_start = utc_now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+            if month_start.month == 12:
+                next_month = month_start.replace(year=month_start.year + 1, month=1)
+            else:
+                next_month = month_start.replace(month=month_start.month + 1)
+            period_start = month_start.isoformat()
+            period_end = next_month.isoformat()
         else:
-            next_month = month_start.replace(month=month_start.month + 1)
-        period_start = month_start.isoformat()
-        period_end = next_month.isoformat()
+            raise HirebaseError("Hirebase usage response contained an incomplete billing period.")
         status = "free"
     elif status in {"active", "trialing"} and isinstance(period_start, str) and isinstance(period_end, str):
         pass
@@ -269,9 +294,7 @@ def normalize_provider_job(item: dict[str, Any]) -> dict[str, Any] | None:
                 labels.append(label)
     location_text = "; ".join(labels) or str(item.get("location_raw") or item.get("location_type") or "Unspecified").strip()
 
-    description = item.get("description")
-    from bs4 import BeautifulSoup
-    description = BeautifulSoup(str(description or ""), "html.parser").get_text(" ", strip=True)[:30_000]
+    description = description_to_text(item.get("description"))
     provider = str(item.get("job_board") or "unknown").strip().lower()
     posted_at, precision = parse_posted_at(item.get("date_posted"))
     source_details = {

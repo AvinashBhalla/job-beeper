@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from contextlib import contextmanager
 import datetime as dt
 from email.utils import parsedate_to_datetime
 import hashlib
+import hmac
 import html as html_lib
+import ipaddress
 import json
 import logging
 import os
@@ -28,27 +30,32 @@ import requests
 from bs4 import BeautifulSoup, MarkupResemblesLocatorWarning
 from fastapi import BackgroundTasks, Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from posthog.integrations.asgi import PosthogASGIMiddleware
 from pydantic import BaseModel, Field
 
 from v2.job_requirements import (
-    clean_skills,
     canonical_location_display,
     classify_location,
+    clean_skills,
     description_to_markdown,
     experience_mismatch,
-    extract_explicit_work_location as extract_explicit_work_location,
     listed_skills,
-    normalize_location,
-    location_option_label,
     location_matches_filter,
+    location_option_label,
     resolve_work_location,
     split_location_values,
     valid_location_option,
 )
-from v2 import ats_directory, auth, board_discovery, board_scheduler, candidate_profile, clerk_auth, company_watch_manifest, global_ats_discovery, google_oauth, google_alerts_gmail, google_alerts_job_verifier, hirebase, phone_numbers, profile_taxonomy, resume_parser, telegram_linking, user_preferences, user_notifications, user_applications
+from v2 import (
+    ats_directory, auth, board_discovery, board_scheduler, candidate_profile,
+    clerk_auth, company_watch_manifest, global_ats_discovery, google_oauth,
+    google_alerts_gmail, google_alerts_job_verifier, hirebase,
+    theirstack_api, brightdata_linkedin, phone_numbers, profile_taxonomy,
+    resume_parser, telegram_linking, user_preferences, user_notifications,
+    user_applications,
+)
 
 from v2 import hiring_posts, himalayas_feed, instahyre_details, public_job_boards, recruitee
 from v2.dedupe import auto_link_allowed, canonical_identity, canonical_match_score, canonicalize_url
@@ -59,14 +66,18 @@ from v2.posthog_logs import configure_posthog_log_exporter, shutdown_posthog_log
 
 
 def _capture_posthog_event(event: str, properties: dict[str, Any] | None = None) -> None:
-    """Capture a context-attributed product event without affecting app work."""
+    """Capture approved product events without affecting normal application work."""
     if posthog_client is None:
         return
     try:
         posthog_client.capture(event, properties=properties)
     except Exception:
         log.warning("PostHog event capture failed event=%s", event, exc_info=True)
-
+from v2.skills_extractor import (
+    MAX_JOB_DESCRIPTION_CHARS,
+    description_to_text,
+    merge_description_skills,
+)
 
 ROOT = Path(__file__).resolve().parent
 DASHBOARD_PATH = ROOT.parent / "dashboard"
@@ -108,6 +119,7 @@ LINKEDIN_RATE_LIMIT_BASE_COOLDOWN_SECONDS = 300
 LINKEDIN_RATE_LIMIT_MAX_COOLDOWN_SECONDS = 4 * 60 * 60
 LINKEDIN_RATE_LIMIT_STREAK_RESET_SECONDS = 24 * 60 * 60
 LINKEDIN_DETAIL_WORKERS = 1
+LINKEDIN_DETAIL_JOBS_PER_SCAN = 1
 LINKEDIN_DETAIL_REFRESH_HOURS = 24
 LINKEDIN_FAST_TARGETS_PER_SCAN = 1
 LINKEDIN_TARGET_SCAN_MIN_INTERVAL_SECONDS = 90
@@ -148,13 +160,19 @@ DARWINBOX_PAGE_SIZE = 50
 DARWINBOX_MAX_PAGES_PER_BOARD = 5
 DARWINBOX_PAGE_DELAY_SECONDS = 0.2
 HIREBASE_PROVIDER_LIMIT = 4
-HIREBASE_MAX_MONTHLY_JOBS = 400
-HIREBASE_MAX_DAILY_JOBS = 12
-HIREBASE_PROVIDER_DAILY_JOBS = 4
-PUBLIC_ATS_RATE_LIMIT_SOURCES = frozenset({"workday", "smartrecruiters", "workable", "keka", "darwinbox", "recruitee", "hirebase", *public_job_boards.LABELS})
-INITIAL_SNAPSHOT_BASELINE_SOURCES = frozenset({
-    "instahyre", "lever", "workday", "recruitee", "hirebase", "himalayas", *public_job_boards.LABELS,
-})
+HIREBASE_MAX_MONTHLY_JOBS = 500
+HIREBASE_MAX_DAILY_JOBS = 20
+HIREBASE_PROVIDER_DAILY_JOBS = 20
+THEIRSTACK_API_MAX_MONTHLY_CREDITS = 200  # Keep 150 of the 350-credit free balance for other workspace use.
+THEIRSTACK_API_MAX_DAILY_CREDITS = 8
+THEIRSTACK_API_MAX_REQUEST_CREDITS = 8
+BRIGHTDATA_MAX_MONTHLY_RECORDS = 4000  # Keep 1,000 of the 5,000 free records unallocated.
+BRIGHTDATA_MAX_DAILY_RECORDS = 150
+BRIGHTDATA_MAX_REQUEST_RECORDS = 6
+BRIGHTDATA_MIN_TRIGGER_INTERVAL_SECONDS = 3600
+PUBLIC_ATS_RATE_LIMIT_SOURCES = frozenset({"workday", "smartrecruiters", "workable", "keka", "darwinbox", "hirebase", "theirstack_api", "brightdata_linkedin"})
+INITIAL_SNAPSHOT_BASELINE_SOURCES = frozenset({"lever", "workday", "hirebase", "theirstack_api", "brightdata_linkedin"})
+
 
 class SafePosthogExceptionMiddleware:
     def __init__(self, app, client):
@@ -173,17 +191,30 @@ class SafePosthogExceptionMiddleware:
             raise
 
 
-app = FastAPI(title="Job Radar V2", version="2.0.0", openapi_url=None)
+app = FastAPI(
+    title="Job Radar V2",
+    version="2.0.0",
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+)
 
 if posthog_client is not None:
     app.add_middleware(SafePosthogExceptionMiddleware, client=posthog_client)
-    app.add_middleware(PosthogASGIMiddleware, client=posthog_client, capture_exceptions=False, capture_tracing_headers=False)
+    app.add_middleware(
+        PosthogASGIMiddleware, client=posthog_client,
+        capture_exceptions=False, capture_tracing_headers=False,
+    )
 
 
 @app.get("/api/posthog/config")
 def browser_posthog_config(response: Response):
     response.headers["Cache-Control"] = "no-store"
-    config = posthog_config() if os.getenv("POSTHOG_BROWSER_ENABLED", "").strip().lower() == "true" else None
+    config = (
+        posthog_config()
+        if os.getenv("POSTHOG_BROWSER_ENABLED", "").strip().lower() == "true"
+        else None
+    )
     if config is None:
         return {"enabled": False}
     return {"enabled": True, "token": config[0], "host": config[1]}
@@ -191,30 +222,79 @@ def browser_posthog_config(response: Response):
 cors_origins = [
     origin.strip()
     for origin in os.getenv("JOB_RADAR_CORS_ORIGINS", "").split(",")
-    if origin.strip()
+    if origin.strip() and origin.strip() != "*"
 ]
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=cors_origins,
-    allow_credentials=False,
-    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["*"],
-)
+if cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type", "X-CSRF-Token", "X-Requested-With"],
+    )
+
+_API_SESSION_RATE_LIMIT = 300
+_API_SESSION_RATE_WINDOW_SECONDS = 60
+_API_SESSION_RATE_LOCK = threading.Lock()
+_API_SESSION_RATE_WINDOWS: dict[str, deque[float]] = {}
 
 
 @app.middleware("http")
 async def prevent_api_response_caching(request: Request, call_next):
-    response = await call_next(request)
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Frame-Options"] = "DENY"
-    response.headers["Referrer-Policy"] = "no-referrer"
-    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
-    if request.url.scheme == "https":
-        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    rate_limited_response = None
+    if request.url.path.startswith("/api/"):
+        session_token = request.cookies.get(SESSION_COOKIE_NAME, "")
+        if session_token:
+            now_monotonic = time.monotonic()
+            session_key = hashlib.sha256(session_token.encode("utf-8")).hexdigest()
+            with _API_SESSION_RATE_LOCK:
+                if len(_API_SESSION_RATE_WINDOWS) > 10_000:
+                    oldest = sorted(
+                        _API_SESSION_RATE_WINDOWS,
+                        key=lambda key: _API_SESSION_RATE_WINDOWS[key][0]
+                        if _API_SESSION_RATE_WINDOWS[key] else now_monotonic,
+                    )[:2_000]
+                    for key in oldest:
+                        _API_SESSION_RATE_WINDOWS.pop(key, None)
+                hits = _API_SESSION_RATE_WINDOWS.setdefault(session_key, deque())
+                while hits and now_monotonic - hits[0] >= _API_SESSION_RATE_WINDOW_SECONDS:
+                    hits.popleft()
+                if len(hits) >= _API_SESSION_RATE_LIMIT:
+                    rate_limited_response = JSONResponse(
+                        {"detail": "API rate limit exceeded. Retry shortly."},
+                        status_code=429,
+                        headers={"Retry-After": "60"},
+                    )
+                else:
+                    hits.append(now_monotonic)
+    response = rate_limited_response or await call_next(request)
     if request.url.path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store"
         response.headers["Pragma"] = "no-cache"
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("X-Permitted-Cross-Domain-Policies", "none")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    try:
+        clerk_domain = clerk_auth.frontend_api() if clerk_auth.publishable_key() else ""
+    except ValueError:
+        clerk_domain = ""
+    clerk_script_source = f" https://{clerk_domain}" if clerk_domain else ""
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; "
+        "form-action 'self'; script-src 'self' https://cdn.jsdelivr.net"
+        f"{clerk_script_source}; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: https:; font-src 'self' data: https:; "
+        "connect-src 'self' https: wss:; media-src 'self'",
+    )
+    if (
+        request.url.scheme == "https"
+        or request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower() == "https"
+    ):
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     return response
 
 
@@ -229,6 +309,7 @@ linkedin_rate_limited_until_monotonic = 0.0
 linkedin_last_rate_limit_monotonic = 0.0
 linkedin_rate_limit_streak = 0
 linkedin_rate_limit_generation = 0
+theirstack_webhook_lock = threading.Lock()
 stop_event = asyncio.Event()
 config_lock = threading.RLock()
 source_metrics_lock = threading.Lock()
@@ -338,6 +419,18 @@ def _merge_config(defaults: dict[str, Any], current: dict[str, Any]) -> dict[str
         merged.setdefault("source_enabled", {})["darwinbox"] = False
     if current_version < 17 <= default_version:
         merged.setdefault("source_enabled", {})["hirebase"] = False
+    # Version 18 adds TheirStack as an inbound webhook-only source. Never
+    # enable inbound ingestion during a config migration.
+    if current_version < 18 <= default_version:
+        merged.setdefault("source_enabled", {})["theirstack"] = False
+    # Version 20 adds Bright Data as an independently capped dev backup.
+    # Honor the environment's repository default (enabled only in dev).
+    if current_version < 20 <= default_version:
+        merged.setdefault("source_enabled", {})["brightdata_linkedin"] = bool(
+            defaults.get("source_enabled", {}).get("brightdata_linkedin", False)
+        )
+    # Version 19 adds budgeted TheirStack API polling. The environment's
+    # explicit repository default decides whether it is enabled (dev only).
     if isinstance(defaults.get("source_enabled"), dict):
         merged["source_enabled"] = {
             **defaults.get("source_enabled", {}),
@@ -364,6 +457,31 @@ def _merge_config(defaults: dict[str, Any], current: dict[str, Any]) -> dict[str
             merged["source_enabled"]["darwinbox"] = False
         if current_version < 17 <= default_version:
             merged["source_enabled"]["hirebase"] = False
+        if current_version < 18 <= default_version:
+            merged["source_enabled"]["theirstack"] = False
+        if current_version < 20 <= default_version:
+            merged["source_enabled"]["brightdata_linkedin"] = bool(
+                defaults.get("source_enabled", {}).get("brightdata_linkedin", False)
+            )
+    # Version 22 changes Hirebase from a once-daily sampler to a cheap,
+    # five-minute fallback check. Actual metered searches remain gated by
+    # upstream availability, a LinkedIn-only query, and the monthly hard cap.
+    if current_version < 22 <= default_version:
+        merged.setdefault("poll_seconds", {})["hirebase"] = max(
+            300, int(defaults.get("poll_seconds", {}).get("hirebase", 300) or 300)
+        )
+    # Version 23 checks Bright Data's LinkedIn fallback every two minutes.
+    # Provider usage is still bounded by its existing daily/monthly hard caps.
+    if current_version < 23 <= default_version:
+        merged.setdefault("poll_seconds", {})["brightdata_linkedin"] = max(
+            120, int(defaults.get("poll_seconds", {}).get("brightdata_linkedin", 120) or 120)
+        )
+    # Version 24 enables the already-configured, budgeted LinkedIn backup in
+    # production. Its API key and monthly/daily record caps remain mandatory.
+    if current_version < 24 <= default_version:
+        merged.setdefault("source_enabled", {})["brightdata_linkedin"] = bool(
+            defaults.get("source_enabled", {}).get("brightdata_linkedin", False)
+        )
     return merged
 
 
@@ -514,7 +632,11 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
             raise HTTPException(status_code=422, detail="Each Ashby board must be an object.")
         name = board.get("board")
         company = board.get("company")
-        if not isinstance(name, str) or not ASHBY_BOARD_NAME_RE.fullmatch(name.strip()):
+        if (
+            not isinstance(name, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-](?:[A-Za-z0-9._-]{0,78}[A-Za-z0-9_-])?", name.strip())
+            or ".." in name.strip()
+        ):
             raise HTTPException(status_code=422, detail="Each Ashby board requires a valid public board name.")
         if not isinstance(company, str) or not company.strip() or len(company.strip()) > 120:
             raise HTTPException(status_code=422, detail="Each Ashby board requires a company label of at most 120 characters.")
@@ -752,11 +874,27 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
         "darwinbox": bool(source_enabled.get("darwinbox", False)),
         "recruitee": bool(source_enabled.get("recruitee", False)),
         "hirebase": bool(source_enabled.get("hirebase", False)),
-        "himalayas": bool(source_enabled.get("himalayas", False)),
-        **{source: bool(source_enabled.get(source)) for source in public_job_boards.LABELS},
+        "theirstack": bool(source_enabled.get("theirstack", False)),
+        "theirstack_api": bool(source_enabled.get("theirstack_api", False)),
+        "brightdata_linkedin": bool(source_enabled.get("brightdata_linkedin", False)),
     }
     if config["source_enabled"]["hirebase"] and not hirebase.api_key_configured():
         raise HTTPException(status_code=422, detail="Configure HIREBASE_API_KEY in the isolated server environment before enabling Hirebase.")
+    if config["source_enabled"]["theirstack"] and len(os.getenv("THEIRSTACK_WEBHOOK_SECRET", "")) < 16:
+        raise HTTPException(
+            status_code=422,
+            detail="Configure a TheirStack webhook signing secret of at least 16 characters on the server before enabling TheirStack.",
+        )
+    if config["source_enabled"]["theirstack_api"] and not theirstack_api.api_key_configured():
+        raise HTTPException(
+            status_code=422,
+            detail="Configure THEIRSTACK_API_KEY in the isolated server environment before enabling TheirStack API polling.",
+        )
+    if config["source_enabled"]["brightdata_linkedin"] and not brightdata_linkedin.api_key_configured():
+        raise HTTPException(
+            status_code=422,
+            detail="Configure BRIGHTDATA_API_KEY in the isolated server environment before enabling Bright Data LinkedIn discovery.",
+        )
     if config["source_enabled"]["workday"] and not normalized_workday_boards:
         raise HTTPException(
             status_code=422,
@@ -789,10 +927,9 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
             "workable": 120,
             "keka": 120,
             "darwinbox": 120,
-            "recruitee": 300,
-            "hirebase": 86400,
-            "himalayas": 900,
-            **{source: 600 for source in public_job_boards.LABELS},
+            "hirebase": 300,
+            "theirstack_api": 3600,
+            "brightdata_linkedin": 300,
         }.items()
     }
     # Qualified intervals use the same stable identity as the scheduler.
@@ -1170,7 +1307,6 @@ def _assign_canonical(
     best_id = None
     best_score = 0
     best_method = "none"
-    best_representative = None
     identity = canonical_identity(job)
     for candidate in _candidate_canonical_groups(conn, job):
         candidate_source = candidate.get("representative_source")
@@ -1183,7 +1319,6 @@ def _assign_canonical(
             best_id = int(candidate["id"])
             best_score = score
             best_method = method
-            best_representative = candidate
 
     if best_id is not None and auto_link_allowed(best_score, best_method):
         conn.execute("""
@@ -1365,6 +1500,68 @@ def init_db() -> None:
             boards_attempted INTEGER,
             boards_succeeded INTEGER,
             boards_failed INTEGER
+        )
+        """)
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS theirstack_webhook_events (
+            event_id TEXT PRIMARY KEY,
+            provider_job_id TEXT NOT NULL,
+            received_at TEXT NOT NULL,
+            processed_at TEXT NOT NULL
+        )
+        """)
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS theirstack_api_usage_ledger (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT NOT NULL,
+            period_start TEXT NOT NULL,
+            requested_credits INTEGER NOT NULL,
+            charged_credits INTEGER,
+            reserved_credits INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL,
+            provider_remaining INTEGER,
+            response_verified INTEGER NOT NULL DEFAULT 0
+        )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_theirstack_api_usage_period ON theirstack_api_usage_ledger(period_start, created_at)")
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS theirstack_api_job_queue (
+            provider_job_id TEXT PRIMARY KEY,
+            payload_json TEXT NOT NULL,
+            discovered_at TEXT NOT NULL,
+            received_at TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending'
+        )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_theirstack_api_job_queue_status ON theirstack_api_job_queue(status, received_at)")
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS brightdata_linkedin_usage_ledger (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT NOT NULL,
+            period_start TEXT NOT NULL,
+            requested_records INTEGER NOT NULL,
+            charged_records INTEGER,
+            reserved_records INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL,
+            snapshot_id TEXT,
+            completed_at TEXT
+        )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_brightdata_linkedin_usage_period ON brightdata_linkedin_usage_ledger(period_start, created_at)")
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS brightdata_linkedin_job_queue (
+            provider_job_id TEXT PRIMARY KEY,
+            payload_json TEXT NOT NULL,
+            received_at TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending'
+        )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_brightdata_linkedin_job_queue_status ON brightdata_linkedin_job_queue(status, received_at)")
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS brightdata_linkedin_runtime (
+            state_key TEXT PRIMARY KEY,
+            state_value TEXT NOT NULL,
+            updated_at TEXT NOT NULL
         )
         """)
         conn.execute("""
@@ -1743,6 +1940,25 @@ def upsert_jobs(
                 existing_owner_id = existing[13]
                 if existing_owner_id != incoming_owner_id:
                     raise ValueError("A job observation cannot change source ownership.")
+                try:
+                    previous_source_details = json.loads(existing[15] or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    previous_source_details = {}
+                if not isinstance(previous_source_details, dict):
+                    previous_source_details = {}
+                incoming_source_details = source_details if isinstance(source_details, dict) else {}
+                merged_source_details = dict(previous_source_details)
+                merged_source_details.update({
+                    key: value for key, value in incoming_source_details.items()
+                    if value is not None and value != "" and value != [] and value != {}
+                })
+                source_details = merge_description_skills(
+                    merged_source_details, incoming_description,
+                )
+                j["source_details"] = source_details
+                source_details_json = json.dumps(
+                    source_details, ensure_ascii=False, sort_keys=True,
+                )
                 # Re-polls commonly return the same long job description. The
                 # experience parser is regex-heavy, so re-running it for every
                 # unchanged observation wastes CPU without changing the stored
@@ -1832,12 +2048,20 @@ def upsert_jobs(
                     posted_at_for_update = None
                     precision_for_update = "unknown"
 
+                replace_stale_linkedin_error = (
+                    j["source"] == "linkedin"
+                    and _linkedin_rate_limit_description_placeholder(str(existing[5] or ""))
+                    and str((j.get("source_details") or {}).get("linkedin_detail_fetch_status") or "") == "fetched"
+                )
                 incoming_location = j.get("location") if public_board_job else None
                 next_precision = existing[4]
                 if precision_for_update == "minute" or (
-                    public_board_job and precision_for_update == "date" and next_precision == "unknown"
+                    public_board_job
+                    and precision_for_update == "date"
+                    and next_precision == "unknown"
                 ):
                     next_precision = precision_for_update
+
                 conn.execute("""
                     UPDATE jobs SET
                     last_seen_at=CASE
@@ -1847,11 +2071,11 @@ def upsert_jobs(
                     source_posted_at=COALESCE(?, source_posted_at),
                     posted_precision=?,
                     description=CASE
-                        WHEN ?='markdown' OR (description_format!='markdown' AND length(?) > length(description)) THEN ?
+                        WHEN ?=1 OR ?='markdown' OR (description_format!='markdown' AND length(?) > length(description)) THEN ?
                         ELSE description
                     END,
                     description_format=CASE
-                        WHEN ?='markdown' OR (description_format!='markdown' AND length(?) > length(description)) THEN ?
+                        WHEN ?=1 OR ?='markdown' OR (description_format!='markdown' AND length(?) > length(description)) THEN ?
                         ELSE description_format
                     END,
                     experience_min_years=?,
@@ -1873,9 +2097,12 @@ def upsert_jobs(
                     source_owner_user_id=COALESCE(?,source_owner_user_id)
                     WHERE id=?
                 """, (
-                    last_seen_value, last_seen_value,
-                    posted_at_for_update, next_precision,
+                    iso(last_seen_at) or j["discovered_at"],
+                    iso(last_seen_at) or j["discovered_at"],
+                    posted_at_for_update, precision_for_update,
+                    int(replace_stale_linkedin_error),
                     incoming_description_format, incoming_description, incoming_description,
+                    int(replace_stale_linkedin_error),
                     incoming_description_format, incoming_description, incoming_description_format,
                     j["experience_min_years"], j["experience_max_years"],
                     j["experience_provenance"], j["experience_provenance"],
@@ -1951,8 +2178,13 @@ def upsert_jobs(
                     else "plain"
                 )
                 source_details = j.get("source_details")
-                source_details_json = json.dumps(
+                source_details = merge_description_skills(
                     source_details if isinstance(source_details, dict) else {},
+                    incoming_description,
+                )
+                j["source_details"] = source_details
+                source_details_json = json.dumps(
+                    source_details,
                     ensure_ascii=False,
                     sort_keys=True,
                 )
@@ -2147,7 +2379,7 @@ async def google_alerts_gmail_worker() -> None:
 
 # Increment whenever deterministic matching/alertability rules change so
 # persisted evaluations are invalidated and recomputed under the new rules.
-MATCHER_RULES_VERSION = 10
+MATCHER_RULES_VERSION = 4
 
 
 def _config_fingerprint(config: dict[str, Any]) -> str:
@@ -3925,9 +4157,7 @@ def _linkedin_job_id(url: str) -> str | None:
 
 
 def _clean_detail_text(value: str) -> str:
-    soup = BeautifulSoup(value or "", "html.parser")
-    text = soup.get_text(" ", strip=True)
-    return re.sub(r"\s+", " ", text).strip()
+    return description_to_text(value)
 
 
 def _linkedin_job_description(url: str) -> str:
@@ -4028,7 +4258,7 @@ def _linkedin_job_description(url: str) -> str:
                 if re.search(r"\bexperience\b", text, re.I)
             ]
             pool = with_experience or unique
-            selected = max(pool, key=len)[:20000]
+            selected = max(pool, key=len)[:MAX_JOB_DESCRIPTION_CHARS]
             # LinkedIn sometimes renders its Experience field outside the
             # description element. Preserve that structured field explicitly
             # and place it first so it takes precedence over generic JD mentions.
@@ -4041,7 +4271,7 @@ def _linkedin_job_description(url: str) -> str:
                 )
                 if extract_linkedin_labeled_experience(selected) != labeled_experience:
                     selected = f"{label}. {selected}"
-            return selected[:20000]
+            return selected[:MAX_JOB_DESCRIPTION_CHARS]
 
     return ""
 
@@ -4067,39 +4297,58 @@ def _recent_linkedin_description(job_id: str) -> tuple[str, str] | None:
     current = now()
     if stamp is None or not current - dt.timedelta(hours=LINKEDIN_DETAIL_REFRESH_HOURS) <= stamp <= current:
         return None
-    match = re.search(r"\bJD:\s*(.+)$", row[0] or "", flags=re.I | re.S)
-    return (match.group(1).strip(), saved_at) if match else None
+    try:
+        extraction_version = int(details.get("linkedin_detail_extraction_version") or 0)
+    except (TypeError, ValueError):
+        extraction_version = 0
+    if (
+        details.get("linkedin_detail_fetch_status") != "fetched"
+        and extraction_version < 2
+    ):
+        return None
+    description = str(row[0] or "").strip()
+    description = re.sub(r"^JD:\s*", "", description, flags=re.I)
+    return (description, saved_at) if description else None
 
 
 def enrich_linkedin_job(job: dict[str, Any]) -> dict[str, Any]:
     if job.get("source") != "linkedin":
         return job
 
-    # Reuse a recently fetched full description. Listing snippets can contain
-    # unrelated numbers, so they do not qualify as cached employer details.
-    existing_description = job.get("description") or ""
-    cached = _recent_linkedin_description(str(job.get("source_job_id") or ""))
-    if cached:
-        detail, fetched_at = cached
-    else:
-        detail = _linkedin_job_description(job.get("url", ""))
-        fetched_at = iso(now())
+    # Reuse a verified full description during its freshness window. This
+    # prevents each search poll from fetching the same LinkedIn detail page
+    # again, while still refreshing old descriptions and retryable failures.
+    job_id = _linkedin_job_id(str(job.get("url") or ""))
+    cached_detail = _recent_linkedin_description(job_id or "")
+    detail = cached_detail[0] if cached_detail else _linkedin_job_description(job.get("url", ""))
     if not detail:
+        source_details = dict(job.get("source_details") or {})
+        cooldown_remaining = int(_linkedin_cooldown_remaining())
+        retry_seconds = max(cooldown_remaining, 15 * 60)
+        source_details["linkedin_detail_fetch_status"] = (
+            "rate_limited" if cooldown_remaining else "retry_pending"
+        )
+        source_details["linkedin_detail_retry_at"] = iso(
+            now() + dt.timedelta(seconds=retry_seconds)
+        )
+        job["source_details"] = source_details
         job.pop("needs_jd_enrichment", None)
         return job
 
-    # Replace the previous captured JD section rather than appending a new
-    # copy on every poll; keep the source metadata and latest detail text.
-    existing_description = re.sub(
-        r"\s*JD:\s*.*$",
-        "",
-        existing_description,
-        flags=re.I,
-    ).strip()
-    job["description"] = (
-        f"{existing_description} JD: {detail}".strip()
-    )[:30000]
-    job["source_details"] = {**_job_source_details(job), "linkedin_details_fetched_at": fetched_at}
+    # The source listing already provides title/company/location separately.
+    # Store the complete posting body alone so a search-card summary cannot
+    # consume the description budget or make the expanded view look truncated.
+    job["description"] = description_to_text(detail)
+    job["description_format"] = "plain"
+    source_details = dict(job.get("source_details") or {})
+    source_details["linkedin_detail_fetch_status"] = "fetched"
+    source_details["linkedin_details_fetched_at"] = (
+        cached_detail[1] if cached_detail else iso(now())
+    )
+    source_details["linkedin_detail_extraction_version"] = 2
+    source_details.pop("linkedin_detail_retry_at", None)
+    source_details = merge_description_skills(source_details, job["description"])
+    job["source_details"] = source_details
 
     # The labeled LinkedIn metadata is more reliable than incidental years
     # mentioned elsewhere in the JD (for example, '2 years of Python experience').
@@ -4114,11 +4363,150 @@ def enrich_linkedin_job(job: dict[str, Any]) -> dict[str, Any]:
     return job
 
 
+def _linkedin_existing_detail_states(source_job_ids: list[str]) -> dict[str, dict[str, Any]]:
+    ids = list(dict.fromkeys(str(value) for value in source_job_ids if value))
+    if not ids or not Path(DB_PATH).exists():
+        return {}
+
+    placeholders = ",".join("?" for _ in ids)
+    try:
+        with db_lock, connect_sqlite(DB_PATH) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                f"""SELECT source_job_id, description, description_format,
+                           source_details_json
+                    FROM jobs
+                    WHERE source='linkedin' AND source_job_id IN ({placeholders})""",
+                ids,
+            ).fetchall()
+    except sqlite3.Error:
+        return {}
+
+    states: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        try:
+            details = json.loads(row["source_details_json"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            details = {}
+        states[str(row["source_job_id"])] = {
+            "description": str(row["description"] or ""),
+            "description_format": str(row["description_format"] or "plain"),
+            "source_details": details if isinstance(details, dict) else {},
+        }
+    return states
+
+
+def _linkedin_rate_limit_description_placeholder(value: str) -> bool:
+    return bool(re.search(
+        r"temporarily limiting full-description requests|full-description requests.*cooldown",
+        str(value or ""),
+        re.I,
+    ))
+
+
+def _linkedin_pending_detail_jobs(limit: int = 100) -> list[dict[str, Any]]:
+    """Return previously rate-limited LinkedIn rows whose retry time has passed."""
+    if not Path(DB_PATH).exists():
+        return []
+    try:
+        with db_lock, connect_sqlite(DB_PATH) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """SELECT id, source_job_id, company, title, location, url,
+                          source_posted_at, posted_precision, discovered_at,
+                          description, description_format, source_details_json,
+                          source_owner_user_id
+                   FROM jobs
+                   WHERE source='linkedin'
+                     AND (source_details_json LIKE '%linkedin_detail_fetch_status%'
+                          OR description LIKE '%temporarily limiting full-description requests%'
+                          OR (length(description)>=29500
+                              AND source_details_json LIKE '%linkedin_detail_fetch_status%'))
+                   ORDER BY discovered_at ASC
+                   LIMIT 500"""
+            ).fetchall()
+    except sqlite3.Error:
+        return []
+
+    pending: list[dict[str, Any]] = []
+    current = now()
+    for row in rows:
+        try:
+            details = json.loads(row["source_details_json"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            details = {}
+        if not isinstance(details, dict):
+            details = {}
+
+        status = str(details.get("linkedin_detail_fetch_status") or "").lower()
+        description = str(row["description"] or "")
+        legacy_truncated_detail = (
+            status == "fetched"
+            and int(details.get("linkedin_detail_extraction_version") or 0) < 2
+        )
+        if status == "fetched" and not legacy_truncated_detail:
+            continue
+        retry_at = parse_relative(details.get("linkedin_detail_retry_at"))
+        if retry_at and retry_at > current:
+            continue
+        legacy_rate_limit_text = _linkedin_rate_limit_description_placeholder(description)
+        if legacy_truncated_detail:
+            details["linkedin_detail_fetch_status"] = "retry_pending"
+            details.pop("linkedin_detail_retry_at", None)
+        if (
+            status not in {"rate_limited", "retry_pending"}
+            and not legacy_rate_limit_text
+            and not legacy_truncated_detail
+        ):
+            continue
+
+        pending.append({
+            "id": int(row["id"]),
+            "source": "linkedin",
+            "source_job_id": str(row["source_job_id"]),
+            "company": str(row["company"] or ""),
+            "title": str(row["title"] or ""),
+            "location": str(row["location"] or ""),
+            "url": str(row["url"] or ""),
+            "source_posted_at": row["source_posted_at"],
+            "posted_precision": str(row["posted_precision"] or "unknown"),
+            "discovered_at": str(row["discovered_at"] or iso(current)),
+            "description": description,
+            "description_format": str(row["description_format"] or "plain"),
+            "source_details": details,
+            "source_owner_user_id": row["source_owner_user_id"],
+            "needs_jd_enrichment": True,
+        })
+        if len(pending) >= limit:
+            break
+    return pending
+
+
 def match_details(job: dict[str, Any], config: dict[str, Any] | None = None) -> dict[str, Any]:
     config = config or get_config()
     title = job.get("title") or ""
     description = job.get("description") or ""
-    combined = f"{title} {description}"
+    structured_skill_text = ""
+    if str(job.get("source") or "").casefold() in {"theirstack", "theirstack_api"}:
+        source_details = job.get("source_details")
+        if not isinstance(source_details, dict):
+            raw_source_details = job.get("source_details_json")
+            if isinstance(raw_source_details, str) and raw_source_details:
+                try:
+                    parsed_source_details = json.loads(raw_source_details)
+                except (TypeError, json.JSONDecodeError):
+                    parsed_source_details = {}
+                source_details = parsed_source_details if isinstance(parsed_source_details, dict) else {}
+            else:
+                source_details = {}
+        technology_slugs = source_details.get("technology_slugs")
+        if isinstance(technology_slugs, list):
+            structured_skill_text = " ".join(
+                value.replace("-", " ").replace("_", " ")
+                for value in technology_slugs[:100]
+                if isinstance(value, str) and value.strip()
+            )
+    combined = f"{title} {description} {structured_skill_text}"
     reasons: list[str] = []
 
     if not title_allowed(title, config):
@@ -4443,7 +4831,8 @@ def restore_source_rate_limit_state(source: str) -> None:
     if detected_at is None:
         log.warning("%s: skipped invalid persisted rate-limit timestamp", source)
         return
-    cooldown_seconds = max(60, min(3600, int(row[3] or 300)))
+    maximum_cooldown = 21_600 if source == "theirstack_api" else 3600
+    cooldown_seconds = max(60, min(maximum_cooldown, int(row[3] or 300)))
     remaining = max(0.0, cooldown_seconds - max(0.0, (now() - detected_at).total_seconds()))
     runtime["rate_limit_detected_at"] = iso(detected_at)
     runtime["rate_limit_cooldown_seconds"] = cooldown_seconds
@@ -4662,7 +5051,6 @@ def _linkedin_search_page(query: str, location: str, start: int, fast: bool = Tr
 
 def linkedin_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
     global linkedin_last_deep_scan_at, linkedin_fast_target_cursor
-    global linkedin_rate_limit_streak
     scan_started = time.monotonic()
     if _linkedin_cooldown_remaining() > 0:
         remaining = int(_linkedin_cooldown_remaining())
@@ -4764,9 +5152,20 @@ def linkedin_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
         run_batch(deep_targets)
         linkedin_last_deep_scan_at = iso(now())
 
+    pending_jobs = _linkedin_pending_detail_jobs()
     unique_jobs: dict[str, dict[str, Any]] = {
-        job["source_job_id"]: job for job in jobs
+        str(job["source_job_id"]): job for job in jobs
     }
+    for pending in pending_jobs:
+        source_job_id = str(pending.get("source_job_id") or "")
+        if not source_job_id:
+            continue
+        if source_job_id in unique_jobs:
+            unique_jobs[source_job_id]["_linkedin_retry_pending"] = True
+            unique_jobs[source_job_id]["source_details"] = pending["source_details"]
+        else:
+            pending["_linkedin_retry_pending"] = True
+            unique_jobs[source_job_id] = pending
     jobs = list(unique_jobs.values())
     log.info(
         "linkedin discovery scan: queries=%s locations=%s requests_attempted=%s "
@@ -4780,25 +5179,63 @@ def linkedin_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
         time.monotonic() - scan_started,
     )
 
-    # Keep enrichment bounded so it cannot consume the search worker pool.
-    # Discovery results are returned even when a detail request fails.
+    detail_states = _linkedin_existing_detail_states([
+        str(job.get("source_job_id") or "") for job in jobs
+    ])
+    for job in jobs:
+        state = detail_states.get(str(job.get("source_job_id") or ""))
+        if not state:
+            continue
+        existing_details = state.get("source_details") or {}
+        current_details = job.get("source_details") or {}
+        if isinstance(existing_details, dict):
+            job["source_details"] = {**current_details, **existing_details}
+        status = str(job.get("source_details", {}).get("linkedin_detail_fetch_status") or "").lower()
+        retry_at = parse_relative(job.get("source_details", {}).get("linkedin_detail_retry_at"))
+        if status == "fetched" or (retry_at and retry_at > now()):
+            job.pop("needs_jd_enrichment", None)
+
+    # Enrich independently of the final match threshold. LinkedIn's search
+    # card often omits the JD skills needed to classify an otherwise-vague
+    # title. Keep hard exclusions, location misses, and explicit experience
+    # mismatches out of the detail-request budget.
     candidates = []
     for job in jobs:
+        if not job.get("needs_jd_enrichment"):
+            continue
         combined = f"{job.get('title', '')} {job.get('description', '')}"
         labeled_experience = extract_linkedin_labeled_experience(combined)
         if labeled_experience != (None, None):
             job["jd_experience_min_years"] = labeled_experience[0]
             job["jd_experience_max_years"] = labeled_experience[1]
-            job.pop("needs_jd_enrichment", None)
-            continue
-        # Do not skip full JD inspection just because a search snippet contains
-        # an incidental year count; the actual LinkedIn JD may state a different
-        # experience band in its structured metadata.
         preliminary = match_details(job, config)
-        if preliminary["match"]:
+        hard_mismatch_prefixes = (
+            "excluded title",
+            "excluded role/category",
+            "location outside configured targets",
+            "experience minimum ",
+            "job maximum experience ",
+            "experience range exceeds configured maximum",
+        )
+        hard_mismatch = any(
+            str(reason).lower().startswith(hard_mismatch_prefixes)
+            for reason in preliminary.get("reasons", [])
+        )
+        if not hard_mismatch:
+            # One detail request is allowed per source scan. Prefer likely
+            # profile matches, then inspect the newest vague titles so JD
+            # skills can recover category matches on this very ingestion pass.
+            job["_linkedin_detail_match_priority"] = 0 if preliminary["match"] else 1
             candidates.append(job)
-        else:
-            job.pop("needs_jd_enrichment", None)
+
+    candidates.sort(key=lambda job: (
+        bool(job.get("_linkedin_retry_pending")),
+        int(job.get("_linkedin_detail_match_priority", 1)),
+        -(parse_relative(job.get("source_posted_at")) or dt.datetime.min.replace(tzinfo=UTC)).timestamp(),
+    ))
+    candidates = candidates[:LINKEDIN_DETAIL_JOBS_PER_SCAN]
+    for job in candidates:
+        job.pop("_linkedin_detail_match_priority", None)
 
     with ThreadPoolExecutor(max_workers=LINKEDIN_DETAIL_WORKERS) as executor:
         futures = [executor.submit(enrich_linkedin_job, job) for job in candidates]
@@ -5075,76 +5512,8 @@ def naukri_collect() -> list[dict[str, Any]]:
 
 INSTAHYRE_PAGE_SIZE = 35
 INSTAHYRE_MAX_PAGES_PER_SCAN = 4
-INSTAHYRE_DETAILS_PER_SCAN = 4
-
-
-def _hydrate_instahyre_listings(jobs: list[dict[str, Any]]) -> None:
-    pending = [job for job in jobs if instahyre_details.is_listing_url(job["url"], job["source_job_id"])]
-    if not pending:
-        return
-    runtime = source_state.setdefault("instahyre", {})
-    if time.monotonic() < runtime.get("detail_cooldown_until", 0):
-        return
-
-    ids = [job["source_job_id"] for job in pending]
-    placeholders = ",".join("?" for _ in ids)
-    with connect_sqlite(DB_PATH) as conn:
-        rows = conn.execute(
-            f"SELECT source_job_id,source_details_json,description FROM jobs "
-            f"WHERE source='instahyre' AND source_job_id IN ({placeholders})",
-            ids,
-        ).fetchall()
-    existing = {
-        job_id: _job_source_details({"source_details_json": details_json})
-        for job_id, details_json, _ in rows
-    }
-    complete = {
-        job_id for job_id, _, description in rows
-        if instahyre_details.has_complete_detail(description or "", existing[job_id])
-    }
-    pending = [job for job in pending if job["source_job_id"] not in complete]
-    pending.sort(key=lambda job: existing.get(job["source_job_id"], {}).get("instahyre_detail_attempted_at", ""))
-    fresh = [job for job in pending if job["source_job_id"] not in existing]
-    backlog = [job for job in pending if job["source_job_id"] in existing]
-    if fresh and backlog:
-        # Give fresh listings first access to the existing request budget and
-        # reserve a slot for backlog so it can still drain under steady arrivals.
-        new_slots = INSTAHYRE_DETAILS_PER_SCAN - 1
-        pending = fresh[:new_slots] + backlog + fresh[new_slots:]
-    for job in pending[:INSTAHYRE_DETAILS_PER_SCAN]:
-        job["source_details"]["instahyre_detail_attempted_at"] = iso(now())
-        if not google_alerts_job_verifier._robots_allows(job["url"]):
-            continue
-        try:
-            with _tracked_source_get(
-                "instahyre", job["url"],
-                headers={"User-Agent": google_alerts_job_verifier.USER_AGENT, "Accept": "text/html"},
-                timeout=10, allow_redirects=False, stream=True,
-            ) as response:
-                if response.status_code in {401, 403, 429}:
-                    retry_after = _retry_after_seconds(response) or 0
-                    runtime["detail_cooldown_until"] = time.monotonic() + max(6 * 3600, retry_after)
-                    job["source_details"]["instahyre_detail_fetch_status"] = f"blocked_http_{response.status_code}"
-                    log.info("instahyre: detail pages unavailable (HTTP %s); continuing with search feed", response.status_code)
-                    break
-                if not response.ok or response.is_redirect:
-                    continue
-                body = bytearray()
-                for chunk in response.iter_content(16 * 1024):
-                    body.extend(chunk)
-                    if len(body) > instahyre_details.MAX_PAGE_BYTES:
-                        break
-                if len(body) > instahyre_details.MAX_PAGE_BYTES:
-                    continue
-        except requests.RequestException as exc:
-            log.info("instahyre: detail request unavailable (%s)", type(exc).__name__)
-            break
-        description, details = instahyre_details.parse_listing(bytes(body), job["source_job_id"])
-        job["source_details"].update(details)
-        if description:
-            job["source_details"]["instahyre_detail_fetch_status"] = "complete"
-            job["description"] = description
-            job["description_format"] = "markdown"
+INSTAHYRE_MAX_DETAIL_FETCHES_PER_SCAN = 8
+INSTAHYRE_DETAIL_MIN_DESCRIPTION_CHARS = 800
 
 
 def _instahyre_search_location(config: dict[str, Any]) -> str:
@@ -5176,6 +5545,99 @@ def _instahyre_search_location(config: dict[str, Any]) -> str:
         "work from home": "Work From Home",
     }
     return aliases.get(selected.casefold(), selected)
+
+
+def _instahyre_job_url_is_allowed(value: str) -> bool:
+    try:
+        parsed = urlsplit(str(value or ""))
+        return bool(
+            parsed.scheme.lower() == "https"
+            and (parsed.hostname or "").lower().rstrip(".") in {
+                "instahyre.com", "www.instahyre.com",
+            }
+            and parsed.port in (None, 443)
+            and parsed.username is None
+            and parsed.password is None
+            and parsed.path.startswith("/job-")
+        )
+    except ValueError:
+        return False
+
+
+def _instahyre_extract_page_description(page_html: str) -> str:
+    """Extract the full description from Instahyre's public job detail page."""
+    if not isinstance(page_html, str) or not page_html.strip():
+        return ""
+    soup = BeautifulSoup(page_html, "html.parser")
+    candidates: list[str] = []
+
+    def collect_job_postings(value: Any) -> None:
+        if isinstance(value, list):
+            for child in value:
+                collect_job_postings(child)
+        elif isinstance(value, dict):
+            kind = value.get("@type")
+            kinds = kind if isinstance(kind, list) else [kind]
+            if any(str(name).casefold() == "jobposting" for name in kinds):
+                description = value.get("description")
+                if isinstance(description, str):
+                    candidates.append(description)
+            for key in ("@graph", "mainEntity", "mainEntityOfPage"):
+                if key in value:
+                    collect_job_postings(value[key])
+
+    for script in soup.select('script[type="application/ld+json"]'):
+        try:
+            collect_job_postings(json.loads(script.string or script.get_text()))
+        except (TypeError, json.JSONDecodeError):
+            continue
+
+    for node in soup.select(
+        ".profile-content.job-description, [itemprop='description'], "
+        "[class*='job-description'], [class*='jobDescription']"
+    ):
+        candidates.append(str(node))
+    meta_description = soup.select_one('meta[name="description"]')
+    if meta_description and meta_description.get("content"):
+        candidates.append(str(meta_description["content"]))
+
+    readable = [description_to_text(candidate) for candidate in candidates]
+    readable = [candidate for candidate in readable if candidate]
+    return max(readable, key=len, default="")
+
+
+def _instahyre_job_description(url: str) -> str:
+    """Fetch a public Instahyre detail page, accepting only its job URLs."""
+    if not _instahyre_job_url_is_allowed(url):
+        return ""
+    try:
+        response = _tracked_source_get(
+            "instahyre",
+            url,
+            headers={**UA, "Referer": "https://www.instahyre.com/"},
+            timeout=20,
+            allow_redirects=False,
+        )
+        if 300 <= int(response.status_code) < 400:
+            redirected_url = urljoin(url, str(response.headers.get("Location") or ""))
+            if not _instahyre_job_url_is_allowed(redirected_url):
+                _record_source_page("instahyre", False)
+                return ""
+            response = _tracked_source_get(
+                "instahyre",
+                redirected_url,
+                headers={**UA, "Referer": "https://www.instahyre.com/"},
+                timeout=20,
+                allow_redirects=False,
+            )
+        response.raise_for_status()
+        description = _instahyre_extract_page_description(response.text)
+        _record_source_page("instahyre", bool(description))
+        return description
+    except Exception as exc:
+        _record_source_page("instahyre", False)
+        log.info("Instahyre detail fetch failed (%s)", type(exc).__name__)
+        return ""
 
 
 def instahyre_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
@@ -5256,13 +5718,26 @@ def instahyre_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
             else:
                 job_location = str(raw_location)
 
-            description = str(item.get("description") or item.get("descriptionText") or "").strip()
+            description = str(
+                item.get("description") or item.get("descriptionText") or ""
+            ).strip()
             description_format = "plain"
             if re.search(r"<(?:p|ul|ol|li|br|div|h[1-6])\b", description, re.I):
-                description = instahyre_details.description_to_markdown(BeautifulSoup(description, "html.parser"))
+                description = instahyre_details.description_to_markdown(
+                    BeautifulSoup(description, "html.parser")
+                )
                 description_format = "markdown" if description else "plain"
-            keywords = item.get("keywords")
-            skills = clean_skills(keywords)
+            if not description:
+                keywords = item.get("keywords")
+                if isinstance(keywords, list):
+                    keyword_values = [
+                        str(value).strip()
+                        for value in keywords
+                        if isinstance(value, (str, int, float)) and str(value).strip()
+                    ]
+                    if keyword_values:
+                        description = "Keywords: " + ", ".join(keyword_values)
+            skills = clean_skills(item.get("keywords"))
 
             jobs.append(normalize_job(
                 "instahyre",
@@ -5289,7 +5764,41 @@ def instahyre_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
             break
         offset = next_offset
 
-    _hydrate_instahyre_listings(jobs)
+    # Search results often contain only keywords or a short teaser. Fetch a
+    # bounded number of public detail pages per poll, rotating through the
+    # deficient descriptions so a large listing set is enriched over time.
+    short_description_indexes = [
+        index for index, job in enumerate(jobs)
+        if len(str(job.get("description") or "")) < INSTAHYRE_DETAIL_MIN_DESCRIPTION_CHARS
+        and _instahyre_job_url_is_allowed(str(job.get("url") or ""))
+    ]
+    if short_description_indexes:
+        runtime = source_state.setdefault("instahyre", {})
+        cursor = int(runtime.get("detail_fetch_cursor", 0) or 0) % len(jobs)
+        rotated_indexes = [
+            index for index in range(cursor, len(jobs))
+        ] + [index for index in range(0, cursor)]
+        selected_indexes = [
+            index for index in rotated_indexes
+            if index in set(short_description_indexes)
+        ][:INSTAHYRE_MAX_DETAIL_FETCHES_PER_SCAN]
+        for index in selected_indexes:
+            job = jobs[index]
+            detail_description = _instahyre_job_description(str(job["url"]))
+            if len(detail_description) > len(str(job.get("description") or "")):
+                job["description"] = detail_description
+                job["source_details"] = merge_description_skills(
+                    {"instahyre_detail_fetch_status": "fetched"}, detail_description,
+                )
+            else:
+                job["source_details"] = {
+                    "instahyre_detail_fetch_status": "empty_or_unavailable",
+                }
+        runtime["detail_fetch_cursor"] = (
+            (selected_indexes[-1] + 1) % len(jobs)
+            if selected_indexes else (cursor + 1) % len(jobs)
+        )
+
     return jobs
 
 
@@ -7462,15 +7971,101 @@ def _hirebase_commit_pending_watermarks() -> None:
             )
 
 
-def hirebase_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
-    """Optional daily Hirebase sampler with estimate-first, persisted hard budgets.
+def _recent_source_failure(source: str, *, within_seconds: int = 3600) -> bool:
+    runtime = source_state.get(source, {})
+    outcome = str(runtime.get("last_run_outcome") or "").lower()
+    if outcome not in {"failed", "partial_failed", "rate_limited", "partial_rate_limited"}:
+        return False
+    last_run = parse_relative(runtime.get("last_run"))
+    return bool(last_run and 0 <= (now() - last_run).total_seconds() <= within_seconds)
 
-    This is disabled by default, fetches only 4 jobs per provider/day, caps local
-    use at 400 jobs per Hirebase billing period (100 below the free allowance),
-    and never uses a user's preferences to constrain global collection.
-    """
+
+def _theirstack_api_budget_exhausted() -> bool:
+    current = dt.datetime.now(UTC)
+    period_start = _theirstack_api_period_start(current)
+    today_start = current.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+    with connect_sqlite(DB_PATH) as conn:
+        monthly, daily = conn.execute(
+            """SELECT
+                 COALESCE(SUM(CASE WHEN period_start=? THEN
+                   CASE WHEN status IN ('reserved','unknown','complete_unverified')
+                        THEN reserved_credits ELSE COALESCE(charged_credits,0) END ELSE 0 END),0),
+                 COALESCE(SUM(CASE WHEN created_at>=? THEN
+                   CASE WHEN status IN ('reserved','unknown','complete_unverified')
+                        THEN reserved_credits ELSE COALESCE(charged_credits,0) END ELSE 0 END),0)
+               FROM theirstack_api_usage_ledger
+               WHERE status IN ('reserved','unknown','complete_unverified','complete')""",
+            (period_start, today_start),
+        ).fetchone()
+    return (
+        int(monthly or 0) >= THEIRSTACK_API_MAX_MONTHLY_CREDITS
+        or int(daily or 0) >= THEIRSTACK_API_MAX_DAILY_CREDITS
+    )
+
+
+def _brightdata_budget_exhausted() -> bool:
+    current = dt.datetime.now(UTC)
+    period_start = _brightdata_period_start(current)
+    today_start = current.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+    with connect_sqlite(DB_PATH) as conn:
+        monthly, daily = conn.execute(
+            """SELECT
+                 COALESCE(SUM(CASE WHEN period_start=? THEN
+                   CASE WHEN status IN ('reserved','running','unknown')
+                        THEN reserved_records ELSE COALESCE(charged_records,0) END ELSE 0 END),0),
+                 COALESCE(SUM(CASE WHEN created_at>=? THEN
+                   CASE WHEN status IN ('reserved','running','unknown')
+                        THEN reserved_records ELSE COALESCE(charged_records,0) END ELSE 0 END),0)
+               FROM brightdata_linkedin_usage_ledger
+               WHERE status IN ('reserved','running','unknown','complete')""",
+            (period_start, today_start),
+        ).fetchone()
+    return (
+        int(monthly or 0) >= BRIGHTDATA_MAX_MONTHLY_RECORDS
+        or int(daily or 0) >= BRIGHTDATA_MAX_DAILY_RECORDS
+    )
+
+
+def _hirebase_provider_unavailable(source: str) -> bool:
+    if source == "linkedin":
+        return _linkedin_cooldown_remaining() > 0 or _recent_source_failure(source)
+    if source == "theirstack_api":
+        return (
+            not theirstack_api.api_key_configured()
+            or _source_cooldown_remaining(source) > 0
+            or _theirstack_api_budget_exhausted()
+            or _recent_source_failure(source)
+        )
+    if source == "brightdata_linkedin":
+        return (
+            not brightdata_linkedin.api_key_configured()
+            or _source_cooldown_remaining(source) > 0
+            or _brightdata_budget_exhausted()
+            or _recent_source_failure(source)
+        )
+    return True
+
+
+def _hirebase_linkedin_fallback_needed(config: dict[str, Any]) -> bool:
+    enabled = config.get("source_enabled", {})
+    active_paths = [
+        source for source in ("linkedin", "theirstack_api", "brightdata_linkedin")
+        if enabled.get(source)
+    ]
+    # Hirebase is a true backup: use it only after every enabled LinkedIn
+    # discovery path is cooling down, out of budget, unconfigured, or failing.
+    return bool(active_paths) and all(
+        _hirebase_provider_unavailable(source) for source in active_paths
+    )
+
+
+def hirebase_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
+    """Fallback LinkedIn discovery through Hirebase under hard free-tier caps."""
     if not hirebase.api_key_configured():
         raise RuntimeError("Hirebase source enabled but HIREBASE_API_KEY is not configured")
+    if not _hirebase_linkedin_fallback_needed(config):
+        log.info("hirebase: LinkedIn fallback skipped; another configured source is available")
+        return []
     try:
         usage = hirebase.usage_summary(requester=_tracked_hirebase_request)
     except hirebase.HirebaseError as exc:
@@ -7482,7 +8077,9 @@ def hirebase_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
     jobs: list[dict[str, Any]] = []
     spent_this_run = 0
     pending_watermarks: dict[str, dict[str, Any]] = {}
-    for provider in ("workday", "keka", "darwinbox"):
+    # This fallback is intentionally limited to LinkedIn. Hirebase's other ATS
+    # indexes are not part of this source configuration.
+    for provider in ("linkedin",):
         poll_started_at = iso(now()) or ""
         cursor = _hirebase_get_window(provider)
         if cursor:
@@ -7497,6 +8094,7 @@ def hirebase_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
         payload = hirebase.provider_query(
             provider, limit=HIREBASE_PROVIDER_LIMIT,
             ingested_after=window_start, page=page_number,
+            job_titles=config.get("target_roles", []),
         )
         try:
             estimated = hirebase.estimate(payload, requester=_tracked_hirebase_request)
@@ -7525,17 +8123,27 @@ def hirebase_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
             )
             _record_source_board("hirebase", True)
             continue
-        if estimated > HIREBASE_PROVIDER_LIMIT:
-            _record_source_board("hirebase", False)
-            log.warning("hirebase: provider=%s estimate exceeded hard per-query cap", provider)
+        # Estimate may exceed one page. The API charges by rows returned, so
+        # page through results while atomically reserving only the bounded page.
+        with connect_sqlite(DB_PATH) as conn:
+            local_monthly, local_daily, provider_daily = _hirebase_local_usage(
+                conn, str(usage["period_start"]), iso(current_day_start_utc()) or iso(now()), provider
+            )
+        allowance = hirebase.provider_allowance(
+            usage, local_monthly_used=local_monthly,
+            local_daily_used=local_daily, provider_daily_used=provider_daily,
+            monthly_cap=HIREBASE_MAX_MONTHLY_JOBS,
+            daily_cap=HIREBASE_MAX_DAILY_JOBS,
+            provider_daily_cap=HIREBASE_PROVIDER_DAILY_JOBS,
+        )
+        query_limit = min(HIREBASE_PROVIDER_LIMIT, estimated, allowance)
+        if query_limit <= 0:
+            log.info("hirebase: provider=%s skipped; LinkedIn fallback budget is exhausted", provider)
+            _record_source_board("hirebase", True)
             continue
-
-        # Preserve the fixed page size so page boundaries do not shift when an
-        # estimate returns fewer than four rows. Reserve the full requested limit
-        # because Hirebase's hard-cap check holds the requested limit atomically.
-        payload["limit"] = HIREBASE_PROVIDER_LIMIT
+        payload["limit"] = query_limit
         reservation_id = _hirebase_reserve(
-            provider, estimated, usage, reserve_jobs=HIREBASE_PROVIDER_LIMIT
+            provider, query_limit, usage, reserve_jobs=query_limit
         )
         if reservation_id is None:
             log.info("hirebase: provider=%s skipped; local or provider allowance would be exceeded", provider)
@@ -7574,6 +8182,8 @@ def hirebase_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
 
         normalized: list[dict[str, Any]] = []
         for item in raw_jobs:
+            if str(item.get("job_board") or "").strip().lower() != "linkedin":
+                continue
             parsed = hirebase.normalize_provider_job(item)
             if not parsed:
                 continue
@@ -7612,6 +8222,574 @@ def hirebase_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
     if pending_watermarks:
         source_state.setdefault("hirebase", {})["pending_watermarks"] = pending_watermarks
     return jobs
+
+
+def _theirstack_api_period_start(at: dt.datetime | None = None) -> str:
+    current = at or dt.datetime.now(UTC)
+    current = current.astimezone(UTC)
+    return current.replace(day=1, hour=0, minute=0, second=0, microsecond=0).isoformat()
+
+
+def _theirstack_api_reserve(period_start: str, today_start: str) -> tuple[int, int] | None:
+    """Atomically reserve the full requested limit against local hard caps."""
+    with db_lock, connect_sqlite(DB_PATH) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            """SELECT
+                 COALESCE(SUM(CASE WHEN period_start=? AND status IN ('reserved','unknown','complete_unverified','complete')
+                                   THEN CASE WHEN status IN ('reserved','unknown','complete_unverified')
+                                             THEN reserved_credits ELSE COALESCE(charged_credits,0) END ELSE 0 END),0),
+                 COALESCE(SUM(CASE WHEN created_at>=? AND status IN ('reserved','unknown','complete_unverified','complete')
+                                   THEN CASE WHEN status IN ('reserved','unknown','complete_unverified')
+                                             THEN reserved_credits ELSE COALESCE(charged_credits,0) END ELSE 0 END),0)
+               FROM theirstack_api_usage_ledger
+               WHERE status IN ('reserved','unknown','complete_unverified','complete')""",
+            (period_start, today_start),
+        ).fetchone()
+        monthly_used, daily_used = int(row[0] or 0), int(row[1] or 0)
+        request_limit = min(
+            THEIRSTACK_API_MAX_REQUEST_CREDITS,
+            THEIRSTACK_API_MAX_MONTHLY_CREDITS - monthly_used,
+            THEIRSTACK_API_MAX_DAILY_CREDITS - daily_used,
+        )
+        if request_limit <= 0:
+            conn.rollback()
+            return None
+        cursor = conn.execute(
+            """INSERT INTO theirstack_api_usage_ledger(
+                   created_at,period_start,requested_credits,charged_credits,
+                   reserved_credits,status,provider_remaining,response_verified
+               ) VALUES(?,?,?,NULL,?,'reserved',NULL,0)""",
+            (iso(now()), period_start, request_limit, request_limit),
+        )
+        conn.commit()
+        return int(cursor.lastrowid), request_limit
+
+
+def _theirstack_api_finish_reservation(
+    reservation_id: int,
+    *,
+    metering: dict[str, int] | None = None,
+    uncertain: bool = False,
+    successful: bool = False,
+) -> None:
+    if metering is not None:
+        status = "complete"
+        charged = int(metering["charged"])
+        reserved = 0
+        remaining: int | None = int(metering["remaining"])
+        verified = 1
+    elif uncertain:
+        status, charged, reserved, remaining, verified = "unknown", None, THEIRSTACK_API_MAX_REQUEST_CREDITS, None, 0
+    elif successful:
+        status, charged, reserved, remaining, verified = "complete_unverified", None, None, None, 0
+    else:
+        status, charged, reserved, remaining, verified = "failed", 0, 0, None, 0
+    with db_lock, connect_sqlite(DB_PATH) as conn:
+        if uncertain:
+            conn.execute(
+                """UPDATE theirstack_api_usage_ledger
+                   SET status=?,charged_credits=?,reserved_credits=requested_credits,
+                       provider_remaining=?,response_verified=? WHERE id=?""",
+                (status, charged, remaining, verified, reservation_id),
+            )
+        elif successful and metering is None:
+            conn.execute(
+                """UPDATE theirstack_api_usage_ledger
+                   SET status=?,charged_credits=NULL,reserved_credits=requested_credits,
+                       provider_remaining=NULL,response_verified=0 WHERE id=?""",
+                (status, reservation_id),
+            )
+        else:
+            conn.execute(
+                """UPDATE theirstack_api_usage_ledger
+                   SET status=?,charged_credits=?,reserved_credits=?,
+                       provider_remaining=?,response_verified=? WHERE id=?""",
+                (status, charged, reserved, remaining, verified, reservation_id),
+            )
+        conn.commit()
+
+
+def _theirstack_api_pending_jobs() -> list[dict[str, Any]]:
+    with connect_sqlite(DB_PATH) as conn:
+        rows = conn.execute(
+            """SELECT provider_job_id,payload_json FROM theirstack_api_job_queue
+               WHERE status='pending' ORDER BY received_at LIMIT 50"""
+        ).fetchall()
+    normalized: list[dict[str, Any]] = []
+    pending_ids: list[str] = []
+    rejected_ids: list[str] = []
+    for row in rows:
+        provider_id = str(row[0])
+        try:
+            raw = json.loads(row[1])
+        except (TypeError, json.JSONDecodeError):
+            raw = None
+        parsed = theirstack_api.normalize_provider_job(raw) if isinstance(raw, dict) else None
+        if not parsed:
+            rejected_ids.append(provider_id)
+            continue
+        normalized.append(normalize_job(
+            "theirstack_api", parsed["source_job_id"], parsed["company"],
+            parsed["title"], parsed["location"], parsed["url"],
+            parsed["posted_at"], parsed["posted_precision"], parsed["description"],
+            description_format="markdown", source_details=parsed["source_details"],
+        ))
+        pending_ids.append(provider_id)
+    if rejected_ids:
+        with db_lock, connect_sqlite(DB_PATH) as conn:
+            conn.executemany(
+                "UPDATE theirstack_api_job_queue SET status='rejected' WHERE provider_job_id=?",
+                ((provider_id,) for provider_id in rejected_ids),
+            )
+            conn.commit()
+    source_state.setdefault("theirstack_api", {})["pending_job_ids"] = pending_ids
+    return normalized
+
+
+def _theirstack_api_commit_pending_jobs() -> None:
+    pending_ids = source_state.setdefault("theirstack_api", {}).pop("pending_job_ids", [])
+    if not isinstance(pending_ids, list) or not pending_ids:
+        return
+    clean_ids = [str(value) for value in pending_ids if isinstance(value, (str, int)) and str(value).isdigit()]
+    if not clean_ids:
+        return
+    with db_lock, connect_sqlite(DB_PATH) as conn:
+        conn.executemany(
+            "UPDATE theirstack_api_job_queue SET status='ingested' WHERE provider_job_id=? AND status='pending'",
+            ((provider_id,) for provider_id in clean_ids),
+        )
+        conn.commit()
+
+
+def _theirstack_api_known_ids() -> list[int]:
+    with connect_sqlite(DB_PATH) as conn:
+        job_rows = conn.execute(
+            """SELECT source_job_id FROM jobs
+               WHERE source IN ('theirstack_api','theirstack')
+               ORDER BY discovered_at DESC LIMIT 500"""
+        ).fetchall()
+        queue_rows = conn.execute(
+            "SELECT provider_job_id FROM theirstack_api_job_queue ORDER BY received_at DESC LIMIT 100"
+        ).fetchall()
+        webhook_rows = conn.execute(
+            "SELECT provider_job_id FROM theirstack_webhook_events ORDER BY received_at DESC LIMIT 300"
+        ).fetchall()
+    ids: list[int] = []
+    for row in (*job_rows, *queue_rows, *webhook_rows):
+        value = str(row[0] or "")
+        if value.isdigit():
+            number = int(value)
+            if number > 0 and number not in ids:
+                ids.append(number)
+    return ids[:800]
+
+
+def _tracked_theirstack_api_request(method: str, endpoint: str, **kwargs):
+    """Measure the request without logging its bearer token or payload."""
+    started_monotonic = time.monotonic()
+    try:
+        response = requests.request(method, endpoint, **kwargs)
+    except Exception:
+        _record_source_request(
+            "theirstack_api", status_code=None,
+            duration_ms=(time.monotonic() - started_monotonic) * 1000,
+            exception=True,
+        )
+        raise
+    _record_source_request(
+        "theirstack_api", status_code=getattr(response, "status_code", None),
+        duration_ms=(time.monotonic() - started_monotonic) * 1000,
+    )
+    return response
+
+
+def theirstack_api_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
+    """Hourly, title-targeted TheirStack API poll under local credit hard caps."""
+    if not theirstack_api.api_key_configured():
+        raise RuntimeError("TheirStack API source enabled but THEIRSTACK_API_KEY is not configured")
+
+    # Recover any response persisted by a previous interrupted source run before
+    # spending more provider credits.
+    pending_jobs = _theirstack_api_pending_jobs()
+    if pending_jobs:
+        return pending_jobs
+
+    poll_started = dt.datetime.now(UTC)
+    period_start = _theirstack_api_period_start(poll_started)
+    today_start = poll_started.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+    reservation = _theirstack_api_reserve(period_start, today_start)
+    if reservation is None:
+        log.info("theirstack_api: poll skipped; local daily or monthly credit cap reached")
+        return []
+    reservation_id, request_limit = reservation
+
+    titles: list[str] = []
+    seen_titles: set[str] = set()
+    for value in config.get("target_roles", []):
+        if not isinstance(value, str):
+            continue
+        title = re.sub(r"\s+", " ", value).strip()[:100]
+        identity = title.casefold()
+        if title and "," not in title and identity not in seen_titles:
+            seen_titles.add(identity)
+            titles.append(title)
+        if len(titles) >= 40:
+            break
+    payload: dict[str, Any] = {
+        "posted_at_max_age_days": 14,
+        "discovered_at_max_age_days": 1,
+        "limit": request_limit,
+        "offset": 0,
+        "include_total_results": False,
+        "is_closed": False,
+    }
+    if titles:
+        payload["job_title_or"] = titles
+    known_ids = _theirstack_api_known_ids()
+    if known_ids:
+        payload["job_id_not"] = known_ids
+
+    try:
+        raw_jobs, metering = theirstack_api.search(
+            payload, requester=_tracked_theirstack_api_request,
+        )
+    except theirstack_api.TheirStackApiError as exc:
+        response = getattr(exc, "response", None)
+        status_code = getattr(response, "status_code", None)
+        uncertain = response is None or (status_code is not None and status_code >= 500) or status_code == 200
+        _theirstack_api_finish_reservation(reservation_id, uncertain=uncertain)
+        _record_source_page("theirstack_api", False)
+        if status_code == 429:
+            _set_source_rate_limit("theirstack_api", response, default_seconds=900, maximum_seconds=21_600)
+        # Keep the sanitized provider exception intact so source-run telemetry
+        # can record its HTTP status instead of flattening it into a RuntimeError.
+        # The client exception never includes credentials or request contents.
+        raise
+
+    _theirstack_api_finish_reservation(reservation_id, metering=metering, successful=True)
+    _record_source_page("theirstack_api", True)
+    received_at = iso(now()) or ""
+    if raw_jobs:
+        with db_lock, connect_sqlite(DB_PATH) as conn:
+            for item in raw_jobs:
+                raw_id = item.get("id")
+                if isinstance(raw_id, bool) or raw_id in (None, ""):
+                    continue
+                try:
+                    provider_id = str(int(raw_id))
+                except (TypeError, ValueError):
+                    continue
+                if int(provider_id) <= 0:
+                    continue
+                conn.execute(
+                    """INSERT OR IGNORE INTO theirstack_api_job_queue(
+                           provider_job_id,payload_json,discovered_at,received_at,status
+                       ) VALUES(?,?,?,?, 'pending')""",
+                    (provider_id, json.dumps(item, ensure_ascii=False, separators=(",", ":")),
+                     _text_or_empty(item.get("discovered_at")), received_at),
+                )
+            conn.commit()
+    return _theirstack_api_pending_jobs()
+
+
+def _brightdata_period_start(at: dt.datetime | None = None) -> str:
+    current = (at or dt.datetime.now(UTC)).astimezone(UTC)
+    return current.replace(day=1, hour=0, minute=0, second=0, microsecond=0).isoformat()
+
+
+def _brightdata_reserve(now_iso: str, period_start: str, today_start: str) -> tuple[int, int] | None:
+    with db_lock, connect_sqlite(DB_PATH) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        monthly, daily = conn.execute(
+            """SELECT
+                 COALESCE(SUM(CASE WHEN period_start=? THEN
+                   CASE WHEN status IN ('reserved','running','unknown') THEN reserved_records ELSE COALESCE(charged_records,0) END
+                   ELSE 0 END),0),
+                 COALESCE(SUM(CASE WHEN created_at>=? THEN
+                   CASE WHEN status IN ('reserved','running','unknown') THEN reserved_records ELSE COALESCE(charged_records,0) END
+                   ELSE 0 END),0)
+               FROM brightdata_linkedin_usage_ledger
+               WHERE status IN ('reserved','running','unknown','complete')""",
+            (period_start, today_start),
+        ).fetchone()
+        amount = min(
+            BRIGHTDATA_MAX_REQUEST_RECORDS,
+            BRIGHTDATA_MAX_MONTHLY_RECORDS - int(monthly or 0),
+            BRIGHTDATA_MAX_DAILY_RECORDS - int(daily or 0),
+        )
+        if amount <= 0:
+            conn.rollback()
+            return None
+        cursor = conn.execute(
+            """INSERT INTO brightdata_linkedin_usage_ledger(
+                   created_at,period_start,requested_records,reserved_records,status
+               ) VALUES(?,?,?,?,'reserved')""",
+            (now_iso, period_start, amount, amount),
+        )
+        conn.commit()
+        return int(cursor.lastrowid), amount
+
+
+def _brightdata_finish_reservation(
+    ledger_id: int, *, status: str, charged_records: int | None = None,
+    snapshot_id: str | None = None, completed_at: str | None = None,
+) -> None:
+    allowed = {"running", "unknown", "failed", "complete"}
+    if status not in allowed:
+        raise ValueError("Invalid Bright Data usage status.")
+    with db_lock, connect_sqlite(DB_PATH) as conn:
+        conn.execute(
+            """UPDATE brightdata_linkedin_usage_ledger SET status=?,charged_records=?,
+                   snapshot_id=COALESCE(?,snapshot_id),completed_at=? WHERE id=?""",
+            (status, charged_records, snapshot_id, completed_at, ledger_id),
+        )
+        conn.commit()
+
+
+def _brightdata_state_get(key: str, default: str = "0") -> str:
+    with connect_sqlite(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT state_value FROM brightdata_linkedin_runtime WHERE state_key=?", (key,)
+        ).fetchone()
+    return str(row[0]) if row else default
+
+
+def _brightdata_state_set(key: str, value: str) -> None:
+    with db_lock, connect_sqlite(DB_PATH) as conn:
+        conn.execute(
+            """INSERT INTO brightdata_linkedin_runtime(state_key,state_value,updated_at)
+               VALUES(?,?,?) ON CONFLICT(state_key) DO UPDATE SET
+                 state_value=excluded.state_value,updated_at=excluded.updated_at""",
+            (key, value, iso(now()) or ""),
+        )
+        conn.commit()
+
+
+def _brightdata_request(method: str, endpoint: str, **kwargs):
+    started = time.monotonic()
+    try:
+        response = requests.request(method, endpoint, **kwargs)
+    except Exception:
+        _record_source_request(
+            "brightdata_linkedin", status_code=None,
+            duration_ms=(time.monotonic() - started) * 1000, exception=True,
+        )
+        raise
+    _record_source_request(
+        "brightdata_linkedin", status_code=getattr(response, "status_code", None),
+        duration_ms=(time.monotonic() - started) * 1000,
+    )
+    return response
+
+
+def _brightdata_query_inputs(config: dict[str, Any], limit: int) -> tuple[list[dict[str, str]], int]:
+    roles = config.get("target_roles", [])
+    locations = config.get("locations", [])
+    country_codes = {
+        "india": "IN", "canada": "CA", "united states": "US", "usa": "US",
+        "united kingdom": "GB", "uk": "GB", "australia": "AU", "germany": "DE",
+        "france": "FR", "singapore": "SG", "netherlands": "NL",
+    }
+    pairs: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for role in roles if isinstance(roles, list) else []:
+        if not isinstance(role, str) or not role.strip():
+            continue
+        for raw_location in locations if isinstance(locations, list) else []:
+            if not isinstance(raw_location, str) or not raw_location.strip():
+                continue
+            parts = [part.strip() for part in raw_location.split(",") if part.strip()]
+            country = parts[-1] if parts else raw_location.strip()
+            code = country_codes.get(country.casefold())
+            location = parts[0] if len(parts) > 1 else parts[0]
+            keyword = re.sub(r"\s+", " ", role).strip()[:100]
+            if "remote" in raw_location.casefold():
+                location = country
+                keyword = f"remote {keyword}"[:120]
+            identity = (location.casefold(), keyword.casefold())
+            if identity in seen:
+                continue
+            seen.add(identity)
+            item = {"location": location[:120], "keyword": keyword}
+            if code:
+                item["country"] = code
+            pairs.append(item)
+    if not pairs:
+        return [], 0
+    try:
+        cursor = max(0, int(_brightdata_state_get("query_cursor"))) % len(pairs)
+    except (TypeError, ValueError):
+        cursor = 0
+    count = min(limit, len(pairs))
+    selected = [pairs[(cursor + offset) % len(pairs)] for offset in range(count)]
+    return selected, (cursor + count) % len(pairs)
+
+
+def _brightdata_pending_jobs() -> list[dict[str, Any]]:
+    with connect_sqlite(DB_PATH) as conn:
+        rows = conn.execute(
+            """SELECT provider_job_id,payload_json FROM brightdata_linkedin_job_queue
+               WHERE status='pending' ORDER BY received_at LIMIT 50"""
+        ).fetchall()
+    normalized: list[dict[str, Any]] = []
+    pending_ids: list[str] = []
+    rejected: list[str] = []
+    for provider_id, payload in rows:
+        try:
+            raw = json.loads(payload)
+        except (TypeError, json.JSONDecodeError):
+            raw = None
+        parsed = brightdata_linkedin.normalize_provider_job(raw) if isinstance(raw, dict) else None
+        if not parsed:
+            rejected.append(str(provider_id))
+            continue
+        normalized.append(normalize_job(
+            "brightdata_linkedin", parsed["source_job_id"], parsed["company"],
+            parsed["title"], parsed["location"], parsed["url"],
+            parsed["posted_at"], parsed["posted_precision"], parsed["description"],
+            description_format="plain", source_details=parsed["source_details"],
+        ))
+        pending_ids.append(str(provider_id))
+    if rejected:
+        with db_lock, connect_sqlite(DB_PATH) as conn:
+            conn.executemany(
+                "UPDATE brightdata_linkedin_job_queue SET status='rejected' WHERE provider_job_id=?",
+                ((value,) for value in rejected),
+            )
+            conn.commit()
+    source_state.setdefault("brightdata_linkedin", {})["pending_job_ids"] = pending_ids
+    return normalized
+
+
+def _brightdata_commit_pending_jobs() -> None:
+    ids = source_state.setdefault("brightdata_linkedin", {}).pop("pending_job_ids", [])
+    clean_ids = [str(value) for value in ids if str(value).isdigit()]
+    if clean_ids:
+        with db_lock, connect_sqlite(DB_PATH) as conn:
+            conn.executemany(
+                "UPDATE brightdata_linkedin_job_queue SET status='ingested' WHERE provider_job_id=? AND status='pending'",
+                ((value,) for value in clean_ids),
+            )
+            conn.commit()
+
+
+def brightdata_linkedin_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
+    """Supplement LinkedIn discovery with one budgeted async Bright Data batch."""
+    if not brightdata_linkedin.api_key_configured():
+        raise RuntimeError("Bright Data LinkedIn source enabled but BRIGHTDATA_API_KEY is not configured")
+    pending_jobs = _brightdata_pending_jobs()
+    if pending_jobs:
+        return pending_jobs
+
+    with connect_sqlite(DB_PATH) as conn:
+        running = conn.execute(
+            """SELECT id,snapshot_id,reserved_records FROM brightdata_linkedin_usage_ledger
+               WHERE status='running' AND snapshot_id IS NOT NULL ORDER BY id LIMIT 1"""
+        ).fetchone()
+    if running:
+        ledger_id, snapshot_id, reserved = int(running[0]), str(running[1]), int(running[2])
+        try:
+            progress = brightdata_linkedin.snapshot_progress(snapshot_id, requester=_brightdata_request)
+            if progress["status"] in {"starting", "running"}:
+                return []
+            if progress["status"] in {"failed", "canceled"}:
+                _brightdata_finish_reservation(
+                    ledger_id, status="failed", charged_records=0, completed_at=iso(now()) or "",
+                )
+                log.warning("brightdata_linkedin snapshot ended with status=%s", progress["status"])
+                return []
+            records = brightdata_linkedin.download_snapshot(
+                snapshot_id, max_records=reserved, requester=_brightdata_request,
+            )
+        except brightdata_linkedin.BrightDataApiError as exc:
+            response = getattr(exc, "response", None)
+            status_code = getattr(response, "status_code", None)
+            if status_code == 429:
+                _set_source_rate_limit("brightdata_linkedin", response, default_seconds=900, maximum_seconds=21_600)
+            elif status_code in {400, 401, 402, 403, 404}:
+                _brightdata_finish_reservation(
+                    ledger_id, status="failed", charged_records=0, completed_at=iso(now()) or "",
+                )
+            log.warning("brightdata_linkedin snapshot retrieval failed: %s", str(exc))
+            return []
+        received_at = iso(now()) or ""
+        with db_lock, connect_sqlite(DB_PATH) as conn:
+            for record in records:
+                normalized = brightdata_linkedin.normalize_provider_job(record)
+                if not normalized:
+                    continue
+                conn.execute(
+                    """INSERT OR IGNORE INTO brightdata_linkedin_job_queue(
+                           provider_job_id,payload_json,received_at,status
+                       ) VALUES(?,?,?,'pending')""",
+                    (normalized["source_job_id"], json.dumps(record, ensure_ascii=False, separators=(",", ":")), received_at),
+                )
+            conn.execute(
+                "UPDATE brightdata_linkedin_usage_ledger SET status='complete',charged_records=?,completed_at=? WHERE id=?",
+                (len(records), received_at, ledger_id),
+            )
+            conn.commit()
+        _record_source_page("brightdata_linkedin", True)
+        return _brightdata_pending_jobs()
+
+    current = dt.datetime.now(UTC)
+    now_iso = current.isoformat()
+    with connect_sqlite(DB_PATH) as conn:
+        last = conn.execute(
+            """SELECT created_at FROM brightdata_linkedin_usage_ledger
+               WHERE status IN ('running','unknown','complete')
+               ORDER BY id DESC LIMIT 1"""
+        ).fetchone()
+    if last:
+        try:
+            last_at = dt.datetime.fromisoformat(str(last[0]).replace("Z", "+00:00"))
+            if last_at.tzinfo is None:
+                last_at = last_at.replace(tzinfo=UTC)
+            if (current - last_at.astimezone(UTC)).total_seconds() < BRIGHTDATA_MIN_TRIGGER_INTERVAL_SECONDS:
+                return []
+        except ValueError:
+            return []
+    period_start = _brightdata_period_start(current)
+    today_start = current.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+    query_inputs, _ = _brightdata_query_inputs(config, BRIGHTDATA_MAX_REQUEST_RECORDS)
+    if not query_inputs:
+        log.info("brightdata_linkedin: no configured target role/location queries")
+        return []
+    reservation = _brightdata_reserve(now_iso, period_start, today_start)
+    if reservation is None:
+        log.info("brightdata_linkedin: poll skipped; local daily or monthly record cap reached")
+        return []
+    ledger_id, reserved_records = reservation
+    query_inputs, next_cursor = _brightdata_query_inputs(config, reserved_records)
+    try:
+        snapshot_id = brightdata_linkedin.trigger_keyword_discovery(
+            query_inputs, max_records=reserved_records, requester=_brightdata_request,
+        )
+    except brightdata_linkedin.BrightDataApiError as exc:
+        response = getattr(exc, "response", None)
+        status_code = getattr(response, "status_code", None)
+        uncertain = (
+            response is None or status_code is None or status_code >= 500 or status_code == 200
+        )
+        _brightdata_finish_reservation(
+            ledger_id, status="unknown" if uncertain else "failed",
+            charged_records=None if uncertain else 0,
+            completed_at=None if uncertain else (iso(now()) or ""),
+        )
+        if status_code == 429:
+            _set_source_rate_limit("brightdata_linkedin", response, default_seconds=900, maximum_seconds=21_600)
+        _record_source_page("brightdata_linkedin", False)
+        raise
+    _brightdata_finish_reservation(ledger_id, status="running", snapshot_id=snapshot_id)
+    _brightdata_state_set("query_cursor", str(next_cursor))
+    _record_source_page("brightdata_linkedin", True)
+    log.info("brightdata_linkedin: snapshot started; reserved_records=%s", reserved_records)
+    return []
+
+
+def _text_or_empty(value: Any) -> str:
+    return value.strip()[:80] if isinstance(value, str) else ""
 
 
 def recruitee_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
@@ -7656,7 +8834,6 @@ def recruitee_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
         raise RuntimeError("No Recruitee board could be fetched.")
     return jobs
 
-
 def _hydrate_public_postings(board, postings, get) -> None:
     prefix = f"{board.source}:{board.key}:"
     with connect_sqlite(DB_PATH) as conn:
@@ -7692,7 +8869,6 @@ def _hydrate_public_postings(board, postings, get) -> None:
             log.info("public career detail: source=%s board=%s error_type=%s", board.source, board.key, type(exc).__name__)
             if getattr(getattr(exc, "response", None), "status_code", None) == 429:
                 break
-
 
 def public_job_board_collect(source: str, config: dict[str, Any]) -> list[dict[str, Any]]:
     jobs = []
@@ -7736,7 +8912,6 @@ def public_job_board_collect(source: str, config: dict[str, Any]) -> list[dict[s
         raise RuntimeError(f"No {public_job_boards.LABELS[source]} public career board could be fetched.")
     return jobs
 
-
 def himalayas_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
     jobs = []
     with requests.Session() as session:
@@ -7779,6 +8954,25 @@ for _public_source in public_job_boards.LABELS:
     COLLECTORS[_public_source] = lambda config, source=_public_source: public_job_board_collect(source, config)
 SOURCE_NAMES = tuple(COLLECTORS)
 
+COLLECTORS = {
+    "linkedin": linkedin_collect,
+    "naukri": lambda config: naukri_collect(),
+    "instahyre": instahyre_collect,
+    "greenhouse": greenhouse_collect,
+    "ashby": ashby_collect,
+    "lever": lever_collect,
+    "workday": workday_collect,
+    "smartrecruiters": smartrecruiters_collect,
+    "workable": workable_collect,
+    "keka": keka_collect,
+    "darwinbox": darwinbox_collect,
+    "recruitee": recruitee_collect,
+    "hirebase": hirebase_collect,
+    "theirstack_api": theirstack_api_collect,
+    "brightdata_linkedin": brightdata_linkedin_collect,
+}
+SOURCE_NAMES = (*tuple(COLLECTORS), "theirstack")
+
 
 def _legacy_notifications_enabled(
     config: dict[str, Any], credentials_available: bool
@@ -7805,6 +8999,10 @@ def run_source(
     runtime_at_start = source_state.setdefault(source, {})
     if source == "hirebase":
         runtime_at_start.pop("pending_watermarks", None)
+    elif source == "theirstack_api":
+        runtime_at_start.pop("pending_job_ids", None)
+    elif source == "brightdata_linkedin":
+        runtime_at_start.pop("pending_job_ids", None)
     elif source == "workday":
         runtime_at_start.pop("pending_board_states", None)
     runtime_at_start["running"] = True
@@ -7875,6 +9073,10 @@ def run_source(
             )
         if source == "hirebase":
             _hirebase_commit_pending_watermarks()
+        elif source == "theirstack_api":
+            _theirstack_api_commit_pending_jobs()
+        elif source == "brightdata_linkedin":
+            _brightdata_commit_pending_jobs()
         elif source == "workday":
             _workday_commit_pending_board_states()
         board_baseline_suppressed = suppress_activated_board_inventory(source)
@@ -8382,8 +9584,8 @@ async def startup() -> None:
     restore_source_rate_limit_state("keka")
     restore_source_rate_limit_state("darwinbox")
     restore_source_rate_limit_state("hirebase")
-    for source in public_job_boards.LABELS:
-        restore_source_rate_limit_state(source)
+    restore_source_rate_limit_state("theirstack_api")
+    restore_source_rate_limit_state("brightdata_linkedin")
     ensure_runtime_config()
     config = get_config()
     refresh_job_evaluations(config)
@@ -9781,6 +10983,290 @@ async def telegram_link_webhook(request: Request, background_tasks: BackgroundTa
             os.getenv("JOB_RADAR_TELEGRAM_BOT_TOKEN", ""), chat_id,
         )
     return {"ok": True}
+
+
+THEIRSTACK_WEBHOOK_MAX_BYTES = 1_048_576
+
+
+def _theirstack_job_url(value: Any) -> str | None:
+    """Accept a public HTTPS application URL without ever fetching it here."""
+    if not isinstance(value, str) or not value.strip() or len(value.strip()) > 2048:
+        return None
+    candidate = value.strip()
+    try:
+        parsed = urlsplit(candidate)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if (
+            parsed.scheme.lower() != "https"
+            or not host
+            or parsed.port not in (None, 443)
+            or parsed.username is not None
+            or parsed.password is not None
+            or host == "localhost"
+            or host.endswith((".localhost", ".local"))
+        ):
+            return None
+        try:
+            if not ipaddress.ip_address(host).is_global:
+                return None
+        except ValueError:
+            pass
+        return candidate
+    except ValueError:
+        return None
+
+
+def _theirstack_text(value: Any, limit: int = 500) -> str:
+    return value.strip()[:limit] if isinstance(value, str) else ""
+
+
+def _theirstack_job_location(job: dict[str, Any]) -> str:
+    locations = job.get("locations")
+    labels: list[str] = []
+    if isinstance(locations, list):
+        for location in locations[:20]:
+            if isinstance(location, str):
+                label = location.strip()
+            elif isinstance(location, dict):
+                label = _theirstack_text(location.get("display_name"), 300)
+                if not label:
+                    parts = [
+                        _theirstack_text(location.get(key), 100)
+                        for key in ("name", "state", "admin1_name", "country_name")
+                    ]
+                    label = ", ".join(dict.fromkeys(part for part in parts if part))
+            else:
+                continue
+            if label and label not in labels:
+                labels.append(label)
+    if labels:
+        return "; ".join(labels)[:1500]
+    fallback = (
+        _theirstack_text(job.get("long_location"), 1500)
+        or _theirstack_text(job.get("location"), 1500)
+    )
+    return fallback or ("Remote" if job.get("remote") is True else "")
+
+
+def _normalize_theirstack_webhook_job(event: dict[str, Any]) -> dict[str, Any]:
+    payload = event.get("payload")
+    if not isinstance(payload, dict):
+        raise ValueError("TheirStack job event payload is missing.")
+    raw_job_id = payload.get("id")
+    if isinstance(raw_job_id, bool) or raw_job_id in (None, ""):
+        raise ValueError("TheirStack job ID is missing.")
+    source_job_id = str(raw_job_id).strip()
+    if not source_job_id or len(source_job_id) > 120:
+        raise ValueError("TheirStack job ID is invalid.")
+
+    title = _theirstack_text(payload.get("job_title") or payload.get("normalized_title"), 300)
+    company_object = payload.get("company_object")
+    company_object = company_object if isinstance(company_object, dict) else {}
+    company = ""
+    for key in ("name", "name_clean", "display_name", "company_name"):
+        company = _theirstack_text(company_object.get(key), 240)
+        if company:
+            break
+    company = company or _theirstack_text(payload.get("company"), 240)
+    if not title or not company:
+        raise ValueError("TheirStack job title or company is missing.")
+
+    posting_url = (
+        _theirstack_job_url(payload.get("final_url"))
+        or _theirstack_job_url(payload.get("url"))
+    )
+    if not posting_url:
+        raise ValueError("TheirStack job has no valid public HTTPS posting URL.")
+
+    description = _theirstack_text(payload.get("description"), 600_000)
+    posted_raw = payload.get("date_posted") or payload.get("created_at")
+    posted_at = parse_relative(posted_raw) if posted_raw not in (None, "") else None
+    posted_precision = "date" if posted_at else "unknown"
+    technologies = payload.get("technology_slugs")
+    keywords = payload.get("keyword_slugs")
+    statuses = payload.get("employment_statuses")
+    details = {
+        "provider": "theirstack",
+        "provider_job_id": source_job_id,
+        "provider_event_id": str(event.get("id")),
+        "provider_discovered_at": _theirstack_text(payload.get("discovered_at"), 80) or None,
+        "provider_source_url": _theirstack_job_url(payload.get("source_url")),
+        "provider_final_url": _theirstack_job_url(payload.get("final_url")),
+        "company_domain": _theirstack_text(payload.get("company_domain"), 253) or None,
+        "seniority": _theirstack_text(payload.get("seniority"), 80) or None,
+        "remote": payload.get("remote") if isinstance(payload.get("remote"), bool) else None,
+        "hybrid": payload.get("hybrid") if isinstance(payload.get("hybrid"), bool) else None,
+        "workplace_type": (
+            "remote" if payload.get("remote") is True
+            else "hybrid" if payload.get("hybrid") is True
+            else None
+        ),
+        "telecommuting": payload.get("remote") is True,
+        "easy_apply": payload.get("easy_apply") if isinstance(payload.get("easy_apply"), bool) else None,
+        "employment_statuses": [
+            _theirstack_text(value, 40)
+            for value in statuses[:10]
+            if isinstance(value, str) and value.strip()
+        ] if isinstance(statuses, list) else [],
+        "technology_slugs": [
+            _theirstack_text(value, 80)
+            for value in technologies[:100]
+            if isinstance(value, str) and value.strip()
+        ] if isinstance(technologies, list) else [],
+        "keyword_slugs": [
+            _theirstack_text(value, 80)
+            for value in keywords[:100]
+            if isinstance(value, str) and value.strip()
+        ] if isinstance(keywords, list) else [],
+        "salary_currency": _theirstack_text(payload.get("salary_currency"), 12) or None,
+        "salary_period": _theirstack_text(payload.get("salary_period"), 20) or None,
+        "min_salary": payload.get("min_salary") if isinstance(payload.get("min_salary"), (int, float)) else None,
+        "max_salary": payload.get("max_salary") if isinstance(payload.get("max_salary"), (int, float)) else None,
+    }
+    return normalize_job(
+        "theirstack",
+        source_job_id,
+        company,
+        title,
+        _theirstack_job_location(payload),
+        posting_url,
+        posted_at,
+        posted_precision,
+        description,
+        description_format="markdown",
+        source_details=details,
+    )
+
+
+def _process_theirstack_webhook_event(event: dict[str, Any]) -> dict[str, Any]:
+    event_id = str(event["id"])
+    job = _normalize_theirstack_webhook_job(event)
+    provider_job_id = str(job["source_job_id"])
+    with theirstack_webhook_lock:
+        with db_lock, connect_sqlite(DB_PATH) as conn:
+            prior = conn.execute(
+                "SELECT 1 FROM theirstack_webhook_events WHERE event_id=?",
+                (event_id,),
+            ).fetchone()
+        if prior:
+            return {"ok": True, "duplicate": True, "new_jobs": 0}
+
+        started_at = now()
+        started_monotonic = time.monotonic()
+        run_id = uuid.uuid4().hex
+        source_state.setdefault("theirstack", {})["running"] = True
+        try:
+            config = get_config()
+            new_jobs = upsert_jobs([job], config, source_run_started_at=started_at)
+            refresh_job_evaluations(config)
+            refresh_notification_decisions(config)
+            try:
+                from v2.telegram import credentials_available, deliver_queued_notifications
+
+                if _legacy_notifications_enabled(config, credentials_available()):
+                    deliver_queued_notifications(50)
+            except Exception:
+                log.exception("theirstack: immediate notification delivery failed")
+
+            finished = now()
+            duration = max(0.0, time.monotonic() - started_monotonic)
+            record_run(
+                "theirstack", started_at, finished, 1, new_jobs,
+                run_id=run_id, outcome="success", duration_seconds=duration,
+            )
+            with db_lock, connect_sqlite(DB_PATH) as conn:
+                conn.execute(
+                    """INSERT INTO theirstack_webhook_events(
+                           event_id, provider_job_id, received_at, processed_at
+                       ) VALUES(?,?,?,?)""",
+                    (event_id, provider_job_id, iso(started_at), iso(finished)),
+                )
+                conn.execute(
+                    "DELETE FROM theirstack_webhook_events WHERE processed_at < ?",
+                    (iso(now() - dt.timedelta(days=90)),),
+                )
+                conn.commit()
+            source_state["theirstack"].update({
+                "running": False,
+                "run_id": run_id,
+                "last_run": iso(finished),
+                "last_success": iso(finished),
+                "last_run_outcome": "success",
+                "last_run_duration_seconds": round(duration, 3),
+                "jobs_seen": 1,
+                "new_jobs": new_jobs,
+                "error": None,
+            })
+            log.info(
+                "theirstack: webhook event processed job_id=%s new=%s run_id=%s",
+                provider_job_id, new_jobs, run_id,
+            )
+            return {"ok": True, "duplicate": False, "jobs_seen": 1, "new_jobs": new_jobs}
+        except Exception as exc:
+            finished = now()
+            try:
+                record_run(
+                    "theirstack", started_at, finished, 1, 0,
+                    "Webhook ingestion failed", run_id=run_id, outcome="failed",
+                    duration_seconds=max(0.0, time.monotonic() - started_monotonic),
+                    error_type=type(exc).__name__,
+                )
+            except Exception:
+                log.exception("theirstack: failed to record webhook ingestion error")
+            source_state["theirstack"].update({
+                "running": False,
+                "run_id": run_id,
+                "last_run": iso(finished),
+                "last_run_outcome": "failed",
+                "error": type(exc).__name__,
+            })
+            raise
+
+
+@app.post("/api/webhooks/theirstack")
+async def theirstack_job_webhook(request: Request):
+    config = get_config()
+    if not config.get("source_enabled", {}).get("theirstack", False):
+        raise HTTPException(status_code=503, detail="TheirStack webhook ingestion is disabled.")
+    secret = os.getenv("THEIRSTACK_WEBHOOK_SECRET", "")
+    if len(secret) < 16:
+        raise HTTPException(status_code=503, detail="TheirStack webhook signing is not configured.")
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type != "application/json":
+        raise HTTPException(status_code=415, detail="Webhook must use application/json.")
+    content_length = request.headers.get("content-length", "")
+    if content_length.isdigit() and int(content_length) > THEIRSTACK_WEBHOOK_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="Webhook payload is too large.")
+    raw_chunks = bytearray()
+    async for chunk in request.stream():
+        if len(raw_chunks) + len(chunk) > THEIRSTACK_WEBHOOK_MAX_BYTES:
+            raise HTTPException(status_code=413, detail="Webhook payload is too large.")
+        raw_chunks.extend(chunk)
+    raw_body = bytes(raw_chunks)
+    supplied_signature = request.headers.get("X-TheirStack-Signature-256", "")
+    expected_signature = "sha256=" + hmac.new(
+        secret.encode("utf-8"), raw_body, hashlib.sha256
+    ).hexdigest()
+    if not supplied_signature or not hmac.compare_digest(expected_signature, supplied_signature):
+        raise HTTPException(status_code=403, detail="Webhook signature verification failed.")
+    try:
+        event = json.loads(raw_body)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise HTTPException(status_code=400, detail="Webhook payload is not valid JSON.") from None
+    if not isinstance(event, dict):
+        raise HTTPException(status_code=400, detail="Webhook event must be a JSON object.")
+    if event.get("type") != "job.new":
+        return {"ok": True, "ignored": True}
+    event_id = event.get("id")
+    if isinstance(event_id, bool) or not isinstance(event_id, int) or event_id < 1:
+        raise HTTPException(status_code=422, detail="TheirStack event ID must be a positive integer.")
+    try:
+        return await asyncio.to_thread(_process_theirstack_webhook_event, event)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    except Exception:
+        log.exception("theirstack: signed webhook event failed processing event_id=%s", event_id)
+        raise HTTPException(status_code=500, detail="Webhook event processing failed; retry delivery.") from None
 
 
 def _send_telegram_link_confirmation(bot_token: str, chat_id: str) -> None:
@@ -11241,6 +12727,109 @@ def deactivate_discovered_board(board_id: int):
     }
 
 
+@app.get("/api/theirstack-api/status", dependencies=[Depends(require_admin)])
+def theirstack_api_status():
+    """Return safe poller and local-credit status without exposing the bearer key."""
+    config = get_config()
+    current = dt.datetime.now(UTC)
+    period_start = _theirstack_api_period_start(current)
+    today_start = current.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+    with connect_sqlite(DB_PATH) as conn:
+        usage = conn.execute(
+            """SELECT
+                 COALESCE(SUM(CASE WHEN period_start=? AND status IN ('reserved','unknown','complete_unverified','complete')
+                                   THEN CASE WHEN status IN ('reserved','unknown','complete_unverified')
+                                             THEN reserved_credits ELSE COALESCE(charged_credits,0) END ELSE 0 END),0),
+                 COALESCE(SUM(CASE WHEN created_at>=? AND status IN ('reserved','unknown','complete_unverified','complete')
+                                   THEN CASE WHEN status IN ('reserved','unknown','complete_unverified')
+                                             THEN reserved_credits ELSE COALESCE(charged_credits,0) END ELSE 0 END),0),
+                 SUM(CASE WHEN period_start=? AND status IN ('unknown','complete_unverified') THEN 1 ELSE 0 END),
+                 COUNT(*),MAX(created_at)
+               FROM theirstack_api_usage_ledger""",
+            (period_start, today_start, period_start),
+        ).fetchone()
+        latest = conn.execute(
+            """SELECT provider_remaining FROM theirstack_api_usage_ledger
+               WHERE provider_remaining IS NOT NULL ORDER BY id DESC LIMIT 1"""
+        ).fetchone()
+        pending = conn.execute(
+            "SELECT COUNT(*) FROM theirstack_api_job_queue WHERE status='pending'"
+        ).fetchone()
+    monthly_used = int(usage[0] or 0)
+    daily_used = int(usage[1] or 0)
+    return {
+        "api_key_configured": theirstack_api.api_key_configured(),
+        "source_enabled": bool(config.get("source_enabled", {}).get("theirstack_api", False)),
+        "poll_seconds": int(config.get("poll_seconds", {}).get("theirstack_api", 3600)),
+        "budget": {
+            "monthly_hard_cap": THEIRSTACK_API_MAX_MONTHLY_CREDITS,
+            "daily_hard_cap": THEIRSTACK_API_MAX_DAILY_CREDITS,
+            "max_request_credits": THEIRSTACK_API_MAX_REQUEST_CREDITS,
+            "free_monthly_allowance": 350,
+            "reserved_for_other_workspace_use": 150,
+            "locally_counted_period_credits": monthly_used,
+            "locally_counted_today_credits": daily_used,
+            "remaining_local_monthly_credits": max(0, THEIRSTACK_API_MAX_MONTHLY_CREDITS - monthly_used),
+            "remaining_local_daily_credits": max(0, THEIRSTACK_API_MAX_DAILY_CREDITS - daily_used),
+            "uncertain_requests": int(usage[2] or 0),
+            "ledger_rows": int(usage[3] or 0),
+            "last_request_at": usage[4],
+            "last_provider_credits_remaining": int(latest[0]) if latest and latest[0] is not None else None,
+            "pending_jobs": int(pending[0] or 0) if pending else 0,
+        },
+        "note": "Hourly dev-only backup polling. Each returned job costs one TheirStack credit; webhook/API usage outside this app is not counted in the local ledger.",
+    }
+
+
+@app.get("/api/brightdata-linkedin/status", dependencies=[Depends(require_admin)])
+def brightdata_linkedin_status():
+    """Return safe Bright Data dev-poller status without exposing its API key."""
+    config = get_config()
+    current = dt.datetime.now(UTC)
+    period_start = _brightdata_period_start(current)
+    today_start = current.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+    with connect_sqlite(DB_PATH) as conn:
+        usage = conn.execute(
+            """SELECT
+                 COALESCE(SUM(CASE WHEN period_start=? AND status IN ('reserved','running','unknown','complete')
+                   THEN CASE WHEN status IN ('reserved','running','unknown') THEN reserved_records ELSE COALESCE(charged_records,0) END ELSE 0 END),0),
+                 COALESCE(SUM(CASE WHEN created_at>=? AND status IN ('reserved','running','unknown','complete')
+                   THEN CASE WHEN status IN ('reserved','running','unknown') THEN reserved_records ELSE COALESCE(charged_records,0) END ELSE 0 END),0),
+                 SUM(CASE WHEN period_start=? AND status='unknown' THEN 1 ELSE 0 END),
+                 COUNT(*),MAX(created_at),
+                 SUM(CASE WHEN status='running' THEN 1 ELSE 0 END)
+               FROM brightdata_linkedin_usage_ledger""",
+            (period_start, today_start, period_start),
+        ).fetchone()
+        pending = conn.execute(
+            "SELECT COUNT(*) FROM brightdata_linkedin_job_queue WHERE status='pending'"
+        ).fetchone()
+    monthly_used, daily_used = int(usage[0] or 0), int(usage[1] or 0)
+    return {
+        "api_key_configured": brightdata_linkedin.api_key_configured(),
+        "source_enabled": bool(config.get("source_enabled", {}).get("brightdata_linkedin", False)),
+        "poll_seconds": int(config.get("poll_seconds", {}).get("brightdata_linkedin", 300)),
+        "dataset_id": brightdata_linkedin.LINKEDIN_JOBS_DATASET_ID,
+        "budget": {
+            "monthly_hard_cap": BRIGHTDATA_MAX_MONTHLY_RECORDS,
+            "daily_hard_cap": BRIGHTDATA_MAX_DAILY_RECORDS,
+            "max_records_per_snapshot": BRIGHTDATA_MAX_REQUEST_RECORDS,
+            "free_monthly_allowance": 5000,
+            "reserved_for_other_account_use": 1000,
+            "locally_counted_period_records": monthly_used,
+            "locally_counted_today_records": daily_used,
+            "remaining_local_monthly_records": max(0, BRIGHTDATA_MAX_MONTHLY_RECORDS - monthly_used),
+            "remaining_local_daily_records": max(0, BRIGHTDATA_MAX_DAILY_RECORDS - daily_used),
+            "uncertain_requests": int(usage[2] or 0),
+            "ledger_rows": int(usage[3] or 0),
+            "last_request_at": usage[4],
+            "running_snapshots": int(usage[5] or 0),
+            "pending_jobs": int(pending[0] or 0) if pending else 0,
+        },
+        "note": "Dev-only backup search. Triggered snapshots are limited to one per hour and six records each; Bright Data account usage outside this service is not included in the local ledger.",
+    }
+
+
 @app.get("/api/hirebase/status", dependencies=[Depends(require_admin)])
 def hirebase_status():
     """Show safe Hirebase configuration and local budget state; never returns the key."""
@@ -11269,13 +12858,13 @@ def hirebase_status():
     return {
         "api_key_configured": hirebase.api_key_configured(),
         "source_enabled": bool(config.get("source_enabled", {}).get("hirebase", False)),
-        "poll_seconds": int(config.get("poll_seconds", {}).get("hirebase", 86400)),
+        "poll_seconds": int(config.get("poll_seconds", {}).get("hirebase", 300)),
         "budget": {
             "monthly_hard_cap": HIREBASE_MAX_MONTHLY_JOBS,
             "daily_hard_cap": HIREBASE_MAX_DAILY_JOBS,
             "per_provider_daily_cap": HIREBASE_PROVIDER_DAILY_JOBS,
             "free_plan_monthly_allowance": 500,
-            "safety_buffer": 100,
+            "safety_buffer": 0,
             "locally_counted_period_jobs": local_monthly,
             "locally_counted_today_jobs": int(daily[0] or 0),
             "remaining_local_monthly_budget": max(0, HIREBASE_MAX_MONTHLY_JOBS - local_monthly),
@@ -11285,7 +12874,7 @@ def hirebase_status():
             "last_metered_remaining": monthly[4],
             "ledger_rows": int(monthly[1] or 0),
         },
-        "note": "Hirebase remains optional and disabled by default. Usage counts include reserved/uncertain requests until reconciled.",
+        "note": "LinkedIn only; fallback runs when every enabled LinkedIn source path is unavailable. Usage counts include reserved/uncertain requests until reconciled.",
     }
 
 
@@ -12055,15 +13644,18 @@ def jobs(
         score_sql = "CASE WHEN j.source_owner_user_id IS NULL THEN COALESCE(ge.score, 0) ELSE COALESCE(e.score, 0) END"
         match_sql = "CASE WHEN j.source_owner_user_id IS NULL THEN COALESCE(ge.match, 0) ELSE COALESCE(e.match, 0) END"
         alertable_sql = "CASE WHEN j.source_owner_user_id IS NULL THEN COALESCE(ge.alertable, 0) ELSE COALESCE(e.alertable, 0) END"
-    params = {"user_id": user["id"], "cutoff": cutoff, "is_admin": is_admin}
+    params = {
+        "user_id": user["id"], "cutoff": cutoff,
+        "is_admin": int(is_admin), "role": user["role"],
+    }
     conditions = [
         "j.discovered_at >= :cutoff",
         "(j.source_owner_user_id IS NULL OR j.source_owner_user_id=:user_id)",
     ]
     if status == "matched":
-        conditions.append("ge.match=1" if is_admin else "e.match=1")
+        conditions.append(f"{match_sql}=1")
     elif status == "unmatched":
-        conditions.append("COALESCE(ge.match, 0)=0")
+        conditions.append(f"{match_sql}=0")
     if query:
         escaped_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         params["search_pattern"] = f"%{escaped_query.lower()}%"
@@ -12116,23 +13708,12 @@ def jobs(
             + ", ".join(mode_params) + ")"
         )
 
-    user_join = " LEFT JOIN user_job_evaluations e ON e.job_id=j.id AND e.user_id=:user_id"
-    admin_join = " LEFT JOIN job_evaluations ge ON ge.job_id=j.id"
-    evaluation_filters = bool(query or min_score or alertable_only)
-    needs_user_join = evaluation_filters or (not is_admin and status == "matched")
-    needs_admin_join = bool(query or (is_admin and (evaluation_filters or status == "matched")))
     where_sql = " WHERE " + " AND ".join(conditions)
-    count_from = " FROM jobs j"
-    if needs_user_join:
-        count_from += user_join
-    if needs_admin_join:
-        count_from += admin_join
-    page_from = count_from
-    if sort_by == "match_score":
-        if not needs_user_join:
-            page_from += user_join
-        if is_admin and not needs_admin_join:
-            page_from += admin_join
+    count_from = (
+        " FROM jobs j"
+        " LEFT JOIN user_job_evaluations e ON e.job_id=j.id AND e.user_id=:user_id"
+        " LEFT JOIN job_evaluations ge ON ge.job_id=j.id"
+    )
 
     posted_sql = "COALESCE(j.source_posted_at, j.discovered_at)"
     order_expressions = {
@@ -12172,53 +13753,46 @@ def jobs(
             page_number = 1
             offset = 0
 
-        # Sort narrow rows, then read descriptions and notification data for the page.
-        page_ids = []
-        if total:
-            page_ids = [
-                row[0] for row in conn.execute(
-                    "SELECT j.id" + page_from + where_sql + order_sql + " LIMIT :limit OFFSET :offset",
-                    {**params, "limit": page_size, "offset": offset},
-                )
-            ]
-        rows = {}
-        if page_ids:
-            placeholders = ",".join("?" for _ in page_ids)
-            details = conn.execute(
-                f"""
-                SELECT
-                    j.*,
-                    e.match AS evaluation_match,
-                    e.score AS evaluation_score,
-                    e.reasons_json AS evaluation_reasons_json,
-                    e.experience_min_years AS evaluation_experience_min_years,
-                    e.experience_max_years AS evaluation_experience_max_years,
-                    e.alertable AS evaluation_alertable,
-                    e.alertability_reasons_json AS evaluation_alertability_reasons_json,
-                    ge.match AS admin_evaluation_match,
-                    ge.score AS admin_evaluation_score,
-                    ge.reasons_json AS admin_evaluation_reasons_json,
-                    ge.experience_min_years AS admin_evaluation_experience_min_years,
-                    ge.experience_max_years AS admin_evaluation_experience_max_years,
-                    ge.alertable AS admin_evaluation_alertable,
-                    ge.alertability_reasons_json AS admin_evaluation_alertability_reasons_json,
-                    nl.status AS notification_status,
-                    nl.decision_reason_json AS notification_decision_reasons_json,
-                    nl.sent_at AS notification_sent_at,
-                    nl.last_error AS notification_last_error,
-                    nl.candidate_job_id AS notification_candidate_job_id
-                FROM jobs j
-                LEFT JOIN user_job_evaluations e
-                  ON e.job_id=j.id AND e.user_id=?
-                LEFT JOIN job_evaluations ge ON ge.job_id=j.id
-                LEFT JOIN notification_ledger nl
-                  ON nl.canonical_opportunity_id=j.canonical_opportunity_id
-                 AND ?
-                WHERE j.id IN ({placeholders})
-                """,
-                (user["id"], is_admin, *page_ids),
-            )
-            rows = {row["id"]: row for row in details}
+        rows = conn.execute(
+            """
+            SELECT
+                j.*,
+                e.match AS evaluation_match,
+                e.score AS evaluation_score,
+                e.reasons_json AS evaluation_reasons_json,
+                e.experience_min_years AS evaluation_experience_min_years,
+                e.experience_max_years AS evaluation_experience_max_years,
+                e.alertable AS evaluation_alertable,
+                e.alertability_reasons_json AS evaluation_alertability_reasons_json,
+                ge.match AS admin_evaluation_match,
+                ge.score AS admin_evaluation_score,
+                ge.reasons_json AS admin_evaluation_reasons_json,
+                ge.experience_min_years AS admin_evaluation_experience_min_years,
+                ge.experience_max_years AS admin_evaluation_experience_max_years,
+                ge.alertable AS admin_evaluation_alertable,
+                ge.alertability_reasons_json AS admin_evaluation_alertability_reasons_json,
+                nl.status AS notification_status,
+                nl.decision_reason_json AS notification_decision_reasons_json,
+                nl.sent_at AS notification_sent_at,
+                nl.last_error AS notification_last_error,
+                nl.candidate_job_id AS notification_candidate_job_id
+            FROM jobs j
+            LEFT JOIN user_job_evaluations e
+              ON e.job_id=j.id AND e.user_id=:user_id
+            LEFT JOIN job_evaluations ge ON ge.job_id=j.id
+            LEFT JOIN notification_ledger nl
+              ON nl.canonical_opportunity_id=j.canonical_opportunity_id
+             AND :is_admin=1
+            """
+            + where_sql
+            + " " + order_sql
+            + " LIMIT :page_size OFFSET :offset",
+            {
+                **params,
+                "page_size": page_size,
+                "offset": offset,
+            },
+        ).fetchall()
 
     def parse_json_list(value: Any) -> list[Any]:
         try:
@@ -12228,40 +13802,38 @@ def jobs(
         return parsed if isinstance(parsed, list) else []
 
     result = []
-    for job_id in page_ids:
-        item = dict(rows[job_id])
+    for row in rows:
+        item = dict(row)
         _serialize_job_description(item)
-        item.pop("source_details_json", None)
-        use_admin_evaluation = user["role"] == "admin" and item.get("source_owner_user_id") is None
-        if use_admin_evaluation:
-            match_value = item.pop("admin_evaluation_match", 0)
-            score = item.pop("admin_evaluation_score", None)
-            reasons_json = item.pop("admin_evaluation_reasons_json", None)
-            exp_min = item.pop("admin_evaluation_experience_min_years", None)
-            exp_max = item.pop("admin_evaluation_experience_max_years", None)
-            for field in (
-                "evaluation_match", "evaluation_score", "evaluation_reasons_json",
-                "evaluation_experience_min_years", "evaluation_experience_max_years",
-            ):
-                item.pop(field, None)
-        else:
-            match_value = item.pop("evaluation_match", 0)
-            score = item.pop("evaluation_score", None)
-            reasons_json = item.pop("evaluation_reasons_json", None)
-            exp_min = item.pop("evaluation_experience_min_years", None)
-            exp_max = item.pop("evaluation_experience_max_years", None)
-            for field in (
-                "admin_evaluation_match", "admin_evaluation_score", "admin_evaluation_reasons_json",
-                "admin_evaluation_experience_min_years", "admin_evaluation_experience_max_years",
-            ):
-                item.pop(field, None)
-        item["likely_match"] = bool(match_value or 0)
+        item["source_details"] = merge_description_skills(
+            item["source_details"], item.get("description"),
+        )
         item["role_category"] = _feed_role_category(item.get("title"), role_categories)
+        use_admin_evaluation = (
+            user["role"] == "admin" and item.get("source_owner_user_id") is None
+        )
+        member_match = item.pop("evaluation_match", 0)
+        admin_match = item.pop("admin_evaluation_match", 0)
+        item["likely_match"] = bool(
+            (admin_match if use_admin_evaluation else member_match) or 0
+        )
+        member_score = item.pop("evaluation_score", None)
+        admin_score = item.pop("admin_evaluation_score", None)
+        score = admin_score if use_admin_evaluation else member_score
         item["match_score"] = int(score or 0)
-        item["match_reasons"] = parse_json_list(reasons_json)
-        if item["source"] != "instahyre":
-            item["experience_min_years"] = exp_min if exp_min is not None else item.get("experience_min_years")
-            item["experience_max_years"] = exp_max if exp_max is not None else item.get("experience_max_years")
+        member_reasons = item.pop("evaluation_reasons_json", None)
+        admin_reasons = item.pop("admin_evaluation_reasons_json", None)
+        item["match_reasons"] = parse_json_list(
+            admin_reasons if use_admin_evaluation else member_reasons
+        )
+        member_exp_min = item.pop("evaluation_experience_min_years", None)
+        member_exp_max = item.pop("evaluation_experience_max_years", None)
+        admin_exp_min = item.pop("admin_evaluation_experience_min_years", None)
+        admin_exp_max = item.pop("admin_evaluation_experience_max_years", None)
+        exp_min = admin_exp_min if use_admin_evaluation else member_exp_min
+        exp_max = admin_exp_max if use_admin_evaluation else member_exp_max
+        item["experience_min_years"] = exp_min if exp_min is not None else item.get("experience_min_years")
+        item["experience_max_years"] = exp_max if exp_max is not None else item.get("experience_max_years")
         item["experience_provenance"] = item.get("experience_provenance") or "unknown"
         item["experience_confidence"] = item.get("experience_confidence") or "unknown"
         if item["experience_provenance"] == "unknown":
@@ -12277,10 +13849,10 @@ def jobs(
         admin_alertable = item.pop("admin_evaluation_alertable", 0)
         admin_alertability_reasons = item.pop("admin_evaluation_alertability_reasons_json", None)
         item["alertable"] = bool(
-            (admin_alertable if user["role"] == "admin" else user_alertable) or 0
+            (admin_alertable if use_admin_evaluation else user_alertable) or 0
         )
         item["alertability_reasons"] = parse_json_list(
-            admin_alertability_reasons if user["role"] == "admin" else user_alertability_reasons
+            admin_alertability_reasons if use_admin_evaluation else user_alertability_reasons
         )
         item["notification_status"] = item.get("notification_status") or "not_eligible"
         item["notification_decision_reasons"] = parse_json_list(
@@ -12543,8 +14115,12 @@ def llm_shadow_status():
 @app.get("/api/daily-summary")
 def daily_summary(user: dict[str, Any] = Depends(require_authenticated)):
     preferences = user_preferences.get_user_preferences(DB_PATH, user["id"])
-    if preferences["onboarding_complete"]:
-        ensure_user_job_evaluations_initialized(user["id"], preferences)
+    if user["role"] != "admin" and not preferences["onboarding_complete"]:
+        raise HTTPException(
+            status_code=403,
+            detail="Complete a target role and either choose a location or enable Remote only before opening the job feed.",
+        )
+    ensure_user_job_evaluations_initialized(user["id"], preferences)
     cutoff = iso(current_day_start_utc())
     with connect_sqlite(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
@@ -12554,13 +14130,22 @@ def daily_summary(user: dict[str, Any] = Depends(require_authenticated)):
                  AND (source_owner_user_id IS NULL OR source_owner_user_id=?)""",
             (cutoff, user["id"]),
         ).fetchone()[0]
-        matched = conn.execute("""
-            SELECT COUNT(*)
-            FROM jobs j
-            JOIN user_job_evaluations e ON e.job_id=j.id AND e.user_id=?
-            WHERE j.discovered_at >= ? AND e.match=1
-              AND (j.source_owner_user_id IS NULL OR j.source_owner_user_id=?)
-        """, (user["id"], cutoff, user["id"])).fetchone()[0]
+        if user["role"] == "admin":
+            matched = conn.execute("""
+                SELECT COUNT(*)
+                FROM jobs j
+                JOIN job_evaluations e ON e.job_id=j.id
+                WHERE j.discovered_at >= ? AND e.match=1
+                  AND j.source_owner_user_id IS NULL
+            """, (cutoff,)).fetchone()[0]
+        else:
+            matched = conn.execute("""
+                SELECT COUNT(*)
+                FROM jobs j
+                JOIN user_job_evaluations e ON e.job_id=j.id AND e.user_id=?
+                WHERE j.discovered_at >= ? AND e.match=1
+                  AND (j.source_owner_user_id IS NULL OR j.source_owner_user_id=?)
+            """, (user["id"], cutoff, user["id"])).fetchone()[0]
         alertable = 0
         alerted = 0
         if user["role"] == "admin":
@@ -12628,7 +14213,9 @@ def job_detail(
     result = dict(row)
     _serialize_job_description(result)
     result.pop("source_details_json", None)
-    use_admin_evaluation = user["role"] == "admin" and result.get("source_owner_user_id") is None
+    use_admin_evaluation = (
+        user["role"] == "admin" and result.get("source_owner_user_id") is None
+    )
     if use_admin_evaluation:
         result["likely_match"] = bool(result.pop("admin_likely_match") or 0)
         result["match_score"] = int(result.pop("admin_match_score") or 0)

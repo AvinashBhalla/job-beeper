@@ -227,7 +227,7 @@ def run_once(
             if not state or state[2] != token:
                 conn.rollback()
                 break
-            spent, monthly_cap, lease = float(state[0] or 0), float(state[1] or 0), state[2]
+            spent, monthly_cap = float(state[0] or 0), float(state[1] or 0)
             if spent + reserve > monthly_cap:
                 budget_exhausted = True
                 conn.rollback()
