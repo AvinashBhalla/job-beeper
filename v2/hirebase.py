@@ -18,10 +18,10 @@ import requests
 API_BASE = "https://api.hirebase.org"
 API_TIMEOUT_SECONDS = 20
 MAX_RESULT_LIMIT = 4
-MONTHLY_JOB_BUDGET = 400  # Free plan is 500; retain a 100-result safety buffer.
-DAILY_JOB_BUDGET = 12
-PROVIDER_DAILY_BUDGET = 4
-ALLOWED_PROVIDERS = frozenset({"workday", "keka", "darwinbox"})
+MONTHLY_JOB_BUDGET = 500
+DAILY_JOB_BUDGET = 20
+PROVIDER_DAILY_BUDGET = 20
+ALLOWED_PROVIDERS = frozenset({"workday", "keka", "darwinbox", "linkedin"})
 USAGE_METER = "m_jobs_api_calls"
 
 
@@ -47,8 +47,9 @@ def _api_key() -> str:
 
 
 def provider_query(provider: str, *, limit: int = MAX_RESULT_LIMIT,
-                   ingested_after: str | None = None, page: int = 1) -> dict[str, Any]:
-    """Build a broad, non-user-specific India query for one ATS platform."""
+                   ingested_after: str | None = None, page: int = 1,
+                   job_titles: list[str] | None = None) -> dict[str, Any]:
+    """Build a bounded India query for one job board or ATS index."""
     name = str(provider or "").strip().lower()
     if name not in ALLOWED_PROVIDERS:
         raise ValueError("Unsupported Hirebase ATS provider.")
@@ -65,6 +66,21 @@ def provider_query(provider: str, *, limit: int = MAX_RESULT_LIMIT,
         "hide_recruiting_agencies": "true",
         "filter_incomplete_jobs": "true",
     }
+    if job_titles is not None:
+        titles: list[str] = []
+        seen_titles: set[str] = set()
+        for value in job_titles:
+            if not isinstance(value, str):
+                continue
+            title = " ".join(value.split()).strip()[:100]
+            identity = title.casefold()
+            if title and identity not in seen_titles:
+                seen_titles.add(identity)
+                titles.append(title)
+            if len(titles) >= 40:
+                break
+        if titles:
+            payload["job_titles"] = titles
     if ingested_after:
         # Hirebase recommends an ingested_after cursor with a two-hour overlap;
         # sort oldest-first so a small result limit does not starve earlier jobs.
@@ -271,7 +287,20 @@ def normalize_provider_job(item: dict[str, Any]) -> dict[str, Any] | None:
 
     description = item.get("description")
     from bs4 import BeautifulSoup
-    description = BeautifulSoup(str(description or ""), "html.parser").get_text(" ", strip=True)[:30_000]
+    description_soup = BeautifulSoup(str(description or ""), "html.parser")
+    for line_break in description_soup.find_all("br"):
+        line_break.replace_with("\n")
+    for item_node in description_soup.find_all("li"):
+        item_node.insert_before("\n• ")
+        item_node.append("\n")
+    for block in description_soup.find_all(("p", "div", "section", "h1", "h2", "h3", "h4", "h5", "h6")):
+        block.insert_before("\n")
+        block.append("\n")
+    description = "\n".join(
+        " ".join(line.split()).strip()
+        for line in description_soup.get_text("", strip=False).splitlines()
+        if line.strip()
+    )[:30_000]
     provider = str(item.get("job_board") or "unknown").strip().lower()
     posted_at, precision = parse_posted_at(item.get("date_posted"))
     source_details = {

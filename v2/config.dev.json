@@ -6,7 +6,7 @@
     "greenhouse": 900,
     "ashby": 1800,
     "lever": 1800,
-    "hirebase": 86400,
+    "hirebase": 300,
     "theirstack_api": 3600,
     "brightdata_linkedin": 300
   },
@@ -117,7 +117,7 @@
     "theirstack_api": true,
     "brightdata_linkedin": true
   },
-  "config_version": 20,
+  "config_version": 21,
   "greenhouse_boards": [
     {
       "token": "coinbase",

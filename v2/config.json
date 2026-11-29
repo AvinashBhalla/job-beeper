@@ -11,7 +11,7 @@
     "workable": 120,
     "keka": 120,
     "darwinbox": 120,
-    "hirebase": 86400,
+    "hirebase": 300,
     "theirstack_api": 3600,
     "brightdata_linkedin": 300
   },
@@ -127,7 +127,7 @@
     "theirstack_api": false,
     "brightdata_linkedin": false
   },
-  "config_version": 20,
+  "config_version": 21,
   "workday_boards": [],
   "greenhouse_boards": [
     {

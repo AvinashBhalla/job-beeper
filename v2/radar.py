@@ -97,9 +97,9 @@ DARWINBOX_PAGE_SIZE = 50
 DARWINBOX_MAX_PAGES_PER_BOARD = 5
 DARWINBOX_PAGE_DELAY_SECONDS = 0.2
 HIREBASE_PROVIDER_LIMIT = 4
-HIREBASE_MAX_MONTHLY_JOBS = 400
-HIREBASE_MAX_DAILY_JOBS = 12
-HIREBASE_PROVIDER_DAILY_JOBS = 4
+HIREBASE_MAX_MONTHLY_JOBS = 500
+HIREBASE_MAX_DAILY_JOBS = 20
+HIREBASE_PROVIDER_DAILY_JOBS = 20
 THEIRSTACK_API_MAX_MONTHLY_CREDITS = 200  # Keep 150 of the 350-credit free balance for other workspace use.
 THEIRSTACK_API_MAX_DAILY_CREDITS = 8
 THEIRSTACK_API_MAX_REQUEST_CREDITS = 8
@@ -692,7 +692,7 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
             "workable": 120,
             "keka": 120,
             "darwinbox": 120,
-            "hirebase": 86400,
+            "hirebase": 300,
             "theirstack_api": 3600,
             "brightdata_linkedin": 300,
         }.items()
@@ -7152,15 +7152,101 @@ def _hirebase_commit_pending_watermarks() -> None:
             )
 
 
-def hirebase_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
-    """Optional daily Hirebase sampler with estimate-first, persisted hard budgets.
+def _recent_source_failure(source: str, *, within_seconds: int = 3600) -> bool:
+    runtime = source_state.get(source, {})
+    outcome = str(runtime.get("last_run_outcome") or "").lower()
+    if outcome not in {"failed", "partial_failed", "rate_limited", "partial_rate_limited"}:
+        return False
+    last_run = parse_relative(runtime.get("last_run"))
+    return bool(last_run and 0 <= (now() - last_run).total_seconds() <= within_seconds)
 
-    This is disabled by default, fetches only 4 jobs per provider/day, caps local
-    use at 400 jobs per Hirebase billing period (100 below the free allowance),
-    and never uses a user's preferences to constrain global collection.
-    """
+
+def _theirstack_api_budget_exhausted() -> bool:
+    current = dt.datetime.now(UTC)
+    period_start = _theirstack_api_period_start(current)
+    today_start = current.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+    with connect_sqlite(DB_PATH) as conn:
+        monthly, daily = conn.execute(
+            """SELECT
+                 COALESCE(SUM(CASE WHEN period_start=? THEN
+                   CASE WHEN status IN ('reserved','unknown','complete_unverified')
+                        THEN reserved_credits ELSE COALESCE(charged_credits,0) END ELSE 0 END),0),
+                 COALESCE(SUM(CASE WHEN created_at>=? THEN
+                   CASE WHEN status IN ('reserved','unknown','complete_unverified')
+                        THEN reserved_credits ELSE COALESCE(charged_credits,0) END ELSE 0 END),0)
+               FROM theirstack_api_usage_ledger
+               WHERE status IN ('reserved','unknown','complete_unverified','complete')""",
+            (period_start, today_start),
+        ).fetchone()
+    return (
+        int(monthly or 0) >= THEIRSTACK_API_MAX_MONTHLY_CREDITS
+        or int(daily or 0) >= THEIRSTACK_API_MAX_DAILY_CREDITS
+    )
+
+
+def _brightdata_budget_exhausted() -> bool:
+    current = dt.datetime.now(UTC)
+    period_start = _brightdata_period_start(current)
+    today_start = current.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+    with connect_sqlite(DB_PATH) as conn:
+        monthly, daily = conn.execute(
+            """SELECT
+                 COALESCE(SUM(CASE WHEN period_start=? THEN
+                   CASE WHEN status IN ('reserved','running','unknown')
+                        THEN reserved_records ELSE COALESCE(charged_records,0) END ELSE 0 END),0),
+                 COALESCE(SUM(CASE WHEN created_at>=? THEN
+                   CASE WHEN status IN ('reserved','running','unknown')
+                        THEN reserved_records ELSE COALESCE(charged_records,0) END ELSE 0 END),0)
+               FROM brightdata_linkedin_usage_ledger
+               WHERE status IN ('reserved','running','unknown','complete')""",
+            (period_start, today_start),
+        ).fetchone()
+    return (
+        int(monthly or 0) >= BRIGHTDATA_MAX_MONTHLY_RECORDS
+        or int(daily or 0) >= BRIGHTDATA_MAX_DAILY_RECORDS
+    )
+
+
+def _hirebase_provider_unavailable(source: str) -> bool:
+    if source == "linkedin":
+        return _linkedin_cooldown_remaining() > 0 or _recent_source_failure(source)
+    if source == "theirstack_api":
+        return (
+            not theirstack_api.api_key_configured()
+            or _source_cooldown_remaining(source) > 0
+            or _theirstack_api_budget_exhausted()
+            or _recent_source_failure(source)
+        )
+    if source == "brightdata_linkedin":
+        return (
+            not brightdata_linkedin.api_key_configured()
+            or _source_cooldown_remaining(source) > 0
+            or _brightdata_budget_exhausted()
+            or _recent_source_failure(source)
+        )
+    return True
+
+
+def _hirebase_linkedin_fallback_needed(config: dict[str, Any]) -> bool:
+    enabled = config.get("source_enabled", {})
+    active_paths = [
+        source for source in ("linkedin", "theirstack_api", "brightdata_linkedin")
+        if enabled.get(source)
+    ]
+    # Hirebase is a true backup: use it only after every enabled LinkedIn
+    # discovery path is cooling down, out of budget, unconfigured, or failing.
+    return bool(active_paths) and all(
+        _hirebase_provider_unavailable(source) for source in active_paths
+    )
+
+
+def hirebase_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
+    """Fallback LinkedIn discovery through Hirebase under hard free-tier caps."""
     if not hirebase.api_key_configured():
         raise RuntimeError("Hirebase source enabled but HIREBASE_API_KEY is not configured")
+    if not _hirebase_linkedin_fallback_needed(config):
+        log.info("hirebase: LinkedIn fallback skipped; another configured source is available")
+        return []
     try:
         usage = hirebase.usage_summary(requester=_tracked_hirebase_request)
     except hirebase.HirebaseError as exc:
@@ -7172,7 +7258,9 @@ def hirebase_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
     jobs: list[dict[str, Any]] = []
     spent_this_run = 0
     pending_watermarks: dict[str, dict[str, Any]] = {}
-    for provider in ("workday", "keka", "darwinbox"):
+    # This fallback is intentionally limited to LinkedIn. Hirebase's other ATS
+    # indexes are not part of this source configuration.
+    for provider in ("linkedin",):
         poll_started_at = iso(now()) or ""
         cursor = _hirebase_get_window(provider)
         if cursor:
@@ -7187,6 +7275,7 @@ def hirebase_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
         payload = hirebase.provider_query(
             provider, limit=HIREBASE_PROVIDER_LIMIT,
             ingested_after=window_start, page=page_number,
+            job_titles=config.get("target_roles", []),
         )
         try:
             estimated = hirebase.estimate(payload, requester=_tracked_hirebase_request)
@@ -7215,17 +7304,27 @@ def hirebase_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
             )
             _record_source_board("hirebase", True)
             continue
-        if estimated > HIREBASE_PROVIDER_LIMIT:
-            _record_source_board("hirebase", False)
-            log.warning("hirebase: provider=%s estimate exceeded hard per-query cap", provider)
+        # Estimate may exceed one page. The API charges by rows returned, so
+        # page through results while atomically reserving only the bounded page.
+        with connect_sqlite(DB_PATH) as conn:
+            local_monthly, local_daily, provider_daily = _hirebase_local_usage(
+                conn, str(usage["period_start"]), iso(current_day_start_utc()) or iso(now()), provider
+            )
+        allowance = hirebase.provider_allowance(
+            usage, local_monthly_used=local_monthly,
+            local_daily_used=local_daily, provider_daily_used=provider_daily,
+            monthly_cap=HIREBASE_MAX_MONTHLY_JOBS,
+            daily_cap=HIREBASE_MAX_DAILY_JOBS,
+            provider_daily_cap=HIREBASE_PROVIDER_DAILY_JOBS,
+        )
+        query_limit = min(HIREBASE_PROVIDER_LIMIT, estimated, allowance)
+        if query_limit <= 0:
+            log.info("hirebase: provider=%s skipped; LinkedIn fallback budget is exhausted", provider)
+            _record_source_board("hirebase", True)
             continue
-
-        # Preserve the fixed page size so page boundaries do not shift when an
-        # estimate returns fewer than four rows. Reserve the full requested limit
-        # because Hirebase's hard-cap check holds the requested limit atomically.
-        payload["limit"] = HIREBASE_PROVIDER_LIMIT
+        payload["limit"] = query_limit
         reservation_id = _hirebase_reserve(
-            provider, estimated, usage, reserve_jobs=HIREBASE_PROVIDER_LIMIT
+            provider, query_limit, usage, reserve_jobs=query_limit
         )
         if reservation_id is None:
             log.info("hirebase: provider=%s skipped; local or provider allowance would be exceeded", provider)
@@ -7264,6 +7363,8 @@ def hirebase_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
 
         normalized: list[dict[str, Any]] = []
         for item in raw_jobs:
+            if str(item.get("job_board") or "").strip().lower() != "linkedin":
+                continue
             parsed = hirebase.normalize_provider_job(item)
             if not parsed:
                 continue
@@ -10944,13 +11045,13 @@ def hirebase_status():
     return {
         "api_key_configured": hirebase.api_key_configured(),
         "source_enabled": bool(config.get("source_enabled", {}).get("hirebase", False)),
-        "poll_seconds": int(config.get("poll_seconds", {}).get("hirebase", 86400)),
+        "poll_seconds": int(config.get("poll_seconds", {}).get("hirebase", 300)),
         "budget": {
             "monthly_hard_cap": HIREBASE_MAX_MONTHLY_JOBS,
             "daily_hard_cap": HIREBASE_MAX_DAILY_JOBS,
             "per_provider_daily_cap": HIREBASE_PROVIDER_DAILY_JOBS,
             "free_plan_monthly_allowance": 500,
-            "safety_buffer": 100,
+            "safety_buffer": 0,
             "locally_counted_period_jobs": local_monthly,
             "locally_counted_today_jobs": int(daily[0] or 0),
             "remaining_local_monthly_budget": max(0, HIREBASE_MAX_MONTHLY_JOBS - local_monthly),
@@ -10960,7 +11061,7 @@ def hirebase_status():
             "last_metered_remaining": monthly[4],
             "ledger_rows": int(monthly[1] or 0),
         },
-        "note": "Hirebase remains optional and disabled by default. Usage counts include reserved/uncertain requests until reconciled.",
+        "note": "LinkedIn only; fallback runs when every enabled LinkedIn source path is unavailable. Usage counts include reserved/uncertain requests until reconciled.",
     }
 
 

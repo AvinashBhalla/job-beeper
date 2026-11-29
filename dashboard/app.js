@@ -505,6 +505,15 @@
     };
   }
 
+  function displayJobSource(job) {
+    const source = String(job?.source || '').trim().toLowerCase();
+    const provider = String(job?.source_details?.job_board || '').trim().toLowerCase();
+    if (source === 'linkedin' || source === 'brightdata_linkedin' || (source === 'hirebase' && provider === 'linkedin')) {
+      return 'LinkedIn';
+    }
+    return String(job?.source || 'Direct').replace(/_/g, ' ');
+  }
+
   function jobTimestamp(job) {
     return job.source_posted_at || job.discovered_at || null;
   }
@@ -1101,7 +1110,7 @@
           <div class="opportunity-main-col">
             <div class="opportunity-headline-row">
               <span class="opportunity-title">${esc(job.title)}</span>
-              <span class="opportunity-source-text">${esc(job.source)}${job.canonical_opportunity_id ? ' · multi-source' : ''}</span>
+              <span class="opportunity-source-text">${esc(displayJobSource(job))}${job.canonical_opportunity_id ? ' · Multi-Source' : ''}</span>
             </div>
             <div class="opportunity-company-row">
               <span class="opportunity-company">${esc(job.company)}</span>
@@ -1224,7 +1233,7 @@
 
     pane.classList.remove('is-hidden');
 
-    $('inspSource').textContent = (job.source || 'DIRECT').toUpperCase();
+    $('inspSource').textContent = displayJobSource(job);
     $('inspPostedAgo').textContent = fmtAge(jobTimestamp(job));
     $('inspTitle').textContent = job.title;
     $('inspCompany').textContent = job.company;
@@ -1306,7 +1315,7 @@
       } else if (job.description_format === 'markdown') {
         descEl.innerHTML = renderMarkdownDescription(description);
       } else {
-        descEl.textContent = description;
+        descEl.replaceChildren(renderPlainJobDescription(description));
       }
     }
 
@@ -1388,6 +1397,76 @@
     }
 
     return blocks.join('');
+  }
+
+  function renderPlainJobDescription(value) {
+    const fragment = document.createDocumentFragment();
+    let text = String(value || '')
+      .replace(/\r\n?/g, '\n')
+      .replace(/\u00a0/g, ' ')
+      .replace(/[ \t]*•[ \t]*/g, '\n• ');
+
+    const headings = [
+      'Key Responsibilities', 'Basic Qualifications', 'Preferred Qualifications',
+      'Minimum Qualifications', 'What You Will Do', 'What You’ll Do',
+      "What You'll Do", 'What We’re Looking For', "What We're Looking For",
+      'About the Role', 'About the Job', 'About Us', 'Position Summary',
+      'Responsibilities', 'Requirements', 'Qualifications', 'Nice to Have',
+      'What You’ll Bring', "What You'll Bring", 'Who You Are', 'Your Impact',
+      'Required Skills', 'Education', 'Benefits', 'Our Mission', 'Why Join Us',
+    ];
+    const headingPattern = headings
+      .slice()
+      .sort((a, b) => b.length - a.length)
+      .map(label => label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+      .join('|');
+
+    // Split section names that were flattened into the preceding paragraph.
+    text = text.replace(
+      new RegExp(`\\s+(?=(?:About the Role|About the Job|About Us|Position Summary)\\b)`, 'gi'),
+      '\n\n',
+    );
+    text = text.replace(
+      new RegExp(`\\s+(?=(?:${headingPattern})(?:\\s*[:—–-]\\s*|\\s*\\n|\\s*$))`, 'gi'),
+      '\n\n',
+    );
+    // Keep a recognizable heading on its own line even when the source omits
+    // punctuation, e.g. "About the Role We're looking for...".
+    text = text.replace(
+      /(^|\n)(About the Role|About the Job|About Us|Position Summary)\s+(?=\S)/gim,
+      '$1$2\n',
+    );
+
+    const lines = text.split('\n').map(line => line.trim()).filter(Boolean);
+    let list = null;
+    const flushList = () => {
+      if (list) fragment.appendChild(list);
+      list = null;
+    };
+    const isBullet = line => /^(?:•|[-*+])\s+/.test(line);
+
+    for (const line of lines) {
+      if (isBullet(line)) {
+        if (!list) list = document.createElement('ul');
+        const item = document.createElement('li');
+        item.textContent = line.replace(/^(?:•|[-*+])\s+/, '');
+        list.appendChild(item);
+        continue;
+      }
+      flushList();
+      const heading = line.replace(/\s*[:—–-]+\s*$/, '');
+      if (headings.some(label => label.toLowerCase() === heading.toLowerCase())) {
+        const element = document.createElement('h4');
+        element.textContent = heading;
+        fragment.appendChild(element);
+      } else {
+        const paragraph = document.createElement('p');
+        paragraph.textContent = line;
+        fragment.appendChild(paragraph);
+      }
+    }
+    flushList();
+    return fragment;
   }
 
   function getDisplayJobDescription(job, description) {
