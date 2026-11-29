@@ -7491,9 +7491,10 @@ def theirstack_api_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
         _record_source_page("theirstack_api", False)
         if status_code == 429:
             _set_source_rate_limit("theirstack_api", response, default_seconds=900, maximum_seconds=21_600)
-        if status_code in {401, 402, 403}:
-            raise RuntimeError(f"TheirStack API authentication, permission, or credit failure: {exc}") from exc
-        raise RuntimeError(str(exc)) from exc
+        # Keep the sanitized provider exception intact so source-run telemetry
+        # can record its HTTP status instead of flattening it into a RuntimeError.
+        # The client exception never includes credentials or request contents.
+        raise
 
     _theirstack_api_finish_reservation(reservation_id, metering=metering, successful=True)
     _record_source_page("theirstack_api", True)
