@@ -3823,7 +3823,7 @@ class InstahyreCollectorTests(unittest.TestCase):
         self.assertEqual(jobs[0]["source_job_id"], "445690")
         self.assertEqual(jobs[0]["company"], "Simplotel")
         self.assertEqual(jobs[0]["title"], "Manager - Product Management - Technical")
-        self.assertEqual(jobs[0]["location"], "Bangalore")
+        self.assertEqual(jobs[0]["location"], "Bengaluru")
         self.assertEqual(
             jobs[0]["url"],
             "https://www.instahyre.com/job-445690-product/",

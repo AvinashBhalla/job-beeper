@@ -1,3 +1,4 @@
+import socket
 import unittest
 from unittest.mock import patch
 
@@ -72,11 +73,13 @@ class RecruiteeTests(unittest.TestCase):
             recruitee.read_offers(response(b"<offers/>", 302))
 
     def test_registered_board_can_be_verified_using_the_same_feed(self):
-        candidate = board_discovery.detect_ats_board("https://tether.recruitee.com/o/backend-engineer")
-        self.assertEqual(candidate["collector_source"], "recruitee")
-        normalized = radar._normalise_global_ats_candidate_url(candidate["board_url"])
-        self.assertEqual(normalized["board_url"], "https://tether.recruitee.com")
-        with patch.object(board_discovery.requests, "get", return_value=response(FORMATTED)) as get:
-            verified = board_discovery.probe_public_board(candidate)
+        public_dns_answer = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        with patch.object(board_discovery.socket, "getaddrinfo", return_value=public_dns_answer):
+            candidate = board_discovery.detect_ats_board("https://tether.recruitee.com/o/backend-engineer")
+            self.assertEqual(candidate["collector_source"], "recruitee")
+            normalized = radar._normalise_global_ats_candidate_url(candidate["board_url"])
+            self.assertEqual(normalized["board_url"], "https://tether.recruitee.com")
+            with patch.object(board_discovery.requests, "get", return_value=response(FORMATTED)) as get:
+                verified = board_discovery.probe_public_board(candidate)
         self.assertTrue(verified["verified"])
         self.assertEqual(get.call_args.args[0], "https://tether.recruitee.com/api/feeds/offers.xml")
