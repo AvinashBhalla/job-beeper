@@ -5052,6 +5052,8 @@ def naukri_collect() -> list[dict[str, Any]]:
 
 INSTAHYRE_PAGE_SIZE = 35
 INSTAHYRE_MAX_PAGES_PER_SCAN = 4
+INSTAHYRE_MAX_DETAIL_FETCHES_PER_SCAN = 8
+INSTAHYRE_DETAIL_MIN_DESCRIPTION_CHARS = 800
 
 
 def _instahyre_search_location(config: dict[str, Any]) -> str:
@@ -5083,6 +5085,99 @@ def _instahyre_search_location(config: dict[str, Any]) -> str:
         "work from home": "Work From Home",
     }
     return aliases.get(selected.casefold(), selected)
+
+
+def _instahyre_job_url_is_allowed(value: str) -> bool:
+    try:
+        parsed = urlsplit(str(value or ""))
+        return bool(
+            parsed.scheme.lower() == "https"
+            and (parsed.hostname or "").lower().rstrip(".") in {
+                "instahyre.com", "www.instahyre.com",
+            }
+            and parsed.port in (None, 443)
+            and parsed.username is None
+            and parsed.password is None
+            and parsed.path.startswith("/job-")
+        )
+    except ValueError:
+        return False
+
+
+def _instahyre_extract_page_description(page_html: str) -> str:
+    """Extract the full description from Instahyre's public job detail page."""
+    if not isinstance(page_html, str) or not page_html.strip():
+        return ""
+    soup = BeautifulSoup(page_html, "html.parser")
+    candidates: list[str] = []
+
+    def collect_job_postings(value: Any) -> None:
+        if isinstance(value, list):
+            for child in value:
+                collect_job_postings(child)
+        elif isinstance(value, dict):
+            kind = value.get("@type")
+            kinds = kind if isinstance(kind, list) else [kind]
+            if any(str(name).casefold() == "jobposting" for name in kinds):
+                description = value.get("description")
+                if isinstance(description, str):
+                    candidates.append(description)
+            for key in ("@graph", "mainEntity", "mainEntityOfPage"):
+                if key in value:
+                    collect_job_postings(value[key])
+
+    for script in soup.select('script[type="application/ld+json"]'):
+        try:
+            collect_job_postings(json.loads(script.string or script.get_text()))
+        except (TypeError, json.JSONDecodeError):
+            continue
+
+    for node in soup.select(
+        ".profile-content.job-description, [itemprop='description'], "
+        "[class*='job-description'], [class*='jobDescription']"
+    ):
+        candidates.append(str(node))
+    meta_description = soup.select_one('meta[name="description"]')
+    if meta_description and meta_description.get("content"):
+        candidates.append(str(meta_description["content"]))
+
+    readable = [description_to_text(candidate) for candidate in candidates]
+    readable = [candidate for candidate in readable if candidate]
+    return max(readable, key=len, default="")
+
+
+def _instahyre_job_description(url: str) -> str:
+    """Fetch a public Instahyre detail page, accepting only its job URLs."""
+    if not _instahyre_job_url_is_allowed(url):
+        return ""
+    try:
+        response = _tracked_source_get(
+            "instahyre",
+            url,
+            headers={**UA, "Referer": "https://www.instahyre.com/"},
+            timeout=20,
+            allow_redirects=False,
+        )
+        if 300 <= int(response.status_code) < 400:
+            redirected_url = urljoin(url, str(response.headers.get("Location") or ""))
+            if not _instahyre_job_url_is_allowed(redirected_url):
+                _record_source_page("instahyre", False)
+                return ""
+            response = _tracked_source_get(
+                "instahyre",
+                redirected_url,
+                headers={**UA, "Referer": "https://www.instahyre.com/"},
+                timeout=20,
+                allow_redirects=False,
+            )
+        response.raise_for_status()
+        description = _instahyre_extract_page_description(response.text)
+        _record_source_page("instahyre", bool(description))
+        return description
+    except Exception as exc:
+        _record_source_page("instahyre", False)
+        log.info("Instahyre detail fetch failed (%s)", type(exc).__name__)
+        return ""
 
 
 def instahyre_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
@@ -5163,7 +5258,9 @@ def instahyre_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
             else:
                 job_location = str(raw_location)
 
-            description = str(item.get("description") or item.get("descriptionText") or "")
+            description = description_to_text(
+                str(item.get("description") or item.get("descriptionText") or "")
+            )
             if not description:
                 keywords = item.get("keywords")
                 if isinstance(keywords, list):
@@ -5197,6 +5294,41 @@ def instahyre_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
         if next_offset <= offset:
             break
         offset = next_offset
+
+    # Search results often contain only keywords or a short teaser. Fetch a
+    # bounded number of public detail pages per poll, rotating through the
+    # deficient descriptions so a large listing set is enriched over time.
+    short_description_indexes = [
+        index for index, job in enumerate(jobs)
+        if len(str(job.get("description") or "")) < INSTAHYRE_DETAIL_MIN_DESCRIPTION_CHARS
+        and _instahyre_job_url_is_allowed(str(job.get("url") or ""))
+    ]
+    if short_description_indexes:
+        runtime = source_state.setdefault("instahyre", {})
+        cursor = int(runtime.get("detail_fetch_cursor", 0) or 0) % len(jobs)
+        rotated_indexes = [
+            index for index in range(cursor, len(jobs))
+        ] + [index for index in range(0, cursor)]
+        selected_indexes = [
+            index for index in rotated_indexes
+            if index in set(short_description_indexes)
+        ][:INSTAHYRE_MAX_DETAIL_FETCHES_PER_SCAN]
+        for index in selected_indexes:
+            job = jobs[index]
+            detail_description = _instahyre_job_description(str(job["url"]))
+            if len(detail_description) > len(str(job.get("description") or "")):
+                job["description"] = detail_description
+                job["source_details"] = merge_description_skills(
+                    {"instahyre_detail_fetch_status": "fetched"}, detail_description,
+                )
+            else:
+                job["source_details"] = {
+                    "instahyre_detail_fetch_status": "empty_or_unavailable",
+                }
+        runtime["detail_fetch_cursor"] = (
+            (selected_indexes[-1] + 1) % len(jobs)
+            if selected_indexes else (cursor + 1) % len(jobs)
+        )
 
     return jobs
 
@@ -11830,6 +11962,11 @@ def jobs(
                 e.experience_max_years AS evaluation_experience_max_years,
                 e.alertable AS evaluation_alertable,
                 e.alertability_reasons_json AS evaluation_alertability_reasons_json,
+                ge.match AS admin_evaluation_match,
+                ge.score AS admin_evaluation_score,
+                ge.reasons_json AS admin_evaluation_reasons_json,
+                ge.experience_min_years AS admin_evaluation_experience_min_years,
+                ge.experience_max_years AS admin_evaluation_experience_max_years,
                 ge.alertable AS admin_evaluation_alertable,
                 ge.alertability_reasons_json AS admin_evaluation_alertability_reasons_json,
                 nl.status AS notification_status,
@@ -11874,12 +12011,29 @@ def jobs(
         item["source_details"] = merge_description_skills(
             item["source_details"], item.get("description"),
         )
-        item["likely_match"] = bool(item.pop("evaluation_match", 0) or 0)
-        score = item.pop("evaluation_score", None)
+        use_admin_evaluation = (
+            user["role"] == "admin" and item.get("source_owner_user_id") is None
+        )
+        member_match = item.pop("evaluation_match", 0)
+        admin_match = item.pop("admin_evaluation_match", 0)
+        item["likely_match"] = bool(
+            (admin_match if use_admin_evaluation else member_match) or 0
+        )
+        member_score = item.pop("evaluation_score", None)
+        admin_score = item.pop("admin_evaluation_score", None)
+        score = admin_score if use_admin_evaluation else member_score
         item["match_score"] = int(score or 0)
-        item["match_reasons"] = parse_json_list(item.pop("evaluation_reasons_json", None))
-        exp_min = item.pop("evaluation_experience_min_years", None)
-        exp_max = item.pop("evaluation_experience_max_years", None)
+        member_reasons = item.pop("evaluation_reasons_json", None)
+        admin_reasons = item.pop("admin_evaluation_reasons_json", None)
+        item["match_reasons"] = parse_json_list(
+            admin_reasons if use_admin_evaluation else member_reasons
+        )
+        member_exp_min = item.pop("evaluation_experience_min_years", None)
+        member_exp_max = item.pop("evaluation_experience_max_years", None)
+        admin_exp_min = item.pop("admin_evaluation_experience_min_years", None)
+        admin_exp_max = item.pop("admin_evaluation_experience_max_years", None)
+        exp_min = admin_exp_min if use_admin_evaluation else member_exp_min
+        exp_max = admin_exp_max if use_admin_evaluation else member_exp_max
         item["experience_min_years"] = exp_min if exp_min is not None else item.get("experience_min_years")
         item["experience_max_years"] = exp_max if exp_max is not None else item.get("experience_max_years")
         item["experience_provenance"] = item.get("experience_provenance") or "unknown"
@@ -11897,10 +12051,10 @@ def jobs(
         admin_alertable = item.pop("admin_evaluation_alertable", 0)
         admin_alertability_reasons = item.pop("admin_evaluation_alertability_reasons_json", None)
         item["alertable"] = bool(
-            (admin_alertable if user["role"] == "admin" else user_alertable) or 0
+            (admin_alertable if use_admin_evaluation else user_alertable) or 0
         )
         item["alertability_reasons"] = parse_json_list(
-            admin_alertability_reasons if user["role"] == "admin" else user_alertability_reasons
+            admin_alertability_reasons if use_admin_evaluation else user_alertability_reasons
         )
         item["notification_status"] = item.get("notification_status") or "not_eligible"
         item["notification_decision_reasons"] = parse_json_list(

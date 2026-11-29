@@ -12,6 +12,7 @@ from typing import Any
 import requests
 
 from v2.radar import DB_PATH, UTC, db_lock, iso, now
+from v2.source_labels import display_source_name
 from v2.sqlite_store import connect as connect_sqlite
 
 log = logging.getLogger("job-radar.telegram")
@@ -77,7 +78,7 @@ def format_notification(item: dict[str, Any]) -> str:
     title = item.get("title") or "Untitled role"
     company = item.get("company") or "Unknown company"
     location = item.get("location") or "Unknown location"
-    source = item.get("source") or "unknown"
+    source = display_source_name(item.get("source"))
     url = item.get("url") or ""
 
     posted = item.get("source_posted_at")

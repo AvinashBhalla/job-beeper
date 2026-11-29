@@ -272,7 +272,7 @@ def normalize_provider_job(item: dict[str, Any]) -> dict[str, Any] | None:
         # The LinkedIn Jobs dataset returns its richest JD in
         # job_description_formatted, which may contain HTML markup. Store
         # readable plain text so expanded views never expose raw tags.
-        description = description_to_text(html.unescape(description_raw))
+        description = description_to_text(description_raw)
     posted_at, precision = None, "unknown"
     for posted_value in (
         item.get("job_posted_date"), item.get("date_posted_parsed"),

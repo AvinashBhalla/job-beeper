@@ -1002,6 +1002,67 @@ class MatcherTests(unittest.TestCase):
         self.assertIn("Bengaluru", message)
         self.assertIn("Apply → https://example.com/apply/123", message)
 
+    def test_provider_backed_linkedin_notification_hides_provider_name(self):
+        item = {
+            "score": 85,
+            "title": "React Native Developer",
+            "company": "Skild AI",
+            "location": "Bengaluru, India",
+            "source": "brightdata_linkedin",
+            "url": "https://www.linkedin.com/jobs/view/1234567890/",
+        }
+        message = format_notification(item)
+        self.assertIn("Source: LinkedIn", message)
+        self.assertNotIn("brightdata", message.casefold())
+
+    def test_admin_jobs_feed_uses_global_score_for_alertability(self):
+        with TemporaryDirectory() as tmp:
+            original_db = radar.DB_PATH
+            try:
+                radar.DB_PATH = Path(tmp) / "jobs.db"
+                radar.init_db()
+                admin = self._create_direct_api_admin()
+                job = normalize_job(
+                    "linkedin", "li-admin-global-score", "Acme", "Software Engineer",
+                    "Bengaluru, India", "https://linkedin.com/jobs/view/global-score",
+                    None, "unknown", "Build Python services. Experience 1-2 years.",
+                )
+                self.assertEqual(upsert_jobs([job], BASE_CONFIG), 1)
+                with sqlite3.connect(radar.DB_PATH) as conn:
+                    global_evaluation = conn.execute(
+                        "SELECT match, score, reasons_json, experience_min_years, "
+                        "experience_max_years, alertable FROM job_evaluations WHERE job_id=1"
+                    ).fetchone()
+                    self.assertTrue(global_evaluation[0])
+                    self.assertGreater(global_evaluation[1], 0)
+                    conn.execute(
+                        "INSERT OR REPLACE INTO user_job_evaluations "
+                        "(user_id,job_id,preference_fingerprint,evaluated_at,match,score,"
+                        "reasons_json,experience_min_years,experience_max_years,alertable,"
+                        "alertability_reasons_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        (admin["id"], 1, "stale", radar.iso(radar.now()), 0, 0,
+                         '["stale member evaluation"]', None, None, 0, "[]"),
+                    )
+                    conn.commit()
+                conn.close()
+
+                with patch.object(
+                    radar, "ensure_user_job_evaluations_initialized", return_value=None
+                ), patch.object(radar, "get_config", return_value=BASE_CONFIG):
+                    response = radar.jobs(minutes=60, limit=100, user=admin)
+                item = next(
+                    entry for entry in response["jobs"]
+                    if entry["source_job_id"] == "li-admin-global-score"
+                )
+                self.assertEqual(item["likely_match"], bool(global_evaluation[0]))
+                self.assertEqual(item["match_score"], global_evaluation[1])
+                self.assertEqual(item["match_reasons"], json.loads(global_evaluation[2]))
+                self.assertEqual(item["experience_min_years"], global_evaluation[3])
+                self.assertEqual(item["experience_max_years"], global_evaluation[4])
+                self.assertEqual(item["alertable"], bool(global_evaluation[5]))
+            finally:
+                radar.DB_PATH = original_db
+
     def test_naukri_notification_preserves_date_precision_and_experience(self):
         item = {
             "score": 66,
@@ -3281,7 +3342,7 @@ class InstahyreCollectorTests(unittest.TestCase):
         }
         with patch.object(
             radar, "_tracked_source_get", return_value=self.Response(payload)
-        ) as get:
+        ) as get, patch.object(radar, "_instahyre_job_description", return_value=""):
             jobs = radar.instahyre_collect({
                 "locations": ["Bengaluru, Karnataka, India", "Remote, India"],
             })
@@ -3323,7 +3384,7 @@ class InstahyreCollectorTests(unittest.TestCase):
             radar,
             "_tracked_source_get",
             side_effect=[self.Response(first), self.Response(second)],
-        ) as get:
+        ) as get, patch.object(radar, "_instahyre_job_description", return_value=""):
             jobs = radar.instahyre_collect({"locations": ["Gurugram, Haryana, India"]})
 
         self.assertEqual(get.call_count, 2)
@@ -3336,6 +3397,51 @@ class InstahyreCollectorTests(unittest.TestCase):
             ["Gurgaon", "Gurgaon"],
         )
         self.assertEqual({job["source_job_id"] for job in jobs}, {"1", "2", "3"})
+
+    def test_detail_description_parser_reads_full_json_ld_job_posting(self):
+        description = (
+            "Own data pipelines and distributed systems. "
+            "Lead engineering execution across teams. "
+            "Required skills include Node.js, React.js, and TypeScript. "
+        ) * 35
+        html = (
+            '<html><head><script type="application/ld+json">'
+            + json.dumps({"@context": "https://schema.org", "@type": "JobPosting", "description": description})
+            + "</script></head><body><nav>Other jobs</nav></body></html>"
+        )
+        extracted = radar._instahyre_extract_page_description(html)
+        self.assertIn("Required skills include Node.js, React.js, and TypeScript.", extracted)
+        self.assertTrue(extracted.endswith("TypeScript."))
+        self.assertGreater(len(extracted), 1000)
+
+    def test_short_feed_description_is_enriched_from_detail_page(self):
+        payload = {
+            "meta": {"next": None},
+            "objects": [{
+                "id": 415164,
+                "title": "Engineering Manager",
+                "locations": "Bangalore",
+                "public_url": "https://www.instahyre.com/job-415164-engineering-manager-at-gameberry-labs-bangalore/",
+                "employer": {"company_name": "Gameberry Labs"},
+                "description": "Keywords: Engineering, Leadership",
+            }],
+        }
+        full_description = (
+            "Lead software engineering teams and own architecture. "
+            "Required experience includes Node.js, React.js, and TypeScript. "
+        ) * 20
+        with patch.object(
+            radar, "_tracked_source_get", return_value=self.Response(payload)
+        ), patch.object(
+            radar, "_instahyre_job_description", return_value=full_description
+        ) as detail_fetch:
+            jobs = radar.instahyre_collect({"locations": ["Bengaluru, India"]})
+
+        self.assertEqual(detail_fetch.call_count, 1)
+        self.assertEqual(jobs[0]["description"], full_description)
+        self.assertEqual(jobs[0]["source_details"]["instahyre_detail_fetch_status"], "fetched")
+        self.assertIn("Node.js", jobs[0]["source_details"]["key_skills"])
+        self.assertIn("React", jobs[0]["source_details"]["key_skills"])
 
     def test_location_aliases_match_instahyre_city_labels(self):
         cases = {

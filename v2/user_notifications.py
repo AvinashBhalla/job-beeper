@@ -11,6 +11,7 @@ from typing import Any
 import requests
 
 from v2 import user_preferences
+from v2.source_labels import display_source_name
 from v2.sqlite_store import DB_LOCK, connect as connect_sqlite
 
 API = "https://api.telegram.org"
@@ -414,7 +415,7 @@ def dispatch(db_path: Path, limit: int = 20, matcher_rules_version: int = 3) -> 
         message = (
             f"🚨 {int(item['score'])}% MATCH\n\n{item['title']}\n"
             f"Company: {item['company']}\n📍 {item['location']}\n"
-            f"Source: {item['source']}\n\nApply → {item['url']}"
+            f"Source: {display_source_name(item['source'])}\n\nApply → {item['url']}"
         )
         try:
             response = requests.post(
