@@ -2797,7 +2797,12 @@ class MatcherTests(unittest.TestCase):
                 )
                 self.assertEqual(item_after["description_format"], "markdown")
                 self.assertEqual(item_after["description"], job["description"])
-                self.assertEqual(item_after["source_details"], source_details)
+                self.assertEqual(
+                    item_after["source_details"]["key_skills"],
+                    ["python", "django", "pandas"],
+                )
+                for key, value in source_details.items():
+                    self.assertEqual(item_after["source_details"][key], value)
             finally:
                 radar.DB_PATH = original_db
 
