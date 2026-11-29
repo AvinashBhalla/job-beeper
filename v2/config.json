@@ -120,9 +120,10 @@
     "workable": false,
     "keka": false,
     "darwinbox": false,
-    "hirebase": false
+    "hirebase": false,
+    "theirstack": false
   },
-  "config_version": 17,
+  "config_version": 18,
   "workday_boards": [],
   "greenhouse_boards": [
     {

@@ -110,9 +110,10 @@
     "greenhouse": false,
     "ashby": false,
     "lever": false,
-    "hirebase": false
+    "hirebase": false,
+    "theirstack": false
   },
-  "config_version": 17,
+  "config_version": 18,
   "greenhouse_boards": [
     {
       "token": "coinbase",

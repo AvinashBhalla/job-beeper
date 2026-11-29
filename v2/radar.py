@@ -4,7 +4,9 @@ import asyncio
 import datetime as dt
 from email.utils import parsedate_to_datetime
 import hashlib
+import hmac
 import html as html_lib
+import ipaddress
 import json
 import logging
 import os
@@ -138,6 +140,7 @@ linkedin_rate_limited_until_monotonic = 0.0
 linkedin_last_rate_limit_monotonic = 0.0
 linkedin_rate_limit_streak = 0
 linkedin_rate_limit_generation = 0
+theirstack_webhook_lock = threading.Lock()
 stop_event = asyncio.Event()
 config_lock = threading.RLock()
 source_metrics_lock = threading.Lock()
@@ -238,6 +241,10 @@ def _merge_config(defaults: dict[str, Any], current: dict[str, Any]) -> dict[str
         merged.setdefault("source_enabled", {})["darwinbox"] = False
     if current_version < 17 <= default_version:
         merged.setdefault("source_enabled", {})["hirebase"] = False
+    # Version 18 adds TheirStack as an inbound webhook-only source. Never
+    # enable inbound ingestion during a config migration.
+    if current_version < 18 <= default_version:
+        merged.setdefault("source_enabled", {})["theirstack"] = False
     if isinstance(defaults.get("source_enabled"), dict):
         merged["source_enabled"] = {
             **defaults.get("source_enabled", {}),
@@ -264,6 +271,8 @@ def _merge_config(defaults: dict[str, Any], current: dict[str, Any]) -> dict[str
             merged["source_enabled"]["darwinbox"] = False
         if current_version < 17 <= default_version:
             merged["source_enabled"]["hirebase"] = False
+        if current_version < 18 <= default_version:
+            merged["source_enabled"]["theirstack"] = False
     return merged
 
 
@@ -612,9 +621,15 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
         "keka": bool(source_enabled.get("keka", False)),
         "darwinbox": bool(source_enabled.get("darwinbox", False)),
         "hirebase": bool(source_enabled.get("hirebase", False)),
+        "theirstack": bool(source_enabled.get("theirstack", False)),
     }
     if config["source_enabled"]["hirebase"] and not hirebase.api_key_configured():
         raise HTTPException(status_code=422, detail="Configure HIREBASE_API_KEY in the isolated server environment before enabling Hirebase.")
+    if config["source_enabled"]["theirstack"] and len(os.getenv("THEIRSTACK_WEBHOOK_SECRET", "")) < 16:
+        raise HTTPException(
+            status_code=422,
+            detail="Configure a TheirStack webhook signing secret of at least 16 characters on the server before enabling TheirStack.",
+        )
     if config["source_enabled"]["workday"] and not normalized_workday_boards:
         raise HTTPException(
             status_code=422,
@@ -1196,6 +1211,14 @@ def init_db() -> None:
             boards_attempted INTEGER,
             boards_succeeded INTEGER,
             boards_failed INTEGER
+        )
+        """)
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS theirstack_webhook_events (
+            event_id TEXT PRIMARY KEY,
+            provider_job_id TEXT NOT NULL,
+            received_at TEXT NOT NULL,
+            processed_at TEXT NOT NULL
         )
         """)
         conn.execute("""
@@ -1947,7 +1970,7 @@ async def google_alerts_gmail_worker() -> None:
 
 # Increment whenever deterministic matching/alertability rules change so
 # persisted evaluations are invalidated and recomputed under the new rules.
-MATCHER_RULES_VERSION = 3
+MATCHER_RULES_VERSION = 4
 
 
 def _config_fingerprint(config: dict[str, Any]) -> str:
@@ -3849,7 +3872,27 @@ def match_details(job: dict[str, Any], config: dict[str, Any] | None = None) -> 
     config = config or get_config()
     title = job.get("title") or ""
     description = job.get("description") or ""
-    combined = f"{title} {description}"
+    structured_skill_text = ""
+    if str(job.get("source") or "").casefold() == "theirstack":
+        source_details = job.get("source_details")
+        if not isinstance(source_details, dict):
+            raw_source_details = job.get("source_details_json")
+            if isinstance(raw_source_details, str) and raw_source_details:
+                try:
+                    parsed_source_details = json.loads(raw_source_details)
+                except (TypeError, json.JSONDecodeError):
+                    parsed_source_details = {}
+                source_details = parsed_source_details if isinstance(parsed_source_details, dict) else {}
+            else:
+                source_details = {}
+        technology_slugs = source_details.get("technology_slugs")
+        if isinstance(technology_slugs, list):
+            structured_skill_text = " ".join(
+                value.replace("-", " ").replace("_", " ")
+                for value in technology_slugs[:100]
+                if isinstance(value, str) and value.strip()
+            )
+    combined = f"{title} {description} {structured_skill_text}"
     reasons: list[str] = []
 
     if not title_allowed(title, config):
@@ -7187,7 +7230,7 @@ COLLECTORS = {
     "darwinbox": darwinbox_collect,
     "hirebase": hirebase_collect,
 }
-SOURCE_NAMES = tuple(COLLECTORS)
+SOURCE_NAMES = (*tuple(COLLECTORS), "theirstack")
 
 
 def _legacy_notifications_enabled(
@@ -8493,6 +8536,290 @@ async def telegram_link_webhook(request: Request, background_tasks: BackgroundTa
             os.getenv("JOB_RADAR_TELEGRAM_BOT_TOKEN", ""), chat_id,
         )
     return {"ok": True}
+
+
+THEIRSTACK_WEBHOOK_MAX_BYTES = 1_048_576
+
+
+def _theirstack_job_url(value: Any) -> str | None:
+    """Accept a public HTTPS application URL without ever fetching it here."""
+    if not isinstance(value, str) or not value.strip() or len(value.strip()) > 2048:
+        return None
+    candidate = value.strip()
+    try:
+        parsed = urlsplit(candidate)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if (
+            parsed.scheme.lower() != "https"
+            or not host
+            or parsed.port not in (None, 443)
+            or parsed.username is not None
+            or parsed.password is not None
+            or host == "localhost"
+            or host.endswith((".localhost", ".local"))
+        ):
+            return None
+        try:
+            if not ipaddress.ip_address(host).is_global:
+                return None
+        except ValueError:
+            pass
+        return candidate
+    except ValueError:
+        return None
+
+
+def _theirstack_text(value: Any, limit: int = 500) -> str:
+    return value.strip()[:limit] if isinstance(value, str) else ""
+
+
+def _theirstack_job_location(job: dict[str, Any]) -> str:
+    locations = job.get("locations")
+    labels: list[str] = []
+    if isinstance(locations, list):
+        for location in locations[:20]:
+            if isinstance(location, str):
+                label = location.strip()
+            elif isinstance(location, dict):
+                label = _theirstack_text(location.get("display_name"), 300)
+                if not label:
+                    parts = [
+                        _theirstack_text(location.get(key), 100)
+                        for key in ("name", "state", "admin1_name", "country_name")
+                    ]
+                    label = ", ".join(dict.fromkeys(part for part in parts if part))
+            else:
+                continue
+            if label and label not in labels:
+                labels.append(label)
+    if labels:
+        return "; ".join(labels)[:1500]
+    fallback = (
+        _theirstack_text(job.get("long_location"), 1500)
+        or _theirstack_text(job.get("location"), 1500)
+    )
+    return fallback or ("Remote" if job.get("remote") is True else "")
+
+
+def _normalize_theirstack_webhook_job(event: dict[str, Any]) -> dict[str, Any]:
+    payload = event.get("payload")
+    if not isinstance(payload, dict):
+        raise ValueError("TheirStack job event payload is missing.")
+    raw_job_id = payload.get("id")
+    if isinstance(raw_job_id, bool) or raw_job_id in (None, ""):
+        raise ValueError("TheirStack job ID is missing.")
+    source_job_id = str(raw_job_id).strip()
+    if not source_job_id or len(source_job_id) > 120:
+        raise ValueError("TheirStack job ID is invalid.")
+
+    title = _theirstack_text(payload.get("job_title") or payload.get("normalized_title"), 300)
+    company_object = payload.get("company_object")
+    company_object = company_object if isinstance(company_object, dict) else {}
+    company = ""
+    for key in ("name", "name_clean", "display_name", "company_name"):
+        company = _theirstack_text(company_object.get(key), 240)
+        if company:
+            break
+    company = company or _theirstack_text(payload.get("company"), 240)
+    if not title or not company:
+        raise ValueError("TheirStack job title or company is missing.")
+
+    posting_url = (
+        _theirstack_job_url(payload.get("final_url"))
+        or _theirstack_job_url(payload.get("url"))
+    )
+    if not posting_url:
+        raise ValueError("TheirStack job has no valid public HTTPS posting URL.")
+
+    description = _theirstack_text(payload.get("description"), 600_000)
+    posted_raw = payload.get("date_posted") or payload.get("created_at")
+    posted_at = parse_relative(posted_raw) if posted_raw not in (None, "") else None
+    posted_precision = "date" if posted_at else "unknown"
+    technologies = payload.get("technology_slugs")
+    keywords = payload.get("keyword_slugs")
+    statuses = payload.get("employment_statuses")
+    details = {
+        "provider": "theirstack",
+        "provider_job_id": source_job_id,
+        "provider_event_id": str(event.get("id")),
+        "provider_discovered_at": _theirstack_text(payload.get("discovered_at"), 80) or None,
+        "provider_source_url": _theirstack_job_url(payload.get("source_url")),
+        "provider_final_url": _theirstack_job_url(payload.get("final_url")),
+        "company_domain": _theirstack_text(payload.get("company_domain"), 253) or None,
+        "seniority": _theirstack_text(payload.get("seniority"), 80) or None,
+        "remote": payload.get("remote") if isinstance(payload.get("remote"), bool) else None,
+        "hybrid": payload.get("hybrid") if isinstance(payload.get("hybrid"), bool) else None,
+        "workplace_type": (
+            "remote" if payload.get("remote") is True
+            else "hybrid" if payload.get("hybrid") is True
+            else None
+        ),
+        "telecommuting": payload.get("remote") is True,
+        "easy_apply": payload.get("easy_apply") if isinstance(payload.get("easy_apply"), bool) else None,
+        "employment_statuses": [
+            _theirstack_text(value, 40)
+            for value in statuses[:10]
+            if isinstance(value, str) and value.strip()
+        ] if isinstance(statuses, list) else [],
+        "technology_slugs": [
+            _theirstack_text(value, 80)
+            for value in technologies[:100]
+            if isinstance(value, str) and value.strip()
+        ] if isinstance(technologies, list) else [],
+        "keyword_slugs": [
+            _theirstack_text(value, 80)
+            for value in keywords[:100]
+            if isinstance(value, str) and value.strip()
+        ] if isinstance(keywords, list) else [],
+        "salary_currency": _theirstack_text(payload.get("salary_currency"), 12) or None,
+        "salary_period": _theirstack_text(payload.get("salary_period"), 20) or None,
+        "min_salary": payload.get("min_salary") if isinstance(payload.get("min_salary"), (int, float)) else None,
+        "max_salary": payload.get("max_salary") if isinstance(payload.get("max_salary"), (int, float)) else None,
+    }
+    return normalize_job(
+        "theirstack",
+        source_job_id,
+        company,
+        title,
+        _theirstack_job_location(payload),
+        posting_url,
+        posted_at,
+        posted_precision,
+        description,
+        description_format="markdown",
+        source_details=details,
+    )
+
+
+def _process_theirstack_webhook_event(event: dict[str, Any]) -> dict[str, Any]:
+    event_id = str(event["id"])
+    job = _normalize_theirstack_webhook_job(event)
+    provider_job_id = str(job["source_job_id"])
+    with theirstack_webhook_lock:
+        with db_lock, connect_sqlite(DB_PATH) as conn:
+            prior = conn.execute(
+                "SELECT 1 FROM theirstack_webhook_events WHERE event_id=?",
+                (event_id,),
+            ).fetchone()
+        if prior:
+            return {"ok": True, "duplicate": True, "new_jobs": 0}
+
+        started_at = now()
+        started_monotonic = time.monotonic()
+        run_id = uuid.uuid4().hex
+        source_state.setdefault("theirstack", {})["running"] = True
+        try:
+            config = get_config()
+            new_jobs = upsert_jobs([job], config, source_run_started_at=started_at)
+            refresh_job_evaluations(config)
+            refresh_notification_decisions(config)
+            try:
+                from v2.telegram import credentials_available, deliver_queued_notifications
+
+                if _legacy_notifications_enabled(config, credentials_available()):
+                    deliver_queued_notifications(50)
+            except Exception:
+                log.exception("theirstack: immediate notification delivery failed")
+
+            finished = now()
+            duration = max(0.0, time.monotonic() - started_monotonic)
+            record_run(
+                "theirstack", started_at, finished, 1, new_jobs,
+                run_id=run_id, outcome="success", duration_seconds=duration,
+            )
+            with db_lock, connect_sqlite(DB_PATH) as conn:
+                conn.execute(
+                    """INSERT INTO theirstack_webhook_events(
+                           event_id, provider_job_id, received_at, processed_at
+                       ) VALUES(?,?,?,?)""",
+                    (event_id, provider_job_id, iso(started_at), iso(finished)),
+                )
+                conn.execute(
+                    "DELETE FROM theirstack_webhook_events WHERE processed_at < ?",
+                    (iso(now() - dt.timedelta(days=90)),),
+                )
+                conn.commit()
+            source_state["theirstack"].update({
+                "running": False,
+                "run_id": run_id,
+                "last_run": iso(finished),
+                "last_success": iso(finished),
+                "last_run_outcome": "success",
+                "last_run_duration_seconds": round(duration, 3),
+                "jobs_seen": 1,
+                "new_jobs": new_jobs,
+                "error": None,
+            })
+            log.info(
+                "theirstack: webhook event processed job_id=%s new=%s run_id=%s",
+                provider_job_id, new_jobs, run_id,
+            )
+            return {"ok": True, "duplicate": False, "jobs_seen": 1, "new_jobs": new_jobs}
+        except Exception as exc:
+            finished = now()
+            try:
+                record_run(
+                    "theirstack", started_at, finished, 1, 0,
+                    "Webhook ingestion failed", run_id=run_id, outcome="failed",
+                    duration_seconds=max(0.0, time.monotonic() - started_monotonic),
+                    error_type=type(exc).__name__,
+                )
+            except Exception:
+                log.exception("theirstack: failed to record webhook ingestion error")
+            source_state["theirstack"].update({
+                "running": False,
+                "run_id": run_id,
+                "last_run": iso(finished),
+                "last_run_outcome": "failed",
+                "error": type(exc).__name__,
+            })
+            raise
+
+
+@app.post("/api/webhooks/theirstack")
+async def theirstack_job_webhook(request: Request):
+    config = get_config()
+    if not config.get("source_enabled", {}).get("theirstack", False):
+        raise HTTPException(status_code=503, detail="TheirStack webhook ingestion is disabled.")
+    secret = os.getenv("THEIRSTACK_WEBHOOK_SECRET", "")
+    if len(secret) < 16:
+        raise HTTPException(status_code=503, detail="TheirStack webhook signing is not configured.")
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if content_type != "application/json":
+        raise HTTPException(status_code=415, detail="Webhook must use application/json.")
+    content_length = request.headers.get("content-length", "")
+    if content_length.isdigit() and int(content_length) > THEIRSTACK_WEBHOOK_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="Webhook payload is too large.")
+    raw_chunks = bytearray()
+    async for chunk in request.stream():
+        if len(raw_chunks) + len(chunk) > THEIRSTACK_WEBHOOK_MAX_BYTES:
+            raise HTTPException(status_code=413, detail="Webhook payload is too large.")
+        raw_chunks.extend(chunk)
+    raw_body = bytes(raw_chunks)
+    supplied_signature = request.headers.get("X-TheirStack-Signature-256", "")
+    expected_signature = "sha256=" + hmac.new(
+        secret.encode("utf-8"), raw_body, hashlib.sha256
+    ).hexdigest()
+    if not supplied_signature or not hmac.compare_digest(expected_signature, supplied_signature):
+        raise HTTPException(status_code=403, detail="Webhook signature verification failed.")
+    try:
+        event = json.loads(raw_body)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise HTTPException(status_code=400, detail="Webhook payload is not valid JSON.") from None
+    if not isinstance(event, dict):
+        raise HTTPException(status_code=400, detail="Webhook event must be a JSON object.")
+    if event.get("type") != "job.new":
+        return {"ok": True, "ignored": True}
+    event_id = event.get("id")
+    if isinstance(event_id, bool) or not isinstance(event_id, int) or event_id < 1:
+        raise HTTPException(status_code=422, detail="TheirStack event ID must be a positive integer.")
+    try:
+        return await asyncio.to_thread(_process_theirstack_webhook_event, event)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    except Exception:
+        log.exception("theirstack: signed webhook event failed processing event_id=%s", event_id)
+        raise HTTPException(status_code=500, detail="Webhook event processing failed; retry delivery.") from None
 
 
 def _send_telegram_link_confirmation(bot_token: str, chat_id: str) -> None:

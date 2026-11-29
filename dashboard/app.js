@@ -1731,6 +1731,7 @@
         keka: 'Keka',
         darwinbox: 'Darwinbox',
         hirebase: 'Hirebase (budgeted index)',
+        theirstack: 'TheirStack (webhook)',
       };
       const sourceName = sourceLabels[src.source] || src.source;
       let statusBadge = `<span class="signal-pill signal-success">${SVG_ICONS.check} ACTIVE</span>`;

@@ -4117,6 +4117,15 @@ Read docs/DESKTOP_QA_FOLLOWUP_2026-11-10.md. Anonymous scheduler endpoint now in
 - This turn changed documentation only. No code/tests/deployments/config/database/notification/credential changes; no tests run.
 - Next action: Desktop implementation-readiness audit of the exact local checkout plus the separate network-evidence artifact. Verify source registry/discovery flow, board activation, per-user source preference persistence/filtering, schema/provenance/timestamps and test coverage. Return file/line/test evidence; do not implement until reviewed.
 
+## 2026-11-29 — TheirStack provider integration handoff
+
+- Implemented on `v2-live-radar`: disabled-by-default `theirstack` source, signed inbound `job.new` route, event/job idempotency, source-health reporting, and admin toggle. It routes payloads through existing shared dedupe/evaluation/notification logic. TheirStack technology slugs are skill-scoring evidence only and do not infer a role category.
+- Required server secret: `THEIRSTACK_WEBHOOK_SECRET` (minimum 16 characters; recommend 32+). Never put its value in source control or chat. The default dev config stays disabled until secret is present and admin enables the source.
+- Required network setup: the VM dev server is loopback-only on `127.0.0.1:8001`; TheirStack needs a public HTTPS callback to `/api/webhooks/theirstack`. Do not expose port 8001 directly. Configure a narrowly scoped tunnel or HTTPS proxy before enabling the webhook.
+- Owner account setup: create a saved job search in TheirStack, create `job_new` webhook with `From now on`, same signing secret, and a daily event cap. Test using TheirStack's webhook test feature after the dev route is deployed and publicly reachable.
+- Bright Data control-panel page was set to LinkedIn people profiles, not jobs. Its separate LinkedIn Jobs API has not been added to this app; review account terms/permissions, price, and whether its summary payload includes enough full-JD detail before deciding. LinkUp Custom Feeds are daily, so not suited to 120-second alerts; it may be a later enrichment/backfill feed.
+- No tests or live provider delivery/deployment have been performed; prod remains untouched. Full implementation notes and official references are in `docs/THEIRSTACK_WEBHOOK_INTEGRATION_2026-11-29.md`.
+
 ## 2026-11-28 — LinkedIn JD retrieval and formatting follow-up
 
 - Direct dev commit: `c904336ac3ddbc22f6954c24fb20b7189dd45030` on `v2-live-radar` (remote ref verified). It fixes LinkedIn detail enrichment being skipped when a card failed the final match threshold, records bounded success/retry state for full descriptions, and safely formats raw or entity-encoded HTML in the expanded view. Legacy cooldown diagnostics are shown as a retry status, not as a job description.

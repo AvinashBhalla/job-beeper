@@ -575,8 +575,10 @@
                   <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="keka"> Keka</label>
                   <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="darwinbox"> Darwinbox</label>
                   <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="hirebase"> Hirebase (optional, budgeted)</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="theirstack"> TheirStack (webhook)</label>
                 </div>
                 <p class="auth-description" style="margin:0;">Hirebase is an optional external job index. It stays off by default, estimates every query before spending, and is capped locally at 400 results per billing period / 12 per day / 4 per ATS. Its key is server-side only. Commercial product use requires vendor licence approval.</p>
+                <p class="auth-description" style="margin:0;">TheirStack is inbound webhook-only: it does not poll the search API, but webhook events may use account credits. Enable it only after a signing secret is configured on the server and a public HTTPS callback is ready. Use a saved job search with the <code>job_new</code> event.</p>
                 <div class="admin-only-setting" style="display:flex;flex-direction:column;gap:6px;margin-top:var(--space-6);">
                   <label class="form-field-label" for="cfgWorkdayBoards">Workday public career boards (JSON)</label>
                   <textarea id="cfgWorkdayBoards" rows="4" spellcheck="false" placeholder='[{"url":"https://company.wd5.myworkdayjobs.com/CareerSite","company":"Company"}]' style="width:100%;font-family:var(--font-mono);font-size:12px;"></textarea>
