@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 from typing import Any
 from urllib.parse import urlsplit
@@ -147,9 +148,11 @@ def estimate(payload: dict[str, Any], *, requester=None) -> int:
     response = _request("POST", "/v2/jobs/estimate", payload=payload, requester=requester)
     body = _json_object(response)
     cost = body.get("cost")
-    if isinstance(cost, bool) or not isinstance(cost, int) or cost < 0:
+    if isinstance(cost, bool) or not isinstance(cost, (int, float)) or cost < 0:
         raise HirebaseError("Hirebase estimate response did not contain a valid cost.")
-    return cost
+    if isinstance(cost, float) and (not math.isfinite(cost) or not cost.is_integer()):
+        raise HirebaseError("Hirebase estimate response did not contain a whole-job cost.")
+    return int(cost)
 
 
 def usage_summary(*, requester=None) -> dict[str, Any]:
