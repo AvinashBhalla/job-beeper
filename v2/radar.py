@@ -11503,7 +11503,7 @@ def jobs(
     user: dict[str, Any] = Depends(require_authenticated),
 ):
     preferences = user_preferences.get_user_preferences(DB_PATH, user["id"])
-    if not preferences["onboarding_complete"]:
+    if user["role"] != "admin" and not preferences["onboarding_complete"]:
         raise HTTPException(
             status_code=403,
             detail="Complete a target role and either choose a location or enable Remote only before opening the job feed.",
@@ -11815,7 +11815,7 @@ def llm_shadow_status():
 @app.get("/api/daily-summary")
 def daily_summary(user: dict[str, Any] = Depends(require_authenticated)):
     preferences = user_preferences.get_user_preferences(DB_PATH, user["id"])
-    if not preferences["onboarding_complete"]:
+    if user["role"] != "admin" and not preferences["onboarding_complete"]:
         raise HTTPException(
             status_code=403,
             detail="Complete a target role and either choose a location or enable Remote only before opening the job feed.",
@@ -11830,13 +11830,22 @@ def daily_summary(user: dict[str, Any] = Depends(require_authenticated)):
                  AND (source_owner_user_id IS NULL OR source_owner_user_id=?)""",
             (cutoff, user["id"]),
         ).fetchone()[0]
-        matched = conn.execute("""
-            SELECT COUNT(*)
-            FROM jobs j
-            JOIN user_job_evaluations e ON e.job_id=j.id AND e.user_id=?
-            WHERE j.discovered_at >= ? AND e.match=1
-              AND (j.source_owner_user_id IS NULL OR j.source_owner_user_id=?)
-        """, (user["id"], cutoff, user["id"])).fetchone()[0]
+        if user["role"] == "admin":
+            matched = conn.execute("""
+                SELECT COUNT(*)
+                FROM jobs j
+                JOIN job_evaluations e ON e.job_id=j.id
+                WHERE j.discovered_at >= ? AND e.match=1
+                  AND j.source_owner_user_id IS NULL
+            """, (cutoff,)).fetchone()[0]
+        else:
+            matched = conn.execute("""
+                SELECT COUNT(*)
+                FROM jobs j
+                JOIN user_job_evaluations e ON e.job_id=j.id AND e.user_id=?
+                WHERE j.discovered_at >= ? AND e.match=1
+                  AND (j.source_owner_user_id IS NULL OR j.source_owner_user_id=?)
+            """, (user["id"], cutoff, user["id"])).fetchone()[0]
         alertable = 0
         alerted = 0
         if user["role"] == "admin":
