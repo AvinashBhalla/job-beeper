@@ -12,6 +12,8 @@
     "keka": 120,
     "darwinbox": 120,
     "recruitee": 300,
+    "hirebase": 86400,
+    "himalayas": 900,
     "teamtailor": 600,
     "breezy": 600,
     "bamboohr": 600,
@@ -24,6 +26,9 @@
     "icims": 900,
     "freshteam": 600,
     "cutshort": 600,
+    "platsbanken": 600,
+    "weworkremotely": 600,
+    "jobicy": 600,
     "hrsmart": 900,
     "ukg": 900,
     "phenom": 900,
@@ -32,8 +37,7 @@
     "successfactors": 900,
     "peoplestrong": 900,
     "eightfold": 900,
-    "jibe": 900,
-    "hirebase": 86400
+    "jibe": 900
   },
   "locations": [
     "Bengaluru, Karnataka, India",
@@ -130,6 +134,7 @@
   "require_explicit_experience_for_alerts": false,
   "excluded_role_terms": [],
   "notifications_enabled": true,
+  "hiring_posts_enabled": true,
   "source_enabled": {
     "linkedin": true,
     "naukri": true,
@@ -143,6 +148,8 @@
     "keka": false,
     "darwinbox": false,
     "recruitee": false,
+    "hirebase": false,
+    "himalayas": true,
     "teamtailor": false,
     "breezy": false,
     "bamboohr": false,
@@ -155,6 +162,9 @@
     "icims": false,
     "freshteam": false,
     "cutshort": false,
+    "platsbanken": false,
+    "weworkremotely": false,
+    "jobicy": false,
     "hrsmart": false,
     "ukg": false,
     "phenom": false,
@@ -163,8 +173,7 @@
     "successfactors": false,
     "peoplestrong": false,
     "eightfold": false,
-    "jibe": false,
-    "hirebase": false
+    "jibe": false
   },
   "config_version": 17,
   "workday_boards": [],
@@ -218,5 +227,8 @@
   "successfactors_boards": [],
   "peoplestrong_boards": [],
   "eightfold_boards": [],
-  "jibe_boards": []
+  "jibe_boards": [],
+  "platsbanken_boards": [],
+  "weworkremotely_boards": [],
+  "jobicy_boards": []
 }

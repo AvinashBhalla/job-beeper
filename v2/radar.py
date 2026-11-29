@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+from contextlib import contextmanager
 import datetime as dt
 from email.utils import parsedate_to_datetime
 import hashlib
@@ -29,15 +30,43 @@ from fastapi import BackgroundTasks, Depends, FastAPI, File, HTTPException, Requ
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from posthog.integrations.asgi import PosthogASGIMiddleware
 from pydantic import BaseModel, Field
 
-from v2.job_requirements import clean_skills, description_to_markdown, experience_mismatch, listed_skills
-from v2 import ats_directory, auth, board_discovery, board_scheduler, company_watch_manifest, global_ats_discovery, google_oauth, google_alerts_gmail, google_alerts_job_verifier, hirebase, resume_parser, telegram_linking, user_preferences, user_notifications, user_applications
+from v2.job_requirements import (
+    clean_skills,
+    canonical_location_display,
+    classify_location,
+    description_to_markdown,
+    experience_mismatch,
+    extract_explicit_work_location as extract_explicit_work_location,
+    listed_skills,
+    normalize_location,
+    location_option_label,
+    location_matches_filter,
+    resolve_work_location,
+    split_location_values,
+    valid_location_option,
+)
+from v2 import ats_directory, auth, board_discovery, board_scheduler, candidate_profile, clerk_auth, company_watch_manifest, global_ats_discovery, google_oauth, google_alerts_gmail, google_alerts_job_verifier, hirebase, phone_numbers, profile_taxonomy, resume_parser, telegram_linking, user_preferences, user_notifications, user_applications
 
-from v2 import hiring_posts, instahyre_details, public_job_boards, recruitee
+from v2 import hiring_posts, himalayas_feed, instahyre_details, public_job_boards, recruitee
 from v2.dedupe import auto_link_allowed, canonical_identity, canonical_match_score, canonicalize_url
 from v2.gemini_extractor import cached_matcher_experience, shadow_extract_jobs, shadow_status
 from v2.sqlite_store import DB_LOCK, connect as connect_sqlite, enable_wal
+from v2.posthog_client import posthog_client, posthog_config, exception_capture_enabled
+from v2.posthog_logs import configure_posthog_log_exporter, shutdown_posthog_log_exporter
+
+
+def _capture_posthog_event(event: str, properties: dict[str, Any] | None = None) -> None:
+    """Capture a context-attributed product event without affecting app work."""
+    if posthog_client is None:
+        return
+    try:
+        posthog_client.capture(event, properties=properties)
+    except Exception:
+        log.warning("PostHog event capture failed event=%s", event, exc_info=True)
+
 
 ROOT = Path(__file__).resolve().parent
 DASHBOARD_PATH = ROOT.parent / "dashboard"
@@ -49,6 +78,23 @@ warnings.filterwarnings("ignore", category=MarkupResemblesLocatorWarning)
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 log = logging.getLogger("job-radar")
+
+
+class _RedactAccessQueryFilter(logging.Filter):
+    """Keep callback tokens and other query-string secrets out of access logs."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], str):
+            request_target = args[2]
+            if "?" in request_target:
+                safe_args = list(args)
+                safe_args[2] = f"{request_target.split('?', 1)[0]}?[redacted]"
+                record.args = tuple(safe_args)
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_RedactAccessQueryFilter())
 
 UTC = dt.timezone.utc
 UA = {
@@ -63,7 +109,8 @@ LINKEDIN_RATE_LIMIT_MAX_COOLDOWN_SECONDS = 4 * 60 * 60
 LINKEDIN_RATE_LIMIT_STREAK_RESET_SECONDS = 24 * 60 * 60
 LINKEDIN_DETAIL_WORKERS = 1
 LINKEDIN_DETAIL_REFRESH_HOURS = 24
-LINKEDIN_FAST_TARGETS_PER_SCAN = 2
+LINKEDIN_FAST_TARGETS_PER_SCAN = 1
+LINKEDIN_TARGET_SCAN_MIN_INTERVAL_SECONDS = 90
 LINKEDIN_DEEP_SCAN_SECONDS = 1800
 LINKEDIN_DEEP_PAGE_BATCH = 1
 LINKEDIN_FAST_TPR = "r21600"
@@ -106,10 +153,40 @@ HIREBASE_MAX_DAILY_JOBS = 12
 HIREBASE_PROVIDER_DAILY_JOBS = 4
 PUBLIC_ATS_RATE_LIMIT_SOURCES = frozenset({"workday", "smartrecruiters", "workable", "keka", "darwinbox", "recruitee", "hirebase", *public_job_boards.LABELS})
 INITIAL_SNAPSHOT_BASELINE_SOURCES = frozenset({
-    "instahyre", "lever", "workday", "recruitee", "hirebase", *public_job_boards.LABELS,
+    "instahyre", "lever", "workday", "recruitee", "hirebase", "himalayas", *public_job_boards.LABELS,
 })
 
+class SafePosthogExceptionMiddleware:
+    def __init__(self, app, client):
+        self.app = app
+        self.client = client
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await self.app(scope, receive, send)
+        except Exception as exc:
+            if scope.get("type") in {"http", "websocket"} and exception_capture_enabled():
+                try:
+                    self.client.capture_exception(exc)
+                except Exception:
+                    log.warning("PostHog exception capture failed")
+            raise
+
+
 app = FastAPI(title="Job Radar V2", version="2.0.0", openapi_url=None)
+
+if posthog_client is not None:
+    app.add_middleware(SafePosthogExceptionMiddleware, client=posthog_client)
+    app.add_middleware(PosthogASGIMiddleware, client=posthog_client, capture_exceptions=False, capture_tracing_headers=False)
+
+
+@app.get("/api/posthog/config")
+def browser_posthog_config(response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    config = posthog_config() if os.getenv("POSTHOG_BROWSER_ENABLED", "").strip().lower() == "true" else None
+    if config is None:
+        return {"enabled": False}
+    return {"enabled": True, "token": config[0], "host": config[1]}
 
 cors_origins = [
     origin.strip()
@@ -170,6 +247,15 @@ REQUEST_LATENCY_BUCKETS = (
     "lt_100ms", "100_500ms", "500_1000ms", "1_5s",
     "5_15s", "15_30s", "gte_30s",
 )
+
+
+def linkedin_target_scan_interval(configured_poll_seconds: int) -> int:
+    """Spread the prior two-target budget across one-target scheduler runs."""
+    configured_budget = max(180, int(configured_poll_seconds))
+    return max(
+        LINKEDIN_TARGET_SCAN_MIN_INTERVAL_SECONDS,
+        (configured_budget + 1) // 2,
+    )
 
 
 def _default_config() -> dict[str, Any]:
@@ -666,6 +752,7 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
         "darwinbox": bool(source_enabled.get("darwinbox", False)),
         "recruitee": bool(source_enabled.get("recruitee", False)),
         "hirebase": bool(source_enabled.get("hirebase", False)),
+        "himalayas": bool(source_enabled.get("himalayas", False)),
         **{source: bool(source_enabled.get(source)) for source in public_job_boards.LABELS},
     }
     if config["source_enabled"]["hirebase"] and not hirebase.api_key_configured():
@@ -704,6 +791,7 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
             "darwinbox": 120,
             "recruitee": 300,
             "hirebase": 86400,
+            "himalayas": 900,
             **{source: 600 for source in public_job_boards.LABELS},
         }.items()
     }
@@ -925,12 +1013,18 @@ def normalize_job(
             BeautifulSoup(html_lib.unescape(description or ""), "html.parser")
         )
         description_format = "markdown" if description else "plain"
+    details = dict(source_details) if isinstance(source_details, dict) else {}
+    location, supplied_mode = resolve_work_location(description, location)
+    if supplied_mode == "remote" and location:
+        location = f"Remote - {location}"
+    if supplied_mode and not details.get("workplace_type"):
+        details["workplace_type"] = supplied_mode
     return {
         "source": source,
         "source_job_id": str(source_id),
         "company": (company or "").strip(),
         "title": (title or "").strip(),
-        "location": (location or "").strip(),
+        "location": location,
         "url": (url or "").strip(),
         "source_posted_at": iso(posted_at),
         "posted_precision": posted_precision,
@@ -943,7 +1037,7 @@ def normalize_job(
         "description_format": (
             "markdown" if str(description_format).lower() == "markdown" else "plain"
         ),
-        "source_details": source_details if isinstance(source_details, dict) else {},
+        "source_details": details,
     }
 
 
@@ -1539,6 +1633,7 @@ def init_db() -> None:
     backfill_notification_ledger()
     auth.init_auth_schema(DB_PATH)
     user_preferences.init_preferences_schema(DB_PATH)
+    candidate_profile.init_schema(DB_PATH)
     telegram_linking.init_schema(DB_PATH)
     google_alerts_gmail.init_schema(DB_PATH)
     user_notifications.init_schema(DB_PATH)
@@ -2052,7 +2147,7 @@ async def google_alerts_gmail_worker() -> None:
 
 # Increment whenever deterministic matching/alertability rules change so
 # persisted evaluations are invalidated and recomputed under the new rules.
-MATCHER_RULES_VERSION = 8
+MATCHER_RULES_VERSION = 10
 
 
 def _config_fingerprint(config: dict[str, Any]) -> str:
@@ -2068,9 +2163,12 @@ def _config_fingerprint(config: dict[str, Any]) -> str:
             "target_roles",
             "skills",
             "locations",
+            "work_mode_locations",
             "title_exclude",
             "excluded_role_terms",
             "remote_only",
+            "remote_worldwide",
+            "work_modes",
             "candidate_experience_years",
             "min_experience_years",
             "max_experience_years",
@@ -3352,26 +3450,90 @@ def location_terms(config: dict[str, Any]) -> list[str]:
     return sorted(set(terms))
 
 
-def location_allowed(location: str, config: dict[str, Any]) -> bool:
+def _locations_for_job_mode(config: dict[str, Any], job_mode: str | None) -> list[str]:
+    mode_locations = config.get("work_mode_locations")
+    if isinstance(mode_locations, dict) and mode_locations:
+        normalized_mode = str(job_mode or "").strip().casefold().replace("on-site", "onsite")
+        mode_label = {"remote": "Remote", "hybrid": "Hybrid", "onsite": "On-site"}.get(normalized_mode)
+        if mode_label:
+            values = mode_locations.get(mode_label, [])
+            return values if isinstance(values, list) else []
+        preferred = {
+            str(mode).strip().casefold().replace("on-site", "onsite")
+            for mode in config.get("work_modes", [])
+        }
+        combined: list[str] = []
+        for raw_mode, values in mode_locations.items():
+            key = str(raw_mode).strip().casefold().replace("on-site", "onsite")
+            if preferred and key not in preferred:
+                continue
+            if key == "remote" and isinstance(values, list):
+                values = [item for item in values if str(item).strip().casefold() != "anywhere in the world"]
+            if isinstance(values, list):
+                combined.extend(values)
+        return list(dict.fromkeys(combined))
+    normalized_mode = str(job_mode or "").strip().casefold().replace("on-site", "onsite")
+    if config.get("remote_worldwide") and normalized_mode == "remote":
+        return []
+    locations = config.get("locations", [])
+    return locations if isinstance(locations, list) else []
+
+
+def location_allowed(location: str, config: dict[str, Any], job_mode: str | None = None) -> bool:
     value = normalize_phrase(location)
-    if not value:
-        return False
     is_remote = bool(phrase_hits(["remote"], value)) and not bool(
         phrase_hits(["hybrid", "on site", "onsite"], value)
     )
+    normalized_mode = str(job_mode or "").strip().casefold().replace("on-site", "onsite")
+    mode_locations = config.get("work_mode_locations")
+    if isinstance(mode_locations, dict) and mode_locations:
+        mode_label = {"remote": "Remote", "hybrid": "Hybrid", "onsite": "On-site"}.get(normalized_mode)
+        if mode_label:
+            scoped_locations = mode_locations.get(mode_label, [])
+        else:
+            preferred = {
+                str(mode).strip().casefold().replace("on-site", "onsite")
+                for mode in config.get("work_modes", [])
+            }
+            scoped_locations = []
+            for raw_mode, values in mode_locations.items():
+                key = str(raw_mode).strip().casefold().replace("on-site", "onsite")
+                if preferred and key not in preferred:
+                    continue
+                if key == "remote":
+                    # A missing/unknown job mode cannot inherit Remote's global scope.
+                    values = [item for item in values if str(item).strip().casefold() != "anywhere in the world"]
+                scoped_locations.extend(values if isinstance(values, list) else [])
+            if not scoped_locations:
+                return False
+        scoped_locations = scoped_locations if isinstance(scoped_locations, list) else []
+        if any(str(item).strip().casefold() == "anywhere in the world" for item in scoped_locations):
+            return True
+        if not scoped_locations:
+            # Older saved profiles can have an enabled mode with no explicit scope;
+            # keep their former unrestricted-location behavior.
+            return is_remote if config.get("remote_only") else True
+        scoped_config = {**config, "locations": scoped_locations, "remote_worldwide": False}
+        scoped_config.pop("work_mode_locations", None)
+        return location_allowed(location, scoped_config, job_mode=job_mode)
+    if config.get("remote_worldwide") and (normalized_mode == "remote" or (not normalized_mode and is_remote)):
+        return True
+    configured_locations = config.get("locations", [])
+    if any(str(item).strip().casefold() == "anywhere in the world" for item in configured_locations):
+        configured_locations = []
+    if not configured_locations:
+        # An empty location list means no geographic restriction. The legacy
+        # remote_only flag still represents a Remote-only work-mode selection;
+        # it never stands in for a location or work-mode preference.
+        return is_remote if config.get("remote_only") else True
+    if not value:
+        return False
     if config.get("remote_only") and not is_remote:
         return False
 
     # A configured region such as "Remote, India" is not a wildcard for
     # every remote job worldwide. Match its qualifier as well as "remote".
     # A plain "Remote" entry intentionally remains a global remote filter.
-    configured_locations = config.get("locations", [])
-    if config.get("remote_only") and is_remote and not configured_locations:
-        # Remote-only without a geographic target intentionally means
-        # remote opportunities worldwide. Missing/unknown location is still
-        # rejected above because it is not explicitly marked Remote.
-        return True
-
     for raw in configured_locations:
         parts = str(raw).split(",", 1)
         primary = normalize_phrase(parts[0])
@@ -3387,33 +3549,6 @@ def location_allowed(location: str, config: dict[str, Any]) -> bool:
     ]
     return any(phrase_hits([term], value) for term in terms)
 
-
-
-def extract_explicit_work_location(description: str) -> str | None:
-    """Return a clearly labelled work-location value from a job description.
-
-    Some aggregators combine several source locations even when the employer
-    states one actual work location in the JD. Only trust the explicit
-    "Work Location:" label; do not infer a city from an address or interview
-    venue.
-    """
-    raw = re.sub(r"\s+", " ", str(description or "")).strip()
-    if not raw:
-        return None
-    match = re.search(
-        r"\bwork\s+location\s*[:\-]\s*(?P<location>.+?)"
-        r"(?=\s+\b(?:interview\s+venue|work\s+mode|employment\s+type|"
-        r"job\s+type|qualification|experience|key\s+responsibilities|"
-        r"responsibilities|job\s+summary|job\s+description)\b\s*:|[;|\n]|\.(?=\s|$)|$)",
-        raw,
-        flags=re.IGNORECASE,
-    )
-    if not match:
-        return None
-    value = re.sub(r"\s+", " ", match.group("location")).strip(" ,;|.-")
-    if not value or len(value) > 80 or len(value.split()) > 8:
-        return None
-    return value
 
 
 def _job_source_details(job: dict[str, Any]) -> dict[str, Any]:
@@ -3433,6 +3568,16 @@ def _job_source_details(job: dict[str, Any]) -> dict[str, Any]:
 def _serialize_job_description(job: dict[str, Any]) -> None:
     job["description_format"] = "markdown" if job.get("description_format") == "markdown" else "plain"
     job["source_details"] = _job_source_details(job)
+    mode = _feed_work_mode(job.get("description", ""), job["source_details"], job.get("location", ""))
+    job["work_mode"] = {"remote": "Remote", "hybrid": "Hybrid", "onsite": "On-site"}.get(mode, "Not specified")
+    job["location"] = canonical_location_display(
+        resolve_work_location(job.get("description", ""), job.get("location", ""))[0]
+    )
+    job["location_hierarchy"] = [
+        classify_location(location)
+        for location in split_location_values(job.get("location", ""))
+        if location
+    ]
     skills = clean_skills(job["source_details"].get("key_skills"))
     if not skills:
         skills = listed_skills(job.get("description") or "")
@@ -3455,9 +3600,8 @@ def job_location_for_matching(
     remote_only: bool = False,
 ) -> str:
     """Prefer explicit work location and source-provided remote workplace data."""
-    location = (
-        extract_explicit_work_location(str(job.get("description") or ""))
-        or str(job.get("location") or "")
+    location, supplied_mode = resolve_work_location(
+        str(job.get("description") or ""), str(job.get("location") or ""),
     )
     if not remote_only:
         return location
@@ -3466,6 +3610,7 @@ def job_location_for_matching(
     workplace = str(
         source_details.get("workplace_type")
         or job.get("workplace_type")
+        or supplied_mode
         or ""
     ).strip().casefold().replace("-", "_").replace(" ", "_")
     if workplace in {"hybrid", "on_site", "onsite"}:
@@ -3743,6 +3888,24 @@ def _experience_provenance_details(job: dict[str, Any]) -> dict[str, Any]:
     low, high = details.get("experience_min_years"), details.get("experience_max_years")
     if type(low) in {int, float} and type(high) in {int, float} and 0 <= low <= high <= 60:
         return {"min_years": low, "max_years": high, "provenance": "employer_stated", "confidence": "high"}
+    for key, value in (("minimum_experience", details.get("minimum_experience")),
+                       ("experience_level", details.get("experience_level"))):
+        if isinstance(value, dict):
+            value = value.get("label") or value.get("name")
+        low, high = extract_experience(value) if isinstance(value, str) else (None, None)
+        if key == "minimum_experience" and low is not None and high == low:
+            high = None
+        if low is not None and 0 <= low <= (high if high is not None else low) <= 60:
+            return {"min_years": low, "max_years": high, "provenance": "employer_stated", "confidence": "high"}
+    yoe_range = details.get("yoe_range")
+    if isinstance(yoe_range, dict):
+        low, high = yoe_range.get("min"), yoe_range.get("max")
+        if type(low) in {int, float} and type(high) in {int, float} and 0 <= low <= high <= 60:
+            return {"min_years": low, "max_years": high, "provenance": "employer_stated", "confidence": "high"}
+    elif isinstance(yoe_range, str):
+        low, high = extract_experience(yoe_range)
+        if low is not None and 0 <= low <= (high if high is not None else low) <= 60:
+            return {"min_years": low, "max_years": high, "provenance": "employer_stated", "confidence": "high"}
     badge = details.get("listing_experience")
     if isinstance(badge, str):
         low, high = extract_experience(badge)
@@ -3976,9 +4139,11 @@ def match_details(job: dict[str, Any], config: dict[str, Any] | None = None) -> 
             "experience_max_years": None,
         }
 
+    job_mode = _feed_work_mode(description, _job_source_details(job), job.get("location", ""))
     if not location_allowed(
         job_location_for_matching(job, remote_only=bool(config.get("remote_only"))),
         config,
+        job_mode=job_mode,
     ):
         return {
             "match": False,
@@ -3988,8 +4153,27 @@ def match_details(job: dict[str, Any], config: dict[str, Any] | None = None) -> 
             "experience_max_years": None,
         }
 
-    score = 20
-    reasons.append("target location")
+    preferred_modes = {
+        {"on-site": "onsite"}.get(str(value).strip().casefold(), str(value).strip().casefold())
+        for value in config.get("work_modes", [])
+    }
+    if preferred_modes:
+        if job_mode and job_mode not in preferred_modes:
+            return {
+                "match": False,
+                "score": 0,
+                "reasons": [f"work mode outside preferences: {job_mode}"],
+                "experience_min_years": None,
+                "experience_max_years": None,
+            }
+
+    effective_location_targets = _locations_for_job_mode(config, job_mode)
+    has_location_target = bool(effective_location_targets) and not any(
+        str(item).strip().casefold() == "anywhere in the world"
+        for item in effective_location_targets
+    )
+    score = 20 if has_location_target else 0
+    reasons.append("target location" if has_location_target else "location not configured (neutral)")
 
     normalized_title = normalize_phrase(title)
     configured_roles = {
@@ -4081,6 +4265,14 @@ def match_details(job: dict[str, Any], config: dict[str, Any] | None = None) -> 
     if skill_hits:
         score += min(30, 6 * len(skill_hits))
         reasons.append("skills: " + ", ".join(skill_hits[:5]))
+    elif config.get("skills_must_match"):
+        return {
+            "match": False,
+            "score": 0,
+            "reasons": ["none of the selected skills were found"],
+            "experience_min_years": None,
+            "experience_max_years": None,
+        }
 
     exp_min = job.get("jd_experience_min_years")
     exp_max = job.get("jd_experience_max_years")
@@ -7545,6 +7737,28 @@ def public_job_board_collect(source: str, config: dict[str, Any]) -> list[dict[s
     return jobs
 
 
+def himalayas_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
+    jobs = []
+    with requests.Session() as session:
+        for page in range(1, 4):
+            postings = himalayas_feed.search_india_page(session, page)
+            if not postings:
+                break
+            for posting in postings:
+                posted_at = (
+                    dt.datetime.fromtimestamp(posting.updated_at, tz=UTC)
+                    if posting.updated_at else None
+                )
+                jobs.append(normalize_job(
+                    "himalayas", posting.guid, posting.company, posting.title,
+                    "Remote, India", posting.application_url, posted_at,
+                    "minute" if posted_at else "unknown", posting.description,
+                    description_format="markdown",
+                    source_details={"expires_at": posting.expires_at, "board": "himalayas"},
+                ))
+    return jobs
+
+
 COLLECTORS = {
     "linkedin": linkedin_collect,
     "naukri": lambda config: naukri_collect(),
@@ -7559,6 +7773,7 @@ COLLECTORS = {
     "darwinbox": darwinbox_collect,
     "recruitee": recruitee_collect,
     "hirebase": hirebase_collect,
+    "himalayas": himalayas_collect,
 }
 for _public_source in public_job_boards.LABELS:
     COLLECTORS[_public_source] = lambda config, source=_public_source: public_job_board_collect(source, config)
@@ -7617,7 +7832,10 @@ def run_source(
             shadow_candidates = (
                 job for job in jobs
                 if title_allowed(job.get("title", ""), config)
-                and location_allowed(job_location_for_matching(job), config)
+                and location_allowed(
+                    job_location_for_matching(job), config,
+                    job_mode=_feed_work_mode(job.get("description", ""), _job_source_details(job), job.get("location", "")),
+                )
                 and (
                     match_details(job, config)["match"]
                     or phrase_hits(config.get("target_roles", []), job.get("title", ""))
@@ -7932,6 +8150,12 @@ async def notification_worker() -> None:
             legacy_notifications_enabled = _legacy_notifications_enabled(
                 get_config(), credentials_available()
             )
+            # If the member linked the same Telegram chat as the active legacy
+            # recipient, the global ledger is the single delivery owner.
+            legacy_chat_id = (
+                os.getenv("JOB_RADAR_TELEGRAM_CHAT_ID")
+                if legacy_notifications_enabled else None
+            )
             if legacy_notifications_enabled:
                 await asyncio.to_thread(recover_stale_claims)
                 delivered = await asyncio.to_thread(deliver_queued_notifications, 10)
@@ -7942,7 +8166,13 @@ async def notification_worker() -> None:
 
         # Member delivery is independent of the legacy admin chat ID.
         try:
-            user_delivered = await asyncio.to_thread(user_notifications.dispatch, DB_PATH, 20, MATCHER_RULES_VERSION)
+            user_delivered = await asyncio.to_thread(
+                user_notifications.dispatch,
+                DB_PATH,
+                20,
+                MATCHER_RULES_VERSION,
+                legacy_chat_id,
+            )
             if user_delivered:
                 log.info("telegram: per-user delivered=%s", user_delivered)
         except Exception:
@@ -8038,7 +8268,11 @@ async def scheduler() -> None:
                 continue
             interval = max(60, int(intervals.get(name, 600)))
             if name == "linkedin":
-                interval = max(180, interval)
+                # The previous policy scanned two targets per 180s. Poll one
+                # target per half-interval to smooth traffic without increasing
+                # the steady-state request budget. Preserve slower configured
+                # cadences and the existing 180s minimum source budget.
+                interval = linkedin_target_scan_interval(interval)
             if current >= next_run[name]:
                 next_run[name] = current + interval
                 asyncio.create_task(asyncio.to_thread(run_source, name, config))
@@ -8048,6 +8282,7 @@ async def scheduler() -> None:
         board_config_view = {
             "source_enabled": config.get("source_enabled", {}),
             "poll_seconds": config.get("poll_seconds", {}),
+            "paused_boards": config.get("paused_boards", []),
             **{
                 key: config.get(key, [])
                 for key in board_scheduler.BOARD_CONFIG_KEYS.values()
@@ -8136,7 +8371,9 @@ async def hiring_posts_worker() -> None:
 
 @app.on_event("startup")
 async def startup() -> None:
+    configure_posthog_log_exporter()
     init_db()
+    profile_taxonomy.init_schema(DB_PATH, _JOB_ROLE_CATEGORIES, resume_parser.SKILLS)
     restore_linkedin_rate_limit_state()
     restore_workday_rate_limit_state()
     restore_source_rate_limit_state("smartrecruiters")
@@ -8173,6 +8410,12 @@ async def shutdown() -> None:
         task = getattr(app.state, task_name, None)
         if task:
             await task
+    if posthog_client is not None:
+        try:
+            posthog_client.flush(timeout_seconds=5)
+        except Exception:
+            log.warning("PostHog flush failed during shutdown", exc_info=True)
+    shutdown_posthog_log_exporter()
 
 
 SESSION_COOKIE_NAME = "job_beeper_session"
@@ -8185,6 +8428,21 @@ GOOGLE_ALERTS_GMAIL_STATE_COOKIE_NAME = "job_beeper_google_alerts_state"
 class AuthLoginRequest(BaseModel):
     email: str = Field(max_length=254)
     password: str = Field(min_length=1, max_length=1024)
+
+
+class AuthSignupRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    email: str = Field(max_length=254)
+    password: str = Field(min_length=12, max_length=1024)
+
+
+class PasswordResetRequest(BaseModel):
+    email: str = Field(max_length=254)
+
+
+class PasswordResetConfirm(BaseModel):
+    token: str = Field(min_length=20, max_length=256)
+    password: str = Field(min_length=12, max_length=1024)
 
 
 class GoogleAlertsGmailConsentRequest(BaseModel):
@@ -8256,7 +8514,60 @@ def _issue_user_session(request: Request, response: Response, user: dict[str, An
     )
 
 
+def _validate_auth_origin(request: Request) -> None:
+    origin = request.headers.get("origin")
+    if not origin:
+        return
+    supplied = urlsplit(origin)
+    expected = _expected_login_origin(request)
+    if (
+        supplied.scheme.lower() != expected.scheme.lower()
+        or supplied.netloc.lower() != expected.netloc.lower()
+        or supplied.path not in {"", "/"}
+        or supplied.query
+        or supplied.fragment
+    ):
+        raise HTTPException(status_code=403, detail="Cross-origin authentication is not allowed.")
+
+
 def get_current_user(request: Request) -> dict[str, Any]:
+    authorization = request.headers.get("authorization", "")
+    if authorization:
+        scheme, _, token = authorization.partition(" ")
+        if scheme.casefold() != "bearer" or not token.strip():
+            raise HTTPException(status_code=401, detail="Authentication required.")
+        try:
+            claims = clerk_auth.verify_session_token(token.strip())
+            email = claims.get("email")
+            verified = claims.get("email_verified") is True or claims.get("email_verified") == "true"
+            subject = claims.get("sub")
+            if not isinstance(email, str) or not isinstance(subject, str):
+                raise ValueError("Required identity claims are missing.")
+            user = auth.get_clerk_user(
+                DB_PATH, subject=subject, email=email, email_verified=verified
+            )
+            if user is None:
+                user, created = auth.resolve_clerk_user(
+                    DB_PATH, subject=subject, email=email, email_verified=verified
+                )
+                if created:
+                    display_name = " ".join(
+                        str(claims.get(name) or "").strip()
+                        for name in ("first_name", "last_name")
+                    ).strip()
+                    candidate_profile.ensure_profile(
+                        DB_PATH, user["id"], display_name=display_name, required=True
+                    )
+                    user_preferences.ensure_user_preferences(DB_PATH, user["id"])
+        except Exception as exc:
+            if isinstance(exc, HTTPException):
+                raise
+            log.info("Clerk session rejected (%s)", type(exc).__name__)
+            raise HTTPException(status_code=401, detail="Authentication required.") from None
+        request.state.auth_method = "clerk"
+        request.state.current_user = user
+        return user
+
     session_token = request.cookies.get(SESSION_COOKIE_NAME)
     user = auth.get_session_user(DB_PATH, session_token or "")
     if user is None:
@@ -8265,11 +8576,43 @@ def get_current_user(request: Request) -> dict[str, Any]:
     return user
 
 
+@contextmanager
+def _posthog_user_context(user: dict[str, Any]):
+    """Bind the authenticated account to every PostHog call in this request."""
+    if posthog_client is None:
+        yield
+        return
+
+    distinct_id = str(user["id"])
+    try:
+        context = posthog_client.new_context()
+        context.__enter__()
+    except Exception:
+        log.warning("PostHog context unavailable")
+        yield
+        return
+    try:
+        try:
+            posthog_client.identify_context(distinct_id)
+            posthog_client.set(
+                distinct_id=distinct_id,
+                properties={"role": user["role"]},
+            )
+        except Exception:
+            log.warning("PostHog user identification failed", exc_info=True)
+        yield
+    finally:
+        try:
+            context.__exit__(None, None, None)
+        except Exception:
+            log.warning("PostHog context cleanup failed")
+
+
 def require_authenticated(
     request: Request,
     user: dict[str, Any] = Depends(get_current_user),
-) -> dict[str, Any]:
-    if request.method not in {"GET", "HEAD", "OPTIONS"}:
+):
+    if request.method not in {"GET", "HEAD", "OPTIONS"} and getattr(request.state, "auth_method", "") != "clerk":
         session_token = request.cookies.get(SESSION_COOKIE_NAME, "")
         cookie_token = request.cookies.get(CSRF_COOKIE_NAME, "")
         header_token = request.headers.get(CSRF_HEADER_NAME, "")
@@ -8280,7 +8623,19 @@ def require_authenticated(
             or not auth.validate_csrf(DB_PATH, session_token, header_token)
         ):
             raise HTTPException(status_code=403, detail="CSRF validation failed.")
-    return user
+    onboarding_read_paths = {
+        ("GET", "/api/profile-taxonomy/options"),
+        ("POST", "/api/profile-taxonomy/requests"),
+    }
+    allowed_during_setup = request.url.path in {"/api/auth/me", "/api/auth/logout"} or (
+        request.method, request.url.path
+    ) in onboarding_read_paths
+    if user.get("role") != "admin" and not allowed_during_setup:
+        setup = candidate_profile.onboarding_state(DB_PATH, int(user["id"]))
+        if setup["required"] and not request.url.path.startswith("/api/onboarding"):
+            raise HTTPException(status_code=428, detail="Complete your profile setup before using the job workspace.")
+    with _posthog_user_context(user):
+        yield user
 
 
 def require_admin(
@@ -8295,18 +8650,7 @@ def require_admin(
 def auth_login(payload: AuthLoginRequest, request: Request, response: Response):
     # Prevent login CSRF: browser form/fetch submissions carry Origin. Non-browser
     # clients may omit it, but a supplied origin must match this same-origin API.
-    origin = request.headers.get("origin")
-    if origin:
-        supplied = urlsplit(origin)
-        expected = _expected_login_origin(request)
-        if (
-            supplied.scheme.lower() != expected.scheme.lower()
-            or supplied.netloc.lower() != expected.netloc.lower()
-            or supplied.path not in {"", "/"}
-            or supplied.query
-            or supplied.fragment
-        ):
-            raise HTTPException(status_code=403, detail="Cross-origin login is not allowed.")
+    _validate_auth_origin(request)
 
     client_ip = request.client.host if request.client else "unknown"
     email = payload.email.strip().lower()
@@ -8319,11 +8663,79 @@ def auth_login(payload: AuthLoginRequest, request: Request, response: Response):
     user = auth.verify_user(DB_PATH, email, payload.password)
     if user is None:
         raise HTTPException(status_code=401, detail="Invalid email or password.")
-    auth.record_login_attempt(DB_PATH, email, client_ip, success=True)
+    with _posthog_user_context(user):
+        auth.record_login_attempt(DB_PATH, email, client_ip, success=True)
+        _capture_posthog_event(
+            "user_logged_in", properties={"authentication_method": "password"}
+        )
 
-    # A successful login replaces any browser session cookie already presented.
-    _issue_user_session(request, response, user)
-    return {"user": user}
+        # A successful login replaces any browser session cookie already presented.
+        _issue_user_session(request, response, user)
+        return {"user": user}
+
+
+@app.post("/api/auth/signup", status_code=201)
+def auth_signup(payload: AuthSignupRequest, request: Request, response: Response):
+    """Create a member account and issue a session for the required first-run setup."""
+    _validate_auth_origin(request)
+    client_ip = request.client.host if request.client else "unknown"
+    if not candidate_profile.allow_signup_attempt(DB_PATH, client_ip):
+        raise HTTPException(status_code=429, detail="Too many account creation attempts. Try again later.")
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="Enter your name.")
+    try:
+        user = auth.create_user(DB_PATH, payload.email, payload.password, role="user")
+    except ValueError as exc:
+        if "already exists" in str(exc).lower():
+            raise HTTPException(
+                status_code=409,
+                detail="An account with this email already exists. Sign in or reset your password.",
+            ) from None
+        raise HTTPException(status_code=422, detail="Enter a valid email and password.") from None
+    with _posthog_user_context(user):
+        candidate_profile.ensure_profile(DB_PATH, user["id"], display_name=name, required=True)
+        user_preferences.ensure_user_preferences(DB_PATH, user["id"])
+        _capture_posthog_event("user_signed_up")
+        _issue_user_session(request, response, user)
+        return {"user": user, "onboarding_required": True}
+
+
+@app.post("/api/auth/password-reset/request", status_code=202)
+def auth_password_reset_request(payload: PasswordResetRequest, request: Request):
+    _validate_auth_origin(request)
+    if not auth.password_reset_email_configured():
+        raise HTTPException(
+            status_code=503,
+            detail="Password reset email is not configured. Contact the administrator.",
+        )
+    client_ip = request.client.host if request.client else "unknown"
+    if not auth.allow_password_reset_request(DB_PATH, payload.email, client_ip):
+        return {"message": "If the account exists, a reset link will be sent shortly."}
+    issued = auth.create_password_reset_token(DB_PATH, payload.email)
+    if issued is not None:
+        recipient, token = issued
+        expected = _expected_login_origin(request)
+        origin = f"{expected.scheme}://{expected.netloc}"
+        reset_url = f"{origin}/dashboard/#reset-password={token}"
+        try:
+            auth.send_password_reset_email(recipient, reset_url)
+        except Exception as exc:
+            auth.discard_password_reset_token(DB_PATH, token)
+            log.error("password reset email delivery failed error_type=%s", type(exc).__name__)
+            raise HTTPException(
+                status_code=503,
+                detail="The reset email could not be sent. Please try again later.",
+            ) from None
+    return {"message": "If the account exists, a reset link will be sent shortly."}
+
+
+@app.post("/api/auth/password-reset/confirm")
+def auth_password_reset_confirm(payload: PasswordResetConfirm, request: Request):
+    _validate_auth_origin(request)
+    if not auth.complete_password_reset(DB_PATH, payload.token, payload.password):
+        raise HTTPException(status_code=400, detail="This reset link is invalid or expired. Request a new one.")
+    return {"message": "Password updated. Sign in with your new password."}
 
 
 @app.get("/api/auth/google/status")
@@ -8401,17 +8813,32 @@ def google_auth_callback(
         identity = google_oauth.exchange_code_for_identity(code, code_verifier, config)
         if not google_oauth.validate_nonce(identity["claims"], expected_nonce):
             raise ValueError("Google identity nonce validation failed.")
+        with connect_sqlite(DB_PATH) as conn:
+            known_google_identity = conn.execute(
+                "SELECT 1 FROM google_oauth_identities WHERE subject=?", (identity["subject"],)
+            ).fetchone()
+            known_email = conn.execute(
+                "SELECT 1 FROM users WHERE email_normalized=?", (identity["email"].strip().lower(),)
+            ).fetchone()
+        is_new_member = known_google_identity is None and known_email is None
         user = auth.create_or_link_google_user(
             DB_PATH, identity["email"], identity["subject"]
         )
-        user_preferences.ensure_user_preferences(DB_PATH, user["id"])
+        with _posthog_user_context(user):
+            candidate_profile.ensure_profile(
+                DB_PATH, user["id"], display_name=str(identity["claims"].get("name") or ""),
+                required=is_new_member,
+            )
+            user_preferences.ensure_user_preferences(DB_PATH, user["id"])
+            _capture_posthog_event(
+                "user_logged_in", properties={"authentication_method": "google"}
+            )
+            response = finish_redirect("/dashboard/")
+            _issue_user_session(request, response, user)
+            return response
     except Exception as exc:
         log.warning("Google sign-in failed error_type=%s", type(exc).__name__)
         return finish_redirect(failure_url)
-
-    response = finish_redirect("/dashboard/")
-    _issue_user_session(request, response, user)
-    return response
 
 
 def _require_telegram_account_access(user: dict[str, Any]) -> int:
@@ -8720,16 +9147,28 @@ async def google_alerts_gmail_pubsub_push(
 
 
 @app.get("/api/auth/me")
-def auth_me(user: dict[str, Any] = Depends(get_current_user)):
+def auth_me(user: dict[str, Any] = Depends(require_authenticated)):
     return {"user": user}
+
+
+@app.get("/api/auth/clerk/config")
+def clerk_config():
+    key = clerk_auth.publishable_key()
+    return {
+        "enabled": bool(key),
+        "publishable_key": key,
+        "frontend_api": clerk_auth.frontend_api() if key else "",
+    }
 
 
 @app.post("/api/auth/logout")
 def auth_logout(
     request: Request,
     response: Response,
-    user: dict[str, Any] = Depends(get_current_user),
+    user: dict[str, Any] = Depends(require_authenticated),
 ):
+    if getattr(request.state, "auth_method", "") == "clerk":
+        return {"status": "logged_out"}
     session_token = request.cookies.get(SESSION_COOKIE_NAME, "")
     cookie_token = request.cookies.get(CSRF_COOKIE_NAME, "")
     header_token = request.headers.get(CSRF_HEADER_NAME, "")
@@ -8772,6 +9211,20 @@ def read_user_preferences(user: dict[str, Any] = Depends(require_authenticated))
     return {"preferences": preferences}
 
 
+def _parse_resume_with_taxonomy(filename: str, content: bytes) -> dict[str, Any]:
+    """Use enabled shared catalog labels while preserving parser behavior on DB errors."""
+    enabled_skills = profile_taxonomy.list_enabled_labels(DB_PATH, "skill")
+    enabled_roles = profile_taxonomy.list_enabled_labels(DB_PATH, "role")
+    result = resume_parser.parse_resume(
+        filename, content, extra_skills=enabled_skills, extra_roles=enabled_roles
+    )
+    skill_labels = {label.casefold() for label in enabled_skills}
+    role_labels = {label.casefold() for label in enabled_roles}
+    result["skills"] = [label for label in result.get("skills", []) if label.casefold() in skill_labels][:30]
+    result["target_roles"] = [label for label in result.get("target_roles", []) if label.casefold() in role_labels][:10]
+    return result
+
+
 @app.post("/api/preferences/resume")
 async def parse_user_resume(
     file: UploadFile = File(...),
@@ -8795,13 +9248,426 @@ async def parse_user_resume(
     try:
         # Read at most one byte beyond the hard limit, rather than trusting Content-Length.
         content = await file.read(resume_parser.MAX_RESUME_BYTES + 1)
-        result = resume_parser.parse_resume(filename, content)
+        result = await asyncio.to_thread(_parse_resume_with_taxonomy, filename, content)
     except resume_parser.ResumeParseError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     finally:
         await file.close()
     # Deliberately return only bounded suggestions. No file, path, raw text, or DB write.
     return result
+
+
+@app.post("/api/preferences/linkedin")
+async def parse_preferences_linkedin(
+    file: UploadFile = File(...),
+    user: dict[str, Any] = Depends(require_authenticated),
+):
+    """Return matching suggestions for review without storing the export."""
+    from v2 import linkedin_profile_parser
+
+    if user["role"] != "user":
+        await file.close()
+        raise HTTPException(status_code=403, detail="LinkedIn import is for member accounts.")
+    filename = file.filename or ""
+    if Path(filename).suffix.lower() != ".zip":
+        await file.close()
+        raise HTTPException(status_code=422, detail="Upload a LinkedIn export ZIP.")
+    try:
+        content = await file.read(linkedin_profile_parser.MAX_UPLOAD_BYTES + 1)
+        enabled_skills = profile_taxonomy.list_enabled_labels(DB_PATH, "skill")
+        enabled_roles = profile_taxonomy.list_enabled_labels(DB_PATH, "role")
+        result = await asyncio.to_thread(
+            linkedin_profile_parser.parse_linkedin_export, filename, content,
+            extra_skills=enabled_skills, extra_roles=enabled_roles,
+        )
+    except linkedin_profile_parser.LinkedInProfileParseError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    finally:
+        await file.close()
+    # The Preferences flow only applies matching fields, not identity or profile data.
+    suggestions = result.get("suggestions", {})
+    allowed_roles = {label.casefold() for label in enabled_roles}
+    allowed_skills = {label.casefold() for label in enabled_skills}
+    return {"suggestions": {
+        "target_roles": [item for item in suggestions.get("target_roles", []) if item.casefold() in allowed_roles],
+        "skills": [item for item in suggestions.get("skills", []) if item.casefold() in allowed_skills],
+    }}
+
+
+@app.get("/api/onboarding")
+def read_onboarding_state(user: dict[str, Any] = Depends(require_authenticated)):
+    if user["role"] == "admin":
+        return {"required": False, "complete": True, "profile": {}}
+    state = candidate_profile.onboarding_state(DB_PATH, int(user["id"]))
+    return state
+
+
+@app.get("/api/onboarding/phone-countries")
+def read_onboarding_phone_countries(user: dict[str, Any] = Depends(require_authenticated)):
+    """Return country calling-code metadata for the authenticated signup flow."""
+    del user
+    return phone_numbers.phone_country_options()
+
+
+@app.post("/api/onboarding/validate-phone")
+def validate_onboarding_phone(
+    payload: dict[str, Any],
+    user: dict[str, Any] = Depends(require_authenticated),
+):
+    """Validate a draft phone without storing or echoing the supplied number."""
+    del user
+    if set(payload) != {"region", "number"}:
+        raise HTTPException(status_code=422, detail="Provide a country region and phone number.")
+    region, number = payload.get("region"), payload.get("number")
+    if not isinstance(region, str) or not isinstance(number, str):
+        raise HTTPException(status_code=422, detail="Provide a country region and phone number.")
+    return phone_numbers.validate_phone_number(region, number)
+
+
+@app.post("/api/onboarding/skip")
+def skip_user_onboarding(user: dict[str, Any] = Depends(require_authenticated)):
+    if user["role"] != "user":
+        raise HTTPException(status_code=403, detail="Only member accounts can skip profile setup.")
+    candidate_profile.skip_onboarding(DB_PATH, int(user["id"]))
+    _capture_posthog_event("user_onboarding_skipped")
+    return candidate_profile.onboarding_state(DB_PATH, int(user["id"]))
+
+
+@app.post("/api/onboarding/resume")
+async def parse_onboarding_resume(
+    file: UploadFile = File(...),
+    user: dict[str, Any] = Depends(require_authenticated),
+):
+    if user["role"] != "user" or not candidate_profile.onboarding_state(DB_PATH, user["id"])["required"]:
+        raise HTTPException(status_code=409, detail="This account is not awaiting profile setup.")
+    filename = file.filename or "resume"
+    suffix = Path(filename).suffix.lower()
+    allowed_types = {
+        ".pdf": {"application/pdf", "application/octet-stream"},
+        ".docx": {
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/octet-stream",
+        },
+    }
+    if suffix not in allowed_types or (file.content_type and file.content_type.lower() not in allowed_types[suffix]):
+        await file.close()
+        raise HTTPException(status_code=422, detail="Upload a PDF or DOCX resume.")
+    try:
+        content = await file.read(resume_parser.MAX_RESUME_BYTES + 1)
+        result = await asyncio.to_thread(_parse_resume_with_taxonomy, filename, content)
+    except resume_parser.ResumeParseError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    finally:
+        await file.close()
+    candidate_profile.mark_resume_processed(DB_PATH, int(user["id"]))
+    return result
+
+
+@app.get("/api/profile-taxonomy/options")
+def read_profile_taxonomy_options(
+    kind: str,
+    q: str = "",
+    parent_id: str | None = None,
+    limit: int = 30,
+    user: dict[str, Any] = Depends(require_authenticated),
+):
+    del user
+    try:
+        return {"items": profile_taxonomy.list_options(DB_PATH, kind, q, parent_id, limit)}
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/api/profile-taxonomy/requests")
+def submit_profile_taxonomy_request(
+    payload: dict[str, Any],
+    user: dict[str, Any] = Depends(require_authenticated),
+):
+    if user.get("role") != "user":
+        raise HTTPException(status_code=403, detail="Only member accounts can submit catalog suggestions.")
+    kind, label = payload.get("kind"), payload.get("label")
+    if not isinstance(kind, str) or not isinstance(label, str):
+        raise HTTPException(status_code=422, detail="Provide a catalog kind and suggested value.")
+    try:
+        return {"request": profile_taxonomy.submit_request(DB_PATH, int(user["id"]), kind, label)}
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get("/api/admin/profile-taxonomy/requests", dependencies=[Depends(require_admin)])
+def read_profile_taxonomy_requests(status: str = "pending", limit: int = 100):
+    try:
+        return {"requests": profile_taxonomy.list_requests(DB_PATH, status, limit)}
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/api/admin/profile-taxonomy/requests/{request_id}/review", dependencies=[Depends(require_admin)])
+def review_profile_taxonomy_request(
+    request_id: str,
+    payload: dict[str, Any],
+    user: dict[str, Any] = Depends(require_admin),
+):
+    if set(payload) - {"action", "parent_id"} or payload.get("action") not in {"approve", "reject"}:
+        raise HTTPException(status_code=422, detail="Choose approve or reject, and optionally a location parent.")
+    parent_id = payload.get("parent_id")
+    if parent_id is not None and not isinstance(parent_id, str):
+        raise HTTPException(status_code=422, detail="parent_id must be a catalog item ID.")
+    try:
+        result = profile_taxonomy.review_request(
+            DB_PATH, request_id, int(user["id"]),
+            approve=payload["action"] == "approve", parent_id=parent_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not result:
+        raise HTTPException(status_code=404, detail="Catalog suggestion not found.")
+    return {"request": result}
+
+
+@app.get("/api/admin/profile-taxonomy/items", dependencies=[Depends(require_admin)])
+def read_admin_profile_taxonomy_items(
+    kind: str,
+    q: str = "",
+    parent_id: str | None = None,
+    limit: int = 50,
+):
+    try:
+        return {"items": profile_taxonomy.list_admin_items(DB_PATH, kind, q, parent_id, limit)}
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/api/admin/profile-taxonomy/items", dependencies=[Depends(require_admin)])
+def create_admin_profile_taxonomy_item(payload: dict[str, Any]):
+    if not isinstance(payload.get("kind"), str) or not isinstance(payload.get("label"), str):
+        raise HTTPException(status_code=422, detail="Provide a catalog kind and text label.")
+    if payload.get("parent_id") is not None and not isinstance(payload.get("parent_id"), str):
+        raise HTTPException(status_code=422, detail="parent_id must be a catalog item ID.")
+    try:
+        return {"item": profile_taxonomy.add_item(
+            DB_PATH, payload["kind"], payload["label"], payload.get("parent_id")
+        )}
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.patch("/api/admin/profile-taxonomy/items/{item_id}", dependencies=[Depends(require_admin)])
+def update_admin_profile_taxonomy_item(item_id: str, payload: dict[str, Any]):
+    if set(payload) - {"label", "enabled"} or not payload:
+        raise HTTPException(status_code=422, detail="Provide a label and/or enabled state.")
+    if "label" in payload and not isinstance(payload["label"], str):
+        raise HTTPException(status_code=422, detail="label must be text.")
+    if "enabled" in payload and not isinstance(payload["enabled"], bool):
+        raise HTTPException(status_code=422, detail="enabled must be true or false.")
+    try:
+        item = profile_taxonomy.update_item(
+            DB_PATH, item_id, label=payload.get("label"), enabled=payload.get("enabled")
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not item:
+        raise HTTPException(status_code=404, detail="Taxonomy item not found.")
+    return {"item": item}
+
+
+@app.post("/api/onboarding/linkedin")
+async def parse_onboarding_linkedin(
+    file: UploadFile = File(...),
+    user: dict[str, Any] = Depends(require_authenticated),
+):
+    if user["role"] != "user" or not candidate_profile.onboarding_state(DB_PATH, user["id"])["required"]:
+        raise HTTPException(status_code=409, detail="This account is not awaiting profile setup.")
+    from v2 import linkedin_profile_parser
+    filename = file.filename or "profile.csv"
+    suffix = Path(filename).suffix.lower()
+    if suffix != ".zip":
+        await file.close()
+        raise HTTPException(status_code=422, detail="Upload the full LinkedIn export ZIP.")
+    try:
+        content = await file.read(linkedin_profile_parser.MAX_UPLOAD_BYTES + 1)
+        enabled_skills = profile_taxonomy.list_enabled_labels(DB_PATH, "skill")
+        enabled_roles = profile_taxonomy.list_enabled_labels(DB_PATH, "role")
+        result = await asyncio.to_thread(
+            linkedin_profile_parser.parse_linkedin_export,
+            filename,
+            content,
+            extra_skills=enabled_skills,
+            extra_roles=enabled_roles,
+        )
+    except linkedin_profile_parser.LinkedInProfileParseError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    finally:
+        await file.close()
+    return result
+
+
+@app.post("/api/onboarding/complete")
+def complete_user_onboarding(
+    payload: dict[str, Any],
+    background_tasks: BackgroundTasks,
+    user: dict[str, Any] = Depends(require_authenticated),
+):
+    if user["role"] != "user" or not candidate_profile.onboarding_state(DB_PATH, user["id"])["required"]:
+        raise HTTPException(status_code=409, detail="This account is not awaiting profile setup.")
+    allowed = {
+        "name", "phone", "phone_region", "target_roles", "skills", "locations", "candidate_experience_years",
+        "work_modes", "work_mode_locations", "remote_only", "certifications", "education", "positions", "projects",
+        "linkedin_profile_imported", "resume_reviewed", "remote_worldwide",
+        "hybrid_includes_onsite_locations", "hybrid_excluded_onsite_locations",
+    }
+    if set(payload) - allowed:
+        raise HTTPException(status_code=422, detail="The profile contains unsupported fields.")
+    if payload.get("resume_reviewed") is not True:
+        raise HTTPException(status_code=422, detail="Review and confirm your resume details before continuing.")
+    if not candidate_profile.resume_is_recently_processed(DB_PATH, user["id"]):
+        raise HTTPException(status_code=422, detail="Upload and parse your resume before continuing.")
+    name = payload.get("name")
+    phone = payload.get("phone") or ""
+    phone_region = payload.get("phone_region", "")
+    roles = payload.get("target_roles")
+    skills = payload.get("skills", [])
+    locations = payload.get("locations", [])
+    mode_locations = payload.get("work_mode_locations")
+    modes = payload.get("work_modes")
+    remote_worldwide = payload.get("remote_worldwide")
+    if not isinstance(name, str) or not name.strip() or len(name.strip()) > 120:
+        raise HTTPException(status_code=422, detail="Enter your name.")
+    if not isinstance(phone, str) or len(phone) > 40:
+        raise HTTPException(status_code=422, detail="Phone must be at most 40 characters.")
+    if not isinstance(phone_region, str):
+        raise HTTPException(status_code=422, detail="Choose a valid country code.")
+    if phone.strip():
+        phone_result = phone_numbers.validate_phone_number(phone_region, phone)
+        if not phone_result["valid"]:
+            raise HTTPException(status_code=422, detail=phone_result["message"])
+        phone = str(phone_result["e164"] or "")
+    if not isinstance(roles, list) or not roles:
+        raise HTTPException(status_code=422, detail="Add at least one target role.")
+    if not isinstance(modes, list) or not modes or set(modes) - {"Remote", "Hybrid", "On-site"}:
+        raise HTTPException(status_code=422, detail="Choose one or more valid work modes.")
+    if not isinstance(remote_worldwide, bool):
+        raise HTTPException(status_code=422, detail="remote_worldwide must be true or false.")
+    if remote_worldwide and "Remote" not in modes:
+        raise HTTPException(status_code=422, detail="Worldwide Remote requires Remote as a selected work mode.")
+    remote_only = modes == ["Remote"]
+    if not isinstance(locations, list):
+        raise HTTPException(status_code=422, detail="locations must be a list of selected locations.")
+    has_explicit_mode_locations = mode_locations is not None
+    if mode_locations is not None:
+        if not isinstance(mode_locations, dict):
+            raise HTTPException(status_code=422, detail="Choose a location scope for each selected work mode.")
+        canonical_mode_locations: dict[str, list[str]] = {"Remote": [], "Hybrid": [], "On-site": []}
+        for raw_mode, values in mode_locations.items():
+            canonical_mode = {
+                "remote": "Remote", "hybrid": "Hybrid", "onsite": "On-site", "on-site": "On-site",
+            }.get(str(raw_mode).strip().casefold())
+            if canonical_mode is None or not isinstance(values, list) or len(values) > 100:
+                raise HTTPException(status_code=422, detail="Work-mode locations contain an invalid mode or list.")
+            if any(not isinstance(value, str) or not value.strip() or len(value.strip()) > 120 for value in values):
+                raise HTTPException(status_code=422, detail=f"Choose valid locations for {canonical_mode} jobs.")
+            cleaned = list(dict.fromkeys(value.strip() for value in values))
+            if any(value.casefold() == "anywhere in the world" for value in cleaned):
+                if len(cleaned) != 1:
+                    raise HTTPException(status_code=422, detail=f"Choose either Anywhere in the World or specific {canonical_mode} locations.")
+                cleaned = ["Anywhere in the World"]
+            canonical_mode_locations[canonical_mode] = cleaned
+        for mode in modes:
+            if not canonical_mode_locations[mode]:
+                raise HTTPException(status_code=422, detail=f"Choose locations or Anywhere in the World for {mode} jobs.")
+        mode_locations = canonical_mode_locations
+        remote_worldwide = "Remote" in modes and mode_locations["Remote"] == ["Anywhere in the World"]
+        locations = list(dict.fromkeys(
+            location
+            for mode in modes
+            for location in mode_locations[mode]
+            if location.casefold() != "anywhere in the world"
+        ))
+    if not has_explicit_mode_locations and any(mode != "Remote" for mode in modes) and not locations:
+        raise HTTPException(status_code=422, detail="Choose a location or Anywhere in the World for Hybrid or On-site work.")
+    hybrid_includes_onsite = payload.get("hybrid_includes_onsite_locations", False)
+    hybrid_excluded_onsite = payload.get("hybrid_excluded_onsite_locations", [])
+    if not isinstance(hybrid_includes_onsite, bool):
+        raise HTTPException(status_code=422, detail="hybrid_includes_onsite_locations must be true or false.")
+    if not isinstance(hybrid_excluded_onsite, list) or len(hybrid_excluded_onsite) > 100 or any(
+        not isinstance(value, str) or not value.strip() or len(value.strip()) > 120 for value in hybrid_excluded_onsite
+    ):
+        raise HTTPException(status_code=422, detail="Choose valid locations excluded from Hybrid.")
+    if hybrid_includes_onsite:
+        if not {"On-site", "Hybrid"}.issubset(modes):
+            raise HTTPException(status_code=422, detail="Including On-site locations in Hybrid requires both work modes.")
+        effective_mode_locations = mode_locations or {mode: locations for mode in modes}
+        onsite_values = {value.casefold() for value in effective_mode_locations.get("On-site", [])}
+        hybrid_values = {value.casefold() for value in effective_mode_locations.get("Hybrid", [])}
+        if not onsite_values.intersection(hybrid_values) and not (
+            onsite_values and "anywhere in the world" in hybrid_values
+        ):
+            raise HTTPException(status_code=422, detail="Keep at least one On-site location selected in Hybrid or turn off location sharing.")
+        excluded_values = {value.strip().casefold() for value in hybrid_excluded_onsite}
+        if not excluded_values.issubset(onsite_values) or excluded_values.intersection(hybrid_values):
+            raise HTTPException(status_code=422, detail="Hybrid exclusions must be On-site locations removed from Hybrid.")
+    else:
+        hybrid_excluded_onsite = []
+    if not isinstance(payload.get("remote_only"), bool) or payload["remote_only"] != remote_only:
+        raise HTTPException(status_code=422, detail="Remote-only must match the selected work modes.")
+    experience = payload.get("candidate_experience_years")
+    if isinstance(experience, str) and not experience.strip():
+        raise HTTPException(status_code=422, detail="Enter your total experience in years, or enter 0 if you have none.")
+    if experience is None:
+        raise HTTPException(status_code=422, detail="Enter your total experience in years, or enter 0 if you have none.")
+    if experience is not None:
+        if isinstance(experience, bool):
+            raise HTTPException(status_code=422, detail="Enter your experience in years.")
+        try:
+            experience = float(experience)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="Enter your experience in years.") from None
+        if not 0 <= experience <= 70:
+            raise HTTPException(status_code=422, detail="Experience must be between 0 and 70 years.")
+    for field, value in (("target_roles", roles), ("skills", skills), ("locations", locations)):
+        if not isinstance(value, list) or len(value) > 100 or any(not isinstance(item, str) or not item.strip() or len(item.strip()) > 120 for item in value):
+            raise HTTPException(status_code=422, detail=f"{field} must be a list of at most 100 short text values.")
+    profile_fields = ("certifications",)
+    profile_data: dict[str, Any] = {"linkedin_profile_imported": bool(payload.get("linkedin_profile_imported", False))}
+    for field in profile_fields:
+        value = payload.get(field, [])
+        if not isinstance(value, list) or len(value) > 100:
+            raise HTTPException(status_code=422, detail=f"{field} must be a list of at most 100 items.")
+        profile_data[field] = value
+    try:
+        encoded_profile = json.dumps(profile_data, ensure_ascii=False)
+        if len(encoded_profile.encode("utf-8")) > 64_000:
+            raise ValueError("Profile details exceed the supported size.")
+        saved_preferences = user_preferences.save_user_preferences(
+            DB_PATH, int(user["id"]), {
+                "target_roles": roles,
+                "skills": skills,
+                "locations": locations,
+                **({"work_mode_locations": mode_locations} if mode_locations is not None else {}),
+                "candidate_experience_years": experience,
+                "remote_only": remote_only,
+                "remote_worldwide": remote_worldwide,
+                "work_modes": modes,
+                "hybrid_includes_onsite_locations": hybrid_includes_onsite,
+                "hybrid_excluded_onsite_locations": hybrid_excluded_onsite,
+            },
+        )
+        candidate_profile.complete_onboarding(
+            DB_PATH, int(user["id"]), display_name=name.strip(), phone=phone.strip(), profile=profile_data,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    background_tasks.add_task(refresh_user_job_evaluations, int(user["id"]), saved_preferences)
+    _capture_posthog_event(
+        "user_onboarding_completed",
+        properties={
+            "work_mode_count": len(modes),
+            "target_role_count": len(roles),
+            "skills_count": len(skills),
+            "linkedin_profile_imported": bool(payload.get("linkedin_profile_imported", False)),
+        },
+    )
+    return {"complete": True, "preferences": saved_preferences}
 
 
 @app.get("/api/notifications/settings")
@@ -8823,6 +9689,9 @@ def update_user_notification_settings(payload: dict[str, Any], user: dict[str, A
         settings = user_notifications.set_enabled(DB_PATH, user_id, payload["enabled"])
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    _capture_posthog_event(
+        "notification_settings_updated", properties={"enabled": payload["enabled"]}
+    )
     return {"settings": settings}
 
 
@@ -8854,6 +9723,7 @@ def create_telegram_link(user: dict[str, Any] = Depends(require_authenticated)):
     if not configured:
         raise HTTPException(status_code=503, detail="Telegram linking is not configured yet.")
     token, expires_at = telegram_linking.create_link_token(DB_PATH, user_id)
+    _capture_posthog_event("telegram_link_requested")
     return {"url": f"https://t.me/{username}?start={token}", "expires_in_seconds": telegram_linking.TOKEN_TTL_SECONDS,
             "expires_at": expires_at}
 
@@ -8940,6 +9810,7 @@ def update_user_preferences(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     background_tasks.add_task(refresh_user_job_evaluations, user["id"], saved)
+    _capture_posthog_event("user_preferences_updated")
     return {"preferences": saved}
 
 
@@ -9960,7 +10831,68 @@ def get_workday_inventory_status():
 @app.get("/api/discovery/scheduler/status", dependencies=[Depends(require_admin)])
 def board_scheduler_status():
     """Expose persistent per-board due times and shared host budgets to admins."""
-    return board_scheduler.status(str(DB_PATH))
+    config = get_config()
+    snapshot = board_scheduler.status(str(DB_PATH))
+    by_key = {(row["source"], row["board_key"]): row for row in snapshot["boards"]}
+    source_enabled = config["source_enabled"]
+    boards = []
+    for board in board_scheduler.configured_boards(config, include_paused=True):
+        source, key = board["source"], board["board_key"]
+        boards.append({
+            **by_key.get((source, key), {}),
+            "source": source,
+            "board_key": key,
+            "company_name": board["company_name"],
+            "enabled": board["enabled"],
+            "is_active": bool(source_enabled.get(source) and board["enabled"]),
+            "poll_interval_seconds": board["poll_interval_seconds"],
+            "poll_override_seconds": config["poll_seconds"].get(f"{source}/{key}"),
+        })
+    return {**snapshot, "configured_boards": boards, "source_enabled": source_enabled}
+
+
+@app.patch("/api/discovery/scheduler/settings", dependencies=[Depends(require_admin)])
+def update_scheduler_settings(payload: dict[str, Any]):
+    source = payload.get("source")
+    key = payload.get("board_key")
+    has_enabled = "enabled" in payload
+    has_interval = "poll_seconds" in payload
+    enabled = payload.get("enabled")
+    interval = payload.get("poll_seconds")
+    if not isinstance(source, str) or source not in COLLECTORS:
+        raise HTTPException(status_code=422, detail="Unknown source.")
+    if has_enabled and type(enabled) is not bool:
+        raise HTTPException(status_code=422, detail="Enabled must be a boolean.")
+    if key is None and (not has_enabled or has_interval):
+        raise HTTPException(status_code=422, detail="A platform change requires an enabled setting.")
+    if key is not None and (not isinstance(key, str) or not key or not (has_enabled or has_interval)):
+        raise HTTPException(status_code=422, detail="A board change requires a board key and a setting.")
+    if interval is not None and (type(interval) is not int or not 60 <= interval <= 86400):
+        raise HTTPException(status_code=422, detail="Board poll interval must be 60–86400 seconds or null.")
+
+    with config_lock:
+        config = get_config()
+        if key is None:
+            config["source_enabled"][source] = enabled
+        else:
+            known = board_scheduler.configured_boards(config, include_paused=True)
+            if not any(board["source"] == source and board["board_key"] == key for board in known):
+                raise HTTPException(status_code=404, detail="Configured board was not found.")
+            qualified = f"{source}/{key}"
+            if has_enabled:
+                paused = set(config.get("paused_boards", []))
+                if enabled:
+                    paused.discard(qualified)
+                else:
+                    paused.add(qualified)
+                config["paused_boards"] = sorted(paused)
+            if has_interval:
+                if interval is None:
+                    config["poll_seconds"].pop(qualified, None)
+                else:
+                    config["poll_seconds"][qualified] = interval
+        save_config(config)
+    return board_scheduler_status()
 
 
 @app.get("/api/discovery/boards", dependencies=[Depends(require_admin)])
@@ -9983,6 +10915,74 @@ def list_discovered_boards(status: str | None = None, limit: int = 250):
         conn.row_factory = sqlite3.Row
         rows = conn.execute(query, values).fetchall()
     return {"boards": [dict(row) for row in rows]}
+
+
+@app.post("/api/discovery/boards/add-url", dependencies=[Depends(require_admin)])
+def add_employer_board_url(payload: dict[str, Any]):
+    """Register, verify and enable a supported public employer board from one URL."""
+    raw_url = payload.get("url")
+    if not isinstance(raw_url, str) or not raw_url.strip() or len(raw_url) > 2048:
+        raise HTTPException(status_code=422, detail="Paste one public HTTPS careers URL.")
+    try:
+        parsed = urlsplit(raw_url.strip())
+        clean_url = parsed._replace(query="", fragment="").geturl()
+        detected = board_discovery.detect_ats_board(raw_url.strip())
+        if not detected and not ({"domain", "country"} & set(parse_qs(parsed.query))):
+            detected = board_discovery.detect_ats_board(clean_url)
+        if not detected or not detected.get("collector_available"):
+            raise ValueError("This career URL is not a supported employer board yet.")
+        provider = str(detected["provider"])
+        if provider in public_job_boards.LABELS:
+            board_url = str(detected["board_url"])
+        else:
+            board_url = _normalise_global_ats_candidate_url(clean_url)["board_url"]
+        board_url = board_discovery._public_https_url(board_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    key = str(detected["board_key"])
+    label = key.split(":", 1)[0].split(".", 1)[0]
+    company = re.sub(r"(?<=[a-z])(?=[A-Z])|[-_]", " ", label).strip().title() or provider.title()
+    if provider == "eightfold" and key == "paypal.eightfold.ai":
+        company = "PayPal"
+    timestamp = iso(now())
+    with DB_LOCK, connect_sqlite(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        existing = conn.execute(
+            """SELECT b.id,b.review_status,c.company_name FROM ats_board_registry b
+               JOIN employer_companies c ON c.id=b.company_id
+               WHERE b.provider=? AND lower(b.board_key)=lower(?) ORDER BY b.id LIMIT 1""",
+            (provider, key),
+        ).fetchone()
+        if existing:
+            board_id = int(existing["id"])
+            company = str(existing["company_name"])
+            if existing["review_status"] == "active":
+                return {"board_id": board_id, "company_name": company, "provider": provider,
+                        "board_url": board_url, "review_status": "active"}
+        else:
+            domain = f"manual-board:{provider}:{key.lower()}"
+            conn.execute(
+                """INSERT INTO employer_companies(
+                       company_name,domain,website_url,careers_url,country,discovery_status,
+                       pages_checked,last_discovered_at,error_count,created_at,updated_at
+                   ) VALUES(?,?,?,?,NULL,'boards_found',0,?,0,?,?)""",
+                (company, domain, board_url, board_url, timestamp, timestamp, timestamp),
+            )
+            company_id = conn.execute("SELECT id FROM employer_companies WHERE domain=?", (domain,)).fetchone()[0]
+            cursor = conn.execute(
+                """INSERT INTO ats_board_registry(
+                       company_id,provider,board_key,board_url,discovered_from,confidence,
+                       collector_source,collector_available,review_status,last_seen_at,created_at,updated_at
+                   ) VALUES(?,?,?,?,?,'high',?,1,'discovered',?,?,?)""",
+                (company_id, provider, key, board_url, clean_url,
+                 detected["collector_source"], timestamp, timestamp, timestamp),
+            )
+            board_id = int(cursor.lastrowid)
+        conn.commit()
+    verify_discovered_board(board_id)
+    activated = activate_discovered_board(board_id)
+    return {"board_id": board_id, "company_name": company, "provider": provider,
+            "board_url": board_url, "review_status": activated["review_status"]}
 
 
 @app.post("/api/discovery/boards/{board_id}/verify", dependencies=[Depends(require_admin)])
@@ -10761,6 +11761,8 @@ def create_user_application(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     response.status_code = 201 if created else 200
+    if created:
+        _capture_posthog_event("application_created")
     return {"application": application, "created": created}
 
 
@@ -10783,6 +11785,10 @@ def update_user_application(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if application is None:
         raise HTTPException(status_code=404, detail="Application record not found.")
+    if "status" in fields:
+        _capture_posthog_event(
+            "application_status_updated", properties={"status": application["status"]}
+        )
     return {"application": application}
 
 
@@ -10793,6 +11799,7 @@ def delete_user_application(
 ):
     if not user_applications.delete(DB_PATH, user["id"], application_id):
         raise HTTPException(status_code=404, detail="Application record not found.")
+    _capture_posthog_event("application_removed")
     return Response(status_code=204)
 
 
@@ -10812,6 +11819,146 @@ def get_hiring_posts():
     return {"posts": hiring_posts.recent(DB_PATH)}
 
 
+_WORK_MODE_LABEL = r"(fully[ -]remote|remote|hybrid|on[ -]?site|work from home|wfh)"
+_WORK_MODE_LINE = re.compile(
+    rf"^\s*[*#\- ]*(?:work\s+(?:arrangement|mode|model|location)|workplace(?:\s+type)?|location)"
+    rf"\s*\**\s*:\s*\**\s*{_WORK_MODE_LABEL}\b",
+    re.I | re.M,
+)
+_WORK_MODE_SENTENCE = re.compile(rf"\bthis (?:position|role|job) is (?:a )?{_WORK_MODE_LABEL}\b", re.I)
+_WORK_MODE_CARD = re.compile(rf"\b{_WORK_MODE_LABEL}\b", re.I)
+
+
+def _feed_location(description: str, card: str) -> str:
+    resolved = resolve_work_location(description or "", card or "")[0]
+    return " / ".join(
+        label for value in split_location_values(resolved)
+        if (label := location_option_label(value)) and valid_location_option(label)
+    )
+
+
+def _feed_location_matches(description: str, card: str, selected: str) -> int:
+    locations = split_location_values(_feed_location(description or "", card or ""))
+    return int(any(location_matches_filter(location, selected or "") for location in locations))
+
+
+def _feed_work_mode(description: str, details: dict | str | None, location: str) -> str:
+    description = description or ""
+    stated = _WORK_MODE_LINE.search(description) or _WORK_MODE_SENTENCE.search(description)
+    if not isinstance(details, dict):
+        details = _job_source_details({"source_details_json": details})
+    workplace = str(details.get("workplace_type") or "").casefold().replace("_", " ")
+    card = _WORK_MODE_CARD.fullmatch(workplace.strip()) or _WORK_MODE_CARD.search(location or "")
+    mode = stated or card
+    if mode:
+        label = mode[1].casefold().replace("-", "").replace(" ", "")
+        return label if label in {"hybrid", "onsite"} else "remote"
+    return "remote" if details.get("telecommuting") is True else ""
+
+
+_JOB_ROLE_CATEGORIES = (
+    "Backend", "Frontend", "Full Stack", "Mobile", "Engineering", "Data & AI", "DevOps & SRE", "QA & Testing", "Security",
+    "Product", "Design", "Sales", "Marketing", "Customer Success",
+    "Business & Finance", "Operations", "HR & Recruiting", "Support",
+    "Research", "Other",
+)
+
+
+def _supported_feed_role_categories() -> list[str]:
+    labels = profile_taxonomy.list_enabled_labels(DB_PATH, "role", limit=500)
+    return labels or list(_JOB_ROLE_CATEGORIES)
+
+
+def _validated_feed_role_category(value: str, categories: list[str]) -> str:
+    normalized = str(value or "").strip().casefold()
+    if not normalized:
+        return ""
+    by_normalized_label = {label.casefold(): label for label in categories}
+    if normalized not in by_normalized_label:
+        raise HTTPException(status_code=422, detail="role_category is not a supported job category.")
+    return by_normalized_label[normalized]
+
+
+def _validated_feed_role_categories(value: str, categories: list[str]) -> list[str]:
+    selected = []
+    for part in str(value or "").split("||"):
+        category = _validated_feed_role_category(part, categories)
+        if category and category not in selected:
+            selected.append(category)
+    return selected
+
+
+def _add_feed_role_category_filter(conditions: list[str], params: dict, selected: list[str]) -> None:
+    if selected:
+        placeholders = []
+        for index, category in enumerate(selected):
+            key = f"role_category_{index}"
+            params[key] = category
+            placeholders.append(f":{key}")
+        conditions.append(f"feed_role_category(j.title) IN ({', '.join(placeholders)})")
+
+
+def _feed_role_category(title: str, categories: list[str] | None = None) -> str:
+    value = re.sub(r"[^a-z0-9+#./ -]+", " ", str(title or "").casefold())
+    category_labels = categories or list(_JOB_ROLE_CATEGORIES)
+    builtins = {label.casefold() for label in _JOB_ROLE_CATEGORIES}
+    custom_labels = sorted(
+        (label for label in category_labels if label.casefold() not in builtins and label.casefold() != "other"),
+        key=lambda label: len(label), reverse=True,
+    )
+    for label in custom_labels:
+        phrase = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9+#./ -]+", " ", label.casefold())).strip()
+        if not phrase:
+            continue
+        pattern = r"(?<![\w])" + re.escape(phrase).replace(r"\ ", r"\s+") + r"(?![\w])"
+        if re.search(pattern, value):
+            return label
+    rules = (
+        ("Full Stack", r"\b(full.?stack|fullstack)\b"),
+        ("Backend", r"\b(back.?end|server.?side)\b"),
+        ("Frontend", r"\b(front.?end|front.?end|ui engineer|web ui)\b"),
+        ("Mobile", r"\b(mobile|android|ios)\b"),
+        ("DevOps & SRE", r"\b(devops|sre|site reliability|platform|cloud|infrastructure|build engineer)\b"),
+        ("QA & Testing", r"\b(qa|quality assurance|test engineer|testing|automation test)\b"),
+        ("Data & AI", r"\b(data|machine learning|\bml\b|\bai\b|analytics|bi engineer|data scientist)\b"),
+        ("Security", r"\b(security|cybersecurity|infosec)\b"),
+        ("Product", r"\b(product manager|product owner|product management)\b"),
+        ("Design", r"\b(design|ux|ui/ux|user experience)\b"),
+        ("Sales", r"\b(sales|account executive|business development|presales|pre sales)\b"),
+        ("Marketing", r"\b(marketing|communications|growth marketing)\b"),
+        ("Customer Success", r"\b(customer success|customer experience|client success)\b"),
+        ("Business & Finance", r"\b(finance|accounting|business analyst|financial|risk analyst)\b"),
+        ("HR & Recruiting", r"\b(recruit|talent acquisition|human resources|\bhr\b)\b"),
+        ("Operations", r"\b(operations|program manager|project manager|supply chain)\b"),
+        ("Support", r"\b(support|help desk|service desk|technical assistance)\b"),
+        ("Research", r"\b(research|scientist)\b"),
+        ("Engineering", r"\b(engineer|developer|programmer|software|backend|back-end|frontend|front-end|full.?stack|mobile|web)\b"),
+    )
+    for category, pattern in rules:
+        if re.search(pattern, value):
+            return category
+    return "Other" if value.strip() else "Other"
+
+
+_EXPERIENCE_BANDS = {"entry", "junior", "mid", "senior", "unknown"}
+
+
+def _experience_band_condition(band: str) -> str:
+    # Feed bands classify by the stated minimum experience requirement. Their
+    # upper bounds are exclusive, so a 1+ year role belongs to Junior rather
+    # than Entry, and a 3+ year role belongs to Mid rather than Junior.
+    minimum = "COALESCE(j.experience_min_years, j.experience_max_years)"
+    if band == "unknown":
+        return "j.experience_min_years IS NULL AND j.experience_max_years IS NULL"
+    if band == "entry":
+        return f"{minimum} >= 0 AND {minimum} < 1"
+    if band == "junior":
+        return f"{minimum} >= 1 AND {minimum} < 3"
+    if band == "mid":
+        return f"{minimum} >= 3 AND {minimum} < 6"
+    return f"{minimum} >= 6"
+
+
 @app.get("/api/jobs")
 def jobs(
     minutes: int = 60,
@@ -10824,6 +11971,8 @@ def jobs(
     per_page: int | None = None,
     status: str | None = None,
     source: str = "",
+    role_category: str = "",
+    experience_band: str = "",
     min_score: int = 0,
     max_age_hours: int | None = None,
     sort: str = "newest",
@@ -10831,6 +11980,8 @@ def jobs(
     sort_order: str | None = None,
     alertable_only: bool = False,
     remote_only: bool = False,
+    location: str = "",
+    work_mode: str = "",
     user: dict[str, Any] = Depends(require_authenticated),
 ):
     preferences = user_preferences.get_user_preferences(DB_PATH, user["id"])
@@ -10849,18 +12000,34 @@ def jobs(
 
     query = (search or q or "").strip()[:200]
     source_filter = (source or "").strip().casefold()[:64]
+    role_category = str(role_category or "").strip()
+    role_categories = _supported_feed_role_categories()
+    selected_role_categories = _validated_feed_role_categories(role_category, role_categories)
+    experience_band = str(experience_band or "").strip().casefold()
+    if experience_band and experience_band not in _EXPERIENCE_BANDS:
+        raise HTTPException(status_code=422, detail="experience_band must be entry, junior, mid, senior, or unknown.")
+    location_filters = [
+        value.strip()[:100]
+        for value in str(location or "").split("||")
+        if value.strip()
+    ]
+    work_modes = [
+        value.strip().casefold()
+        for value in str(work_mode or "").split("||")
+        if value.strip()
+    ]
+    invalid_modes = set(work_modes) - {"remote", "hybrid", "onsite"}
+    if invalid_modes:
+        raise HTTPException(status_code=422, detail="work_mode must be remote, hybrid, or onsite.")
+    if remote_only and not work_modes:
+        work_modes = ["remote"]
     min_score = max(0, min(int(min_score), 100))
     max_age_hours = None if max_age_hours is None else max(1, min(int(max_age_hours), 72))
-    status = (status or ("all" if is_admin or browsing_without_preferences else "matched")).strip().casefold()
-    if browsing_without_preferences:
-        # An empty preference set has no evaluations to match against. This
-        # also protects users with a cached dashboard bundle that still sends
-        # status=matched.
-        status = "all"
+    status = (status or "all").strip().casefold()
     if status not in {"matched", "all", "unmatched"}:
         raise HTTPException(status_code=422, detail="status must be matched, all, or unmatched.")
-    if not is_admin and status != "matched" and not browsing_without_preferences:
-        raise HTTPException(status_code=403, detail="Users can only view their matched opportunities.")
+    if not is_admin and status == "unmatched":
+        raise HTTPException(status_code=403, detail="Users can view all jobs or their matched jobs.")
     legacy_sort = sort if sort in {"newest", "match", "company"} else "newest"
     sort_by = sort_by or {
         "newest": "created_at", "match": "match_score", "company": "company"
@@ -10916,6 +12083,9 @@ def jobs(
     if source_filter:
         params["source"] = source_filter
         conditions.append("LOWER(j.source)=:source")
+    _add_feed_role_category_filter(conditions, params, selected_role_categories)
+    if experience_band:
+        conditions.append(_experience_band_condition(experience_band))
     if min_score:
         params["min_score"] = min_score
         conditions.append(f"{score_sql} >= :min_score")
@@ -10926,14 +12096,31 @@ def jobs(
         conditions.append("julianday(COALESCE(j.source_posted_at, j.discovered_at)) >= julianday(:age_cutoff)")
     if alertable_only:
         conditions.append(f"{alertable_sql}=1")
-    if remote_only:
-        conditions.append("LOWER(COALESCE(j.location, '') || ' ' || COALESCE(j.description, '')) LIKE '%remote%'")
+    if location_filters:
+        location_conditions = []
+        for index, value in enumerate(location_filters):
+            param_name = f"location_pattern_{index}"
+            params[param_name] = value
+            location_conditions.append(
+                f"feed_location_matches(j.description, j.location, :{param_name})=1"
+            )
+        conditions.append("(" + " OR ".join(location_conditions) + ")")
+    if work_modes:
+        mode_params = []
+        for index, mode in enumerate(work_modes):
+            param_name = f"work_mode_{index}"
+            params[param_name] = mode
+            mode_params.append(f":{param_name}")
+        conditions.append(
+            "feed_work_mode(j.description, j.source_details_json, j.location) IN ("
+            + ", ".join(mode_params) + ")"
+        )
 
     user_join = " LEFT JOIN user_job_evaluations e ON e.job_id=j.id AND e.user_id=:user_id"
     admin_join = " LEFT JOIN job_evaluations ge ON ge.job_id=j.id"
     evaluation_filters = bool(query or min_score or alertable_only)
     needs_user_join = evaluation_filters or (not is_admin and status == "matched")
-    needs_admin_join = bool(query or (is_admin and (evaluation_filters or status != "all")))
+    needs_admin_join = bool(query or (is_admin and (evaluation_filters or status == "matched")))
     where_sql = " WHERE " + " AND ".join(conditions)
     count_from = " FROM jobs j"
     if needs_user_join:
@@ -10960,6 +12147,18 @@ def jobs(
 
     with connect_sqlite(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
+        if location_filters:
+            conn.create_function(
+                "feed_location_matches", 3, _feed_location_matches,
+                deterministic=True,
+            )
+        if work_modes:
+            conn.create_function("feed_work_mode", 3, _feed_work_mode, deterministic=True)
+        conn.create_function(
+            "feed_role_category", 1,
+            lambda title: _feed_role_category(title, role_categories),
+            deterministic=True,
+        )
         # Keep the count, page IDs and details on the same snapshot while ingestion writes.
         conn.execute("BEGIN")
         total = int(conn.execute(
@@ -10996,6 +12195,11 @@ def jobs(
                     e.experience_max_years AS evaluation_experience_max_years,
                     e.alertable AS evaluation_alertable,
                     e.alertability_reasons_json AS evaluation_alertability_reasons_json,
+                    ge.match AS admin_evaluation_match,
+                    ge.score AS admin_evaluation_score,
+                    ge.reasons_json AS admin_evaluation_reasons_json,
+                    ge.experience_min_years AS admin_evaluation_experience_min_years,
+                    ge.experience_max_years AS admin_evaluation_experience_max_years,
                     ge.alertable AS admin_evaluation_alertable,
                     ge.alertability_reasons_json AS admin_evaluation_alertability_reasons_json,
                     nl.status AS notification_status,
@@ -11028,12 +12232,33 @@ def jobs(
         item = dict(rows[job_id])
         _serialize_job_description(item)
         item.pop("source_details_json", None)
-        item["likely_match"] = bool(item.pop("evaluation_match", 0) or 0)
-        score = item.pop("evaluation_score", None)
+        use_admin_evaluation = user["role"] == "admin" and item.get("source_owner_user_id") is None
+        if use_admin_evaluation:
+            match_value = item.pop("admin_evaluation_match", 0)
+            score = item.pop("admin_evaluation_score", None)
+            reasons_json = item.pop("admin_evaluation_reasons_json", None)
+            exp_min = item.pop("admin_evaluation_experience_min_years", None)
+            exp_max = item.pop("admin_evaluation_experience_max_years", None)
+            for field in (
+                "evaluation_match", "evaluation_score", "evaluation_reasons_json",
+                "evaluation_experience_min_years", "evaluation_experience_max_years",
+            ):
+                item.pop(field, None)
+        else:
+            match_value = item.pop("evaluation_match", 0)
+            score = item.pop("evaluation_score", None)
+            reasons_json = item.pop("evaluation_reasons_json", None)
+            exp_min = item.pop("evaluation_experience_min_years", None)
+            exp_max = item.pop("evaluation_experience_max_years", None)
+            for field in (
+                "admin_evaluation_match", "admin_evaluation_score", "admin_evaluation_reasons_json",
+                "admin_evaluation_experience_min_years", "admin_evaluation_experience_max_years",
+            ):
+                item.pop(field, None)
+        item["likely_match"] = bool(match_value or 0)
+        item["role_category"] = _feed_role_category(item.get("title"), role_categories)
         item["match_score"] = int(score or 0)
-        item["match_reasons"] = parse_json_list(item.pop("evaluation_reasons_json", None))
-        exp_min = item.pop("evaluation_experience_min_years", None)
-        exp_max = item.pop("evaluation_experience_max_years", None)
+        item["match_reasons"] = parse_json_list(reasons_json)
         if item["source"] != "instahyre":
             item["experience_min_years"] = exp_min if exp_min is not None else item.get("experience_min_years")
             item["experience_max_years"] = exp_max if exp_max is not None else item.get("experience_max_years")
@@ -11075,6 +12300,149 @@ def jobs(
         "has_next": offset + len(result) < total,
     }
     return {"jobs": result, "pagination": pagination}
+
+
+@app.get("/api/job-locations")
+def job_locations(
+    minutes: int = 60,
+    today_only: bool = False,
+    all_time: bool = False,
+    q: str = "",
+    search: str = "",
+    status: str | None = None,
+    source: str = "",
+    role_category: str = "",
+    experience_band: str = "",
+    min_score: int = 0,
+    max_age_hours: int | None = None,
+    alertable_only: bool = False,
+    remote_only: bool = False,
+    work_mode: str = "",
+    user: dict[str, Any] = Depends(require_authenticated),
+):
+    """Return locations with jobs under the feed's current non-location filters."""
+    preferences = user_preferences.get_user_preferences(DB_PATH, user["id"])
+    browsing_without_preferences = not preferences["onboarding_complete"]
+    is_admin = user["role"] == "admin"
+    status = (status or "all").strip().casefold()
+    if status not in {"matched", "all", "unmatched"}:
+        raise HTTPException(status_code=422, detail="status must be matched, all, or unmatched.")
+    if not is_admin and status == "unmatched":
+        raise HTTPException(status_code=403, detail="Users can view all jobs or their matched jobs.")
+    if not browsing_without_preferences:
+        with connect_sqlite(DB_PATH) as conn:
+            initialized = conn.execute(
+                "SELECT 1 FROM user_job_evaluations WHERE user_id=? LIMIT 1", (user["id"],)
+            ).fetchone()
+        if initialized is None:
+            ensure_user_job_evaluations_initialized(user["id"], preferences)
+
+    query = (search or q or "").strip()[:200]
+    source_filter = (source or "").strip().casefold()[:64]
+    role_category = str(role_category or "").strip()
+    role_categories = _supported_feed_role_categories()
+    selected_role_categories = _validated_feed_role_categories(role_category, role_categories)
+    experience_band = str(experience_band or "").strip().casefold()
+    if experience_band and experience_band not in _EXPERIENCE_BANDS:
+        raise HTTPException(status_code=422, detail="experience_band must be entry, junior, mid, senior, or unknown.")
+    work_modes = [value.strip().casefold() for value in str(work_mode or "").split("||") if value.strip()]
+    if set(work_modes) - {"remote", "hybrid", "onsite"}:
+        raise HTTPException(status_code=422, detail="work_mode must be remote, hybrid, or onsite.")
+    if remote_only and not work_modes:
+        work_modes = ["remote"]
+    min_score = max(0, min(int(min_score), 100))
+    max_age_hours = None if max_age_hours is None else max(1, min(int(max_age_hours), 72))
+    cutoff = iso(current_day_start_utc()) if today_only else (
+        "" if all_time else iso(now() - dt.timedelta(minutes=max(1, min(minutes, 10080))))
+    )
+    params = {"user_id": user["id"], "cutoff": cutoff}
+    conditions = [
+        "j.discovered_at >= :cutoff",
+        "(j.source_owner_user_id IS NULL OR j.source_owner_user_id=:user_id)",
+    ]
+    if status == "matched":
+        conditions.append("ge.match=1" if is_admin else "e.match=1")
+    elif status == "unmatched":
+        conditions.append("COALESCE(ge.match, 0)=0")
+    if query:
+        escaped_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        params["search_pattern"] = f"%{escaped_query.lower()}%"
+        conditions.append("""
+            LOWER(
+                COALESCE(j.company, '') || ' ' || COALESCE(j.title, '') || ' ' ||
+                COALESCE(j.location, '') || ' ' || COALESCE(j.source, '') || ' ' ||
+                COALESCE(j.source_job_id, '') || ' ' || COALESCE(j.description, '') || ' ' ||
+                COALESCE(j.source_details_json, '{}') || ' ' ||
+                COALESCE(e.reasons_json, '') || ' ' || COALESCE(ge.reasons_json, '')
+            ) LIKE :search_pattern ESCAPE '\\'
+        """)
+    if source_filter:
+        params["source"] = source_filter
+        conditions.append("LOWER(j.source)=:source")
+    _add_feed_role_category_filter(conditions, params, selected_role_categories)
+    if experience_band:
+        conditions.append(_experience_band_condition(experience_band))
+    score_sql = "COALESCE(e.score, 0)"
+    alertable_sql = "COALESCE(e.alertable, 0)"
+    match_sql = "COALESCE(e.match, 0)"
+    if is_admin:
+        score_sql = "CASE WHEN j.source_owner_user_id IS NULL THEN COALESCE(ge.score, 0) ELSE COALESCE(e.score, 0) END"
+        alertable_sql = "CASE WHEN j.source_owner_user_id IS NULL THEN COALESCE(ge.alertable, 0) ELSE COALESCE(e.alertable, 0) END"
+        match_sql = "CASE WHEN j.source_owner_user_id IS NULL THEN COALESCE(ge.match, 0) ELSE COALESCE(e.match, 0) END"
+    if min_score:
+        params["min_score"] = min_score
+        conditions.append(f"{score_sql} >= :min_score")
+        if min_score >= int(preferences.get("match_threshold", 55)):
+            conditions.append(f"{match_sql}=1")
+    if max_age_hours:
+        params["age_cutoff"] = iso(now() - dt.timedelta(hours=max_age_hours))
+        conditions.append("julianday(COALESCE(j.source_posted_at, j.discovered_at)) >= julianday(:age_cutoff)")
+    if alertable_only:
+        conditions.append(f"{alertable_sql}=1")
+    if work_modes:
+        mode_params = []
+        for index, mode in enumerate(work_modes):
+            key = f"work_mode_{index}"
+            params[key] = mode
+            mode_params.append(f":{key}")
+        conditions.append(
+            "feed_work_mode(j.description, j.source_details_json, j.location) IN ("
+            + ", ".join(mode_params) + ")"
+        )
+    joins = ""
+    evaluation_filters = bool(query or min_score or alertable_only)
+    if evaluation_filters or (not is_admin and status == "matched"):
+        joins += " LEFT JOIN user_job_evaluations e ON e.job_id=j.id AND e.user_id=:user_id"
+    if query or (is_admin and (evaluation_filters or status != "all")):
+        joins += " LEFT JOIN job_evaluations ge ON ge.job_id=j.id"
+    with connect_sqlite(DB_PATH) as conn:
+        if work_modes:
+            conn.create_function("feed_work_mode", 3, _feed_work_mode, deterministic=True)
+        if selected_role_categories:
+            conn.create_function(
+                "feed_role_category", 1,
+                lambda title: _feed_role_category(title, role_categories),
+                deterministic=True,
+            )
+        rows = conn.execute(
+            "SELECT DISTINCT j.location, j.description FROM jobs j" + joins
+            + " WHERE " + " AND ".join(conditions), params,
+        ).fetchall()
+    values = {}
+    for raw_location, description in rows:
+        resolved_locations = split_location_values(_feed_location(description, raw_location))
+        for label in resolved_locations:
+            display = classify_location(label)["label"]
+            if not valid_location_option(display):
+                display = label
+            # Keep a dropdown value only when this exact visible job location
+            # matches it. This prevents classifier aliases or malformed source
+            # labels from creating selectable options that return zero jobs.
+            if not valid_location_option(display) or not location_matches_filter(label, display):
+                continue
+            values.setdefault(display.casefold(), display)
+    labels = list(values.values())
+    return {"locations": sorted(labels, key=lambda value: value.casefold())}
 
 
 @app.get("/api/notification-queue", dependencies=[Depends(require_admin)])
@@ -11237,10 +12605,19 @@ def job_detail(
             """SELECT j.*, e.match AS likely_match, e.score AS match_score,
                       e.reasons_json AS match_reasons_json,
                       e.experience_min_years AS evaluation_experience_min_years,
-                      e.experience_max_years AS evaluation_experience_max_years
+                      e.experience_max_years AS evaluation_experience_max_years,
+                      e.alertable AS evaluation_alertable,
+                      e.alertability_reasons_json AS evaluation_alertability_reasons_json,
+                      ge.match AS admin_likely_match, ge.score AS admin_match_score,
+                      ge.reasons_json AS admin_match_reasons_json,
+                      ge.experience_min_years AS admin_evaluation_experience_min_years,
+                      ge.experience_max_years AS admin_evaluation_experience_max_years,
+                      ge.alertable AS admin_alertable,
+                      ge.alertability_reasons_json AS admin_alertability_reasons_json
                FROM jobs j
                LEFT JOIN user_job_evaluations e
                  ON e.job_id=j.id AND e.user_id=?
+               LEFT JOIN job_evaluations ge ON ge.job_id=j.id
                WHERE j.id=?
                  AND (? OR e.job_id IS NOT NULL)
                  AND (j.source_owner_user_id IS NULL OR j.source_owner_user_id=?)""",
@@ -11251,8 +12628,36 @@ def job_detail(
     result = dict(row)
     _serialize_job_description(result)
     result.pop("source_details_json", None)
-    exp_min = result.pop("evaluation_experience_min_years")
-    exp_max = result.pop("evaluation_experience_max_years")
+    use_admin_evaluation = user["role"] == "admin" and result.get("source_owner_user_id") is None
+    if use_admin_evaluation:
+        result["likely_match"] = bool(result.pop("admin_likely_match") or 0)
+        result["match_score"] = int(result.pop("admin_match_score") or 0)
+        match_reasons_json = result.pop("admin_match_reasons_json")
+        exp_min = result.pop("admin_evaluation_experience_min_years")
+        exp_max = result.pop("admin_evaluation_experience_max_years")
+        alertable = result.pop("admin_alertable")
+        alertability_reasons_json = result.pop("admin_alertability_reasons_json")
+    else:
+        result["likely_match"] = bool(result.pop("likely_match") or 0)
+        result["match_score"] = int(result.pop("match_score") or 0)
+        match_reasons_json = result.pop("match_reasons_json")
+        exp_min = result.pop("evaluation_experience_min_years")
+        exp_max = result.pop("evaluation_experience_max_years")
+        alertable = result.pop("evaluation_alertable")
+        alertability_reasons_json = result.pop("evaluation_alertability_reasons_json")
+    for field in (
+        "evaluation_experience_min_years", "evaluation_experience_max_years",
+        "evaluation_alertable", "evaluation_alertability_reasons_json",
+        "admin_likely_match", "admin_match_score", "admin_match_reasons_json",
+        "admin_evaluation_experience_min_years", "admin_evaluation_experience_max_years",
+        "admin_alertable", "admin_alertability_reasons_json",
+    ):
+        result.pop(field, None)
+    result["alertable"] = bool(alertable or 0)
+    try:
+        result["alertability_reasons"] = json.loads(alertability_reasons_json or "[]")
+    except (TypeError, json.JSONDecodeError):
+        result["alertability_reasons"] = []
     if result["source"] != "instahyre":
         result["experience_min_years"] = exp_min if exp_min is not None else result.get("experience_min_years")
         result["experience_max_years"] = exp_max if exp_max is not None else result.get("experience_max_years")
@@ -11267,7 +12672,7 @@ def job_detail(
         if result["experience_max_years"] is None:
             result["experience_max_years"] = inferred_experience["max_years"]
     try:
-        result["match_reasons"] = json.loads(result.pop("match_reasons_json") or "[]")
+        result["match_reasons"] = json.loads(match_reasons_json or "[]")
     except (TypeError, json.JSONDecodeError):
         result["match_reasons"] = []
     return result

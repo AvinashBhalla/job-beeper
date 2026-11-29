@@ -30,12 +30,12 @@ class UserScopedJobFeedTests(unittest.TestCase):
         user_preferences.save_user_preferences(
             self.db_path,
             self.user_a["id"],
-            {"target_roles": ["Python Developer"], "locations": ["Bengaluru"]},
+            {"target_roles": ["Python Developer"], "locations": ["Bengaluru"], "work_modes": ["Hybrid"]},
         )
         user_preferences.save_user_preferences(
             self.db_path,
             self.user_b["id"],
-            {"target_roles": ["QA Engineer"], "locations": ["Pune"]},
+            {"target_roles": ["QA Engineer"], "locations": ["Pune"], "work_modes": ["On-site"]},
         )
         config = {**radar.get_config(), "notifications_enabled": False}
         jobs = [

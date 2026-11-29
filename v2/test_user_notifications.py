@@ -504,6 +504,26 @@ class UserNotificationServiceTests(unittest.TestCase):
         with user_notifications._connect(self.db) as conn:
             self.assertEqual(conn.execute('SELECT status FROM user_notification_ledger').fetchone()[0], 'sent')
 
+    def test_dispatch_suppresses_member_send_when_global_telegram_uses_same_chat(self):
+        with user_notifications._connect(self.db) as conn:
+            conn.execute("UPDATE jobs SET source='naukri',description='Role details' WHERE id=1")
+            conn.execute("INSERT INTO user_notification_settings(user_id,enabled,enabled_at,updated_at) VALUES(1,1,'2026-11-07T00:00:00+00:00','2026-11-07T00:00:00+00:00')")
+            user_notifications._queue_new_matches(
+                conn, 1, '2026-11-07T00:00:00+00:00', 3
+            )
+        with patch.dict('os.environ', {'JOB_RADAR_TELEGRAM_BOT_TOKEN':'test-token'}), \
+             patch.object(user_notifications.requests, 'post') as post:
+            self.assertEqual(
+                user_notifications.dispatch(self.db, 5, excluded_chat_id='111'), 0
+            )
+        post.assert_not_called()
+        with user_notifications._connect(self.db) as conn:
+            row = conn.execute(
+                'SELECT status,last_error FROM user_notification_ledger WHERE user_id=1'
+            ).fetchone()
+        self.assertEqual(row['status'], 'cancelled')
+        self.assertEqual(row['last_error'], 'duplicate_global_recipient')
+
     def test_instahyre_requires_complete_description_and_source_backed_experience(self):
         enabled_at = '2026-11-07T00:00:00+00:00'
         with user_notifications._connect(self.db) as conn:

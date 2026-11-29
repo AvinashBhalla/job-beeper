@@ -126,7 +126,7 @@ const { createClient, resolveApiBase } = require('./dashboard/auth.js');
     def test_dashboard_has_login_and_user_holding_panels(self):
         parser = DashboardAuthMarkupParser()
         parser.feed((ROOT / "dashboard" / "index.html").read_text(encoding="utf-8"))
-        self.assertTrue({"authGate", "authLoginForm", "authEmail", "authPassword", "authUserPanel", "authStatusMsg", "authUserLogoutBtn", "headerLogoutBtn", "accountLogoutBtn"}.issubset(parser.ids))
+        self.assertTrue({"authGate", "authLoginForm", "authName", "authModeToggle", "authEmail", "authPassword", "authUserPanel", "authStatusMsg", "authUserLogoutBtn", "headerLogoutBtn", "accountLogoutBtn", "onboardingGate", "onboardingRoot"}.issubset(parser.ids))
         self.assertEqual(parser.forms["authLoginForm"].get("method", "get").lower(), "post", "login form must never put credentials in the URL")
         html = (ROOT / "dashboard" / "index.html").read_text(encoding="utf-8")
         self.assertNotIn("Configuration Token", html)
@@ -134,6 +134,10 @@ const { createClient, resolveApiBase } = require('./dashboard/auth.js');
         auth_index = next(i for i, src in enumerate(parser.scripts) if src.startswith("/dashboard/auth.js"))
         app_index = next(i for i, src in enumerate(parser.scripts) if src.startswith("/dashboard/app.js"))
         self.assertLess(auth_index, app_index, "auth client must load before the dashboard application")
+        onboarding_index = next(i for i, src in enumerate(parser.scripts) if src.startswith("/dashboard/onboarding.js"))
+        self.assertLess(auth_index, onboarding_index)
+        self.assertLess(onboarding_index, app_index)
+        self.assertIn("/auth/signup", (ROOT / "dashboard" / "app.js").read_text(encoding="utf-8"))
 
     def test_members_use_the_existing_dashboard_shell_and_user_scoped_preferences(self):
         parser = DashboardAuthMarkupParser()
@@ -143,7 +147,7 @@ const { createClient, resolveApiBase } = require('./dashboard/auth.js');
         self.assertIn('class="app-shell"', (ROOT / "dashboard" / "index.html").read_text(encoding="utf-8"))
         source = (ROOT / "dashboard" / "app.js").read_text(encoding="utf-8")
         for required in (
-            "initializeWorkspace(user)", "state.isAdmin ? '/config' : '/preferences'",
+            "async function initializeWorkspace(user, skipOnboarding = false)", "state.isAdmin ? '/config' : '/preferences'",
             "state.isAdmin ? collectPreferencesPayload() : collectUserPreferencesPayload()",
             "state.currentUser.id", "userOnboardingNotice",
             "if (!state.isAdmin && target.id === 'sourcesSection')",
@@ -175,6 +179,7 @@ const { createClient, resolveApiBase } = require('./dashboard/auth.js');
         overview = section.index('id="sourceOverviewTable"')
         settings = html.split('id="sourceSettings"', 1)[1].split('id="sourcesSection"', 1)[0]
         self.assertIn('id="cfgSourcesWrap"', settings)
+        self.assertIn('id="cfgEightfoldBoards"', settings)
         self.assertIn('id="configureSourcesBtn"', section[:overview])
         for panel, child in (
             ("sourceBoardTools", "boardDiscoveryForm"),
@@ -199,7 +204,8 @@ const { createClient, resolveApiBase } = require('./dashboard/auth.js');
             "function readRenderedTags()",
             "chip.cloneNode(true)",
             "const rendered = readRenderedTags()",
-            "if (input.value.trim()) addTag(input.value)",
+            "if (!catalogOnly && input.value.trim()) addTag(input.value)",
+            "if (catalogOnly) return;",
             "if (!payload.target_roles?.length) missing.push('at least one target role')",
             "if (!payload.locations?.length && !payload.remote_only) missing.push('a target location or enable Remote only for worldwide remote jobs')",
             "const errorData = await response.json().catch(() => ({}))",
@@ -230,21 +236,44 @@ const { createClient, resolveApiBase } = require('./dashboard/auth.js');
             "params.set('min_score', String(state.filters.minScore))",
             "if (state.filters.maxAge > 0) params.set('max_age_hours', String(state.filters.maxAge))",
             "params.set('alertable_only', 'true')",
-            "params.set('remote_only', 'true')",
+            "params.set('location', state.filters.locations.join('||'))",
+            "params.set('work_mode', state.filters.workModes.join('||'))",
+            "class LocationWorkModeDropdown",
+            "location-workmode-search",
+            "this.locationQuery",
+            "LOCATION_FILTER_CACHE_KEY",
+            "locationFilterCacheKey",
+            "Loading locations",
+            "localStorage.setItem(locationFilterCacheKey()",
+            "if (cached?.scope === scope",
+            "'/job-locations?' + scope",
+            "setFeedRefreshing",
+            "feed-refresh-indicator",
+            "Updating opportunities",
+            "staleJobNotice",
+            "job-stale-banner",
             "previousJobsPageBtn",
             "nextJobsPageBtn",
         ):
             self.assertIn(required, source, f"dashboard feed must implement {required}")
         feed_params = source.split("function jobsFeedParams()", 1)[1].split("function cancelJobsFeed()", 1)[0]
-        self.assertNotRegex(feed_params, r"""\bstatus\s*:|params\.set\(\s*['"]status['"]""",
-                            "the server must derive feed scope from the authenticated account")
+        self.assertIn(
+            "status: state.filters.status", feed_params,
+            "All jobs and Matched views must be applied by the server",
+        )
         self.assertIn('id="feedPagination"', (ROOT / "dashboard" / "index.html").read_text(encoding="utf-8"))
+        html = (ROOT / "dashboard" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="locationFilterMount"', html)
+        self.assertNotIn('id="workModeFilter"', html)
+        self.assertIn('Locations', source)
+        self.assertIn('Work mode', source)
         render_feed = source.split("function renderFeed()", 1)[1].split("function updateFeedPagination", 1)[0]
         self.assertIn("rows.innerHTML = jobs.map", render_feed)
         self.assertIn("current.isEqualNode(row)", render_feed)
         self.assertNotIn("state.jobs.filter", render_feed)
         self.assertIn("params.set('all_time', 'true')", source)
         self.assertIn("{ value: '0', label: 'All time' }", source)
+        self.assertIn('id="inspStaleNotice"', html)
 
     def test_job_cards_label_experience_provenance(self):
         source = (ROOT / "dashboard" / "app.js").read_text(encoding="utf-8")

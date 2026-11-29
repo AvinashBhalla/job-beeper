@@ -29,6 +29,7 @@ class GoogleAlertsRadarIsolationTests(unittest.TestCase):
         preferences = {
             "target_roles": ["Software Engineer"],
             "locations": ["Gurugram", "Remote"],
+            "work_modes": ["Hybrid"],
             "skills": ["Python", "REST API"],
             "candidate_experience_years": 2,
             "min_experience_years": 0,

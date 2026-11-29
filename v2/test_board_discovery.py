@@ -45,6 +45,45 @@ class ATSBoardPatternTests(unittest.TestCase):
             with self.subTest(url=url):
                 self.assertIsNone(board_discovery.detect_ats_board(url))
 
+    def test_job_links_resolve_to_stable_employer_board_urls(self):
+        examples = {
+            "https://nvidia.wd5.myworkdayjobs.com/en-US/NVIDIAExternalCareerSite/job/Engineer/R123?source=share":
+                ("workday", "nvidia:NVIDIAExternalCareerSite", "https://nvidia.wd5.myworkdayjobs.com/NVIDIAExternalCareerSite"),
+            "https://nvidia.wd5.myworkdayjobs.com/en-us/NVIDIAExternalCareerSite/job/Engineer/R123":
+                ("workday", "nvidia:NVIDIAExternalCareerSite", "https://nvidia.wd5.myworkdayjobs.com/NVIDIAExternalCareerSite"),
+            "https://job-boards.greenhouse.io/stripe/jobs/12345?gh_src=share":
+                ("greenhouse", "stripe", "https://job-boards.greenhouse.io/stripe"),
+            "https://jobs.ashbyhq.com/posthog/12345?ref=share":
+                ("ashby", "posthog", "https://jobs.ashbyhq.com/posthog"),
+            "https://jobs.eu.lever.co/palantir/12345?lever-source=share":
+                ("lever", "palantir", "https://jobs.eu.lever.co/palantir"),
+            "https://jobs.smartrecruiters.com/BoschGroup/12345-engineer":
+                ("smartrecruiters", "BoschGroup", "https://jobs.smartrecruiters.com/BoschGroup"),
+            "https://apply.workable.com/huggingface/j/ABC123/#details":
+                ("workable", "huggingface", "https://apply.workable.com/huggingface"),
+            "https://arvind.darwinbox.in/ms/candidatev2/main/careers/jobDetails/12345":
+                ("darwinbox", "main", "https://arvind.darwinbox.in/ms/candidatev2/main/careers"),
+        }
+        for url, expected in examples.items():
+            with self.subTest(url=url):
+                board = board_discovery.detect_ats_board(url)
+                self.assertIsNotNone(board)
+                self.assertEqual((board["provider"], board["board_key"], board["board_url"]), expected)
+
+    def test_paypal_eightfold_job_link_keeps_tenant_check_and_canonical_root(self):
+        url = "https://paypal.eightfold.ai/careers/job/274923420765?domain=paypal.com&utm_source=share#details"
+        board = board_discovery.detect_ats_board(url)
+        self.assertEqual((board["provider"], board["board_key"], board["board_url"]), (
+            "eightfold", "paypal.eightfold.ai", "https://paypal.eightfold.ai/careers/search",
+        ))
+        for invalid in (
+            url.replace("domain=paypal.com", "domain=another.example"),
+            url.replace("paypal.eightfold.ai", "paypal.eightfold.ai.evil.example"),
+            url.replace("https://", "http://"),
+        ):
+            with self.subTest(url=invalid):
+                self.assertIsNone(board_discovery.detect_ats_board(invalid))
+
     def test_keka_portal_resolver_rejects_unsafe_and_ambiguous_paths(self):
         for url in (
             "http://universaled.keka.com/careers/ebenezerschool",
@@ -143,6 +182,46 @@ class BoardDiscoveryApiTests(unittest.TestCase):
         self.db_patch.stop()
         self.temp_dir.cleanup()
 
+    def test_pasted_employer_url_is_trimmed_verified_and_activated_once(self):
+        url = "https://paypal.eightfold.ai/careers/job/274923420765?utm_source=test#details"
+        with patch.object(radar.board_discovery, "_public_https_url", side_effect=lambda value: value), patch.object(
+            radar.board_discovery, "probe_public_board", return_value={
+                "provider": "eightfold", "verified": True, "http_status": 200,
+                "jobs_observed": 2, "verification_method": "public_board_endpoint_probe",
+            },
+        ), patch.object(radar, "refresh_job_evaluations"), patch.object(
+            radar, "refresh_notification_decisions"
+        ), patch.object(radar, "refresh_configured_user_evaluations"):
+            first = self.client.post("/api/discovery/boards/add-url", json={"url": url},
+                                     headers={"X-CSRF-Token": self.csrf})
+            self.assertEqual(first.status_code, 200, first.text)
+            second = self.client.post("/api/discovery/boards/add-url", json={"url": url},
+                                      headers={"X-CSRF-Token": self.csrf})
+        self.assertEqual(second.status_code, 200, second.text)
+        self.assertEqual(first.json()["board_id"], second.json()["board_id"])
+        self.assertEqual(first.json()["board_url"], "https://paypal.eightfold.ai/careers/search")
+        self.assertEqual(first.json()["review_status"], "active")
+        self.assertEqual(len(radar.get_config()["eightfold_boards"]), 1)
+        self.assertEqual(len(self.client.get("/api/discovery/boards").json()["boards"]), 1)
+
+    def test_pasted_eightfold_url_preserves_tenant_validation(self):
+        endpoint = "/api/discovery/boards/add-url"
+        valid = "https://paypal.eightfold.ai/careers?domain=paypal.com&utm_source=share"
+        invalid = "https://paypal.eightfold.ai/careers?domain=another.example"
+        with patch.object(radar.board_discovery, "_public_https_url", side_effect=lambda value: value), patch.object(
+            radar.board_discovery, "probe_public_board", return_value={
+                "provider": "eightfold", "verified": True, "http_status": 200,
+                "jobs_observed": 2, "verification_method": "public_board_endpoint_probe",
+            },
+        ), patch.object(radar, "refresh_job_evaluations"), patch.object(
+            radar, "refresh_notification_decisions"
+        ), patch.object(radar, "refresh_configured_user_evaluations"):
+            accepted = self.client.post(endpoint, json={"url": valid}, headers={"X-CSRF-Token": self.csrf})
+            rejected = self.client.post(endpoint, json={"url": invalid}, headers={"X-CSRF-Token": self.csrf})
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+        self.assertEqual(rejected.status_code, 422, rejected.text)
+        self.assertEqual(len(radar.get_config()["eightfold_boards"]), 1)
+
     def test_board_scheduler_status_is_admin_only_and_reports_persisted_due_times(self):
         config = radar.get_config()
         config["source_enabled"]["greenhouse"] = True
@@ -165,6 +244,33 @@ class BoardDiscoveryApiTests(unittest.TestCase):
             self.assertIn(denied.status_code, {401, 403})
         finally:
             anonymous.close()
+
+    def test_scheduler_settings_preserve_board_pause_across_platform_toggle(self):
+        config = radar.get_config()
+        config["source_enabled"]["greenhouse"] = True
+        config["greenhouse_boards"] = [{"token": "alpha", "company": "Alpha"}]
+        radar.save_config(config)
+        endpoint = "/api/discovery/scheduler/settings"
+        headers = {"X-CSRF-Token": self.csrf}
+
+        def change(**settings):
+            response = self.client.patch(
+                endpoint, json={"source": "greenhouse", **settings}, headers=headers,
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            return next(board for board in response.json()["configured_boards"] if board["board_key"] == "alpha")
+
+        board = change(board_key="alpha", enabled=False, poll_seconds=300)
+        self.assertFalse(board["enabled"])
+        self.assertEqual(board["poll_override_seconds"], 300)
+        self.assertFalse(change(enabled=False)["is_active"])
+        self.assertFalse(change(enabled=True)["is_active"])
+        board = change(board_key="alpha", enabled=True, poll_seconds=None)
+        self.assertTrue(board["is_active"])
+        self.assertIsNone(board["poll_override_seconds"])
+        self.assertEqual(self.client.patch(
+            endpoint, json={"source": "greenhouse", "enabled": False},
+        ).status_code, 403)
 
     def test_admin_can_scan_and_review_discovered_board_without_enabling_source(self):
         fake_result = {

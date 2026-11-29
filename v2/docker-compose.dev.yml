@@ -3,6 +3,7 @@
 # Port is loopback-only; use an SSH tunnel to open the dashboard.
 services:
   radar:
+    image: job-beeper-dev:profile-taxonomy-20261126
     build:
       context: ..
       dockerfile: v2/Dockerfile
@@ -18,12 +19,18 @@ services:
         required: false
     environment:
       JOB_RADAR_DB: /data/jobs.db
+      POSTHOG_PROJECT_TOKEN: ${POSTHOG_PROJECT_TOKEN:-}
+      POSTHOG_HOST: ${POSTHOG_HOST:-}
+      POSTHOG_DEV_EXCEPTION_AUTOCAPTURE: ${POSTHOG_DEV_EXCEPTION_AUTOCAPTURE:-false}
+      POSTHOG_BROWSER_ENABLED: ${POSTHOG_BROWSER_ENABLED:-false}
       JOB_BEEPER_ENABLE_GLOBAL_ATS_DISCOVERY: ${JOB_BEEPER_ENABLE_GLOBAL_ATS_DISCOVERY:-true}
       JOB_BEEPER_NAUKRI_RELAY_MODE: ${JOB_BEEPER_NAUKRI_RELAY_MODE:-github}
       # This service is loopback-only and used through an SSH tunnel; production stays Secure=true.
       JOB_BEEPER_COOKIE_SECURE: ${JOB_BEEPER_COOKIE_SECURE:-false}
       # Set this only when the dashboard is accessed through a different public TLS origin.
       JOB_BEEPER_PUBLIC_ORIGIN: ${JOB_BEEPER_PUBLIC_ORIGIN:-}
+      CLERK_PUBLISHABLE_KEY: ${CLERK_PUBLISHABLE_KEY:-}
+      CLERK_AUTHORIZED_PARTIES: ${CLERK_AUTHORIZED_PARTIES:-}
       # Only a dedicated development bot may run a per-user pilot.
       JOB_RADAR_TELEGRAM_BOT_TOKEN: ${JOB_BEEPER_DEV_TELEGRAM_BOT_TOKEN:-}
       JOB_RADAR_TELEGRAM_CHAT_ID: ""
@@ -54,3 +61,5 @@ services:
 
 volumes:
   radar-dev-data:
+    external: true
+    name: job-beeper-dev-migrated-data

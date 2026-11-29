@@ -14,6 +14,8 @@ services:
       - ./config.feature.json:/app/v2/config.json:ro
     environment:
       JOB_RADAR_DB: /data/jobs.db
+      POSTHOG_PROJECT_TOKEN: ${POSTHOG_PROJECT_TOKEN:-}
+      POSTHOG_HOST: ${POSTHOG_HOST:-}
       JOB_BEEPER_COOKIE_SECURE: "false"
       JOB_BEEPER_PUBLIC_ORIGIN: ""
       JOB_BEEPER_FEATURE_DEMO: "true"

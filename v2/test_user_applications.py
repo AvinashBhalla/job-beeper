@@ -26,11 +26,11 @@ class UserApplicationsApiTests(unittest.TestCase):
         self.user_b = auth.create_user(self.db_path, "b@example.com", "user-b-password-long")
         user_preferences.save_user_preferences(
             self.db_path, self.user_a["id"],
-            {"target_roles": ["Python Developer"], "locations": ["Bengaluru"]},
+            {"target_roles": ["Python Developer"], "locations": ["Bengaluru"], "work_modes": ["Hybrid"]},
         )
         user_preferences.save_user_preferences(
             self.db_path, self.user_b["id"],
-            {"target_roles": ["QA Engineer"], "locations": ["Pune"]},
+            {"target_roles": ["QA Engineer"], "locations": ["Pune"], "work_modes": ["On-site"]},
         )
         config = {**radar.get_config(), "notifications_enabled": False}
         radar.upsert_jobs([

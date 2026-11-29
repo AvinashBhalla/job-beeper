@@ -4100,3 +4100,17 @@ Read docs/DESKTOP_QA_FOLLOWUP_2026-11-10.md. Anonymous scheduler endpoint now in
 - GitHub code baseline before docs-only updates: `v2-live-radar` `18f219dfab4ad6f2c5ad9b9704da5d3a220f7d37`. PR #69 is merged as `18f219dfab4ad6f2c5ad9b9704da5d3a220f7d37`; older unmerged wording is superseded.
 - This turn changed documentation only. No code/tests/deployments/config/database/notification/credential changes; no tests run.
 - Next action: Desktop implementation-readiness audit of the exact local checkout plus the separate network-evidence artifact. Verify source registry/discovery flow, board activation, per-user source preference persistence/filtering, schema/provenance/timestamps and test coverage. Return file/line/test evidence; do not implement until reviewed.
+
+
+## 2026-11-26 — shared profile taxonomy and skill matching
+
+- Deployed to the dev VM as `job-beeper-dev:profile-taxonomy-filter-20261126`. The dev container is healthy; `http://127.0.0.1:8001/health` returned HTTP 200. Production was not changed.
+- Shared role/category, skill, and hierarchical location catalogs are admin-managed from Settings. Members can select enabled entries or submit a private “Other” suggestion for admin review. The admin UI supports catalog edits, enable/disable, parent selection for location hierarchy, and review/approval of member requests.
+- Search uses debounced catalog queries. Location search prioritizes an exact place and its hierarchy before incidental substring matches; the live dev search for “India” showed India followed by its states. Clicking outside closed the open dropdown.
+- The “Skills must match” preference is stored as a boolean. When off, matched skills add score (6 points each, capped at 30); when on, a job without any selected skill match is excluded. The toggle is exposed in preferences.
+- Browser verification on dev: location results, skill result (“React” → “React Native”), unmatched-skill “Other · Suggest … for admin review” panel, and outside-click dismissal. The suggestion panel was canceled without submitting or changing the profile. Admin settings were verified in code and tests; the current browser session is a member onboarding session, so admin-only UI was not exercised in-browser.
+- Focused suite: 52 tests passed across jobs-feed queries, profile taxonomy, preferences, dashboard auth contract, and onboarding; JavaScript syntax, Python compilation, and whitespace checks passed. The focused role/skill matching tests also passed.
+- Reference filter behavior was reviewed in the authenticated `jobbeeper.com/user/filters` tab. Its city search response uses `country`, `id`, `name`, and `type`; our catalog uses the same country/state/city hierarchy concept with local seeded location data.
+- Deployment rollback container and pre-deploy DB snapshot were retained. The temporary remote environment snapshot was removed after deployment verification.
+- Ponytail was requested for agent work, but no Ponytail skill file was available in this environment.
+- Working tree contains other pre-existing/uncommitted work; do not reset it.

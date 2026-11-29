@@ -67,6 +67,45 @@ class BoardSchedulerTests(unittest.TestCase):
         self.assertEqual(by_source["keka"]["board_key"], "tenant:engineering")
         self.assertEqual(by_source["darwinbox"]["board_key"], "123")
 
+    def test_admin_view_preserves_individual_settings_under_disabled_provider(self):
+        config = self.config()
+        config["source_enabled"] = {"greenhouse": True, "ashby": False}
+        config["ashby_boards"].append({"board": "alpha"})
+        config["paused_boards"] = ["greenhouse/alpha", "ashby/sample"]
+        config["poll_seconds"]["ashby/sample"] = 90
+
+        runnable = board_scheduler.configured_boards(config)
+        self.assertEqual([(row["source"], row["board_key"]) for row in runnable], [("greenhouse", "beta")])
+        all_boards = {
+            (row["source"], row["board_key"]): row
+            for row in board_scheduler.configured_boards(config, include_paused=True)
+        }
+        self.assertTrue(all_boards["greenhouse", "beta"]["enabled"])
+        self.assertFalse(all_boards["greenhouse", "alpha"]["enabled"])
+        self.assertTrue(all_boards["ashby", "alpha"]["enabled"])
+        self.assertFalse(all_boards["ashby", "sample"]["enabled"])
+        self.assertEqual(all_boards["ashby", "sample"]["poll_interval_seconds"], 90)
+
+        config["source_enabled"]["ashby"] = True
+        runnable = board_scheduler.configured_boards(config)
+        self.assertEqual(
+            {(row["source"], row["board_key"]) for row in runnable},
+            {("greenhouse", "beta"), ("ashby", "alpha")},
+        )
+
+    def test_sync_pausing_board_keeps_its_schedule_inactive(self):
+        db = str(self.db_path)
+        config = self.config()
+        config["source_enabled"] = {"greenhouse": True}
+        board_scheduler.sync_config(db, config, self.now)
+        config["paused_boards"] = ["greenhouse/alpha"]
+        board_scheduler.sync_config(db, config, self.now)
+        self.assertEqual(
+            {row["board_key"]: row["is_active"] for row in board_scheduler.status(db)["boards"]},
+            {"alpha": 0, "beta": 1},
+        )
+        self.assertEqual(board_scheduler.claim_due_board(db, at=self.now)["board_key"], "beta")
+
     def test_new_board_baselines_even_when_provider_has_prior_success(self):
         with connect(self.db_path) as conn:
             conn.execute("INSERT INTO source_runs(source,outcome) VALUES('greenhouse','success')")
@@ -190,6 +229,47 @@ class BoardSchedulerTests(unittest.TestCase):
         del config["poll_seconds"]["greenhouse/alpha"]
         board_scheduler.sync_config(db, config, self.now)
         self.assertEqual(schedule()["alpha"]["next_due_at"], original["alpha"]["next_due_at"])
+
+    def test_quiet_probe_is_bounded_and_yield_restores_normal_cadence(self):
+        db = str(self.db_path)
+        config = {
+            "source_enabled": {"greenhouse": True},
+            "greenhouse_boards": [{"token": "alpha"}],
+            "poll_seconds": {"greenhouse": 4000},
+        }
+        board_scheduler.sync_config(db, config, self.now)
+        due = self.now
+
+        def poll(expected_delay, *, jobs_new=0, outcome="success"):
+            nonlocal due
+            claim = board_scheduler.claim_due_board(db, at=due)
+            self.assertIsNotNone(claim)
+            result = board_scheduler.finish_poll(
+                db, claim, outcome=outcome, jobs_new=jobs_new, at=due,
+            )
+            due += dt.timedelta(seconds=expected_delay)
+            self.assertEqual(result["next_due_at"], due.isoformat())
+
+        poll(4000)  # Silent baseline.
+        poll(4000)  # First quiet poll.
+        board_scheduler.sync_config(db, config, due)
+        poll(7200)  # Second quiet poll, capped at two hours.
+        finished = due - dt.timedelta(seconds=7200)
+        self.assertIsNone(board_scheduler.claim_due_board(db, at=finished + dt.timedelta(seconds=4000)))
+
+        # An explicit override wins even when it equals the provider default.
+        config["poll_seconds"]["greenhouse/alpha"] = 4000
+        due = finished + dt.timedelta(seconds=4000)
+        board_scheduler.sync_config(db, config, due)
+        poll(4000)
+        del config["poll_seconds"]["greenhouse/alpha"]
+        board_scheduler.sync_config(db, config, due)
+        due += dt.timedelta(seconds=3200)
+        poll(4000, jobs_new=1)
+        poll(4000)
+        poll(60, outcome="partial_failed")
+        poll(4000)
+        poll(7200)
 
     def test_failure_backoff_is_per_board_and_does_not_block_other_host(self):
         board_scheduler.sync_config(str(self.db_path), self.config(), self.now)

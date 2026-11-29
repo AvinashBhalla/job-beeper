@@ -29,6 +29,7 @@
     locationRef = (typeof window !== 'undefined' ? window.location : null),
   } = {}) {
     const base = resolveApiBase(apiBase, locationRef);
+    let tokenProvider = null;
 
     function readCookie(name) {
       const prefix = `${name}=`;
@@ -38,7 +39,7 @@
       try { return decodeURIComponent(value); } catch (_error) { return value; }
     }
 
-    function request(path, options = {}) {
+    async function request(path, options = {}) {
       const method = String(options.method || 'GET').toUpperCase();
       const headers = Object.assign({}, options.headers || {});
       let body = options.body;
@@ -55,6 +56,10 @@
       if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
         const csrfToken = readCookie('job_beeper_csrf');
         if (csrfToken) headers['X-CSRF-Token'] = csrfToken;
+      }
+      if (typeof tokenProvider === 'function') {
+        const token = await tokenProvider();
+        if (token) headers.Authorization = `Bearer ${token}`;
       }
       return fetchImpl(`${base}${path}`, Object.assign({}, options, {
         method,
@@ -102,6 +107,16 @@
       return request('/auth/logout', { method: 'POST' });
     }
 
+    function requestPasswordReset(email) {
+      return request('/auth/password-reset/request', { method: 'POST', body: { email } });
+    }
+
+    function confirmPasswordReset(token, password) {
+      return request('/auth/password-reset/confirm', {
+        method: 'POST', body: { token, password },
+      });
+    }
+
     async function bootstrap({ onAdmin, onUser, onLogin, onError } = {}) {
       try {
         const response = await currentUser();
@@ -127,7 +142,11 @@
       }
     }
 
-    return { login, currentUser, logout, request, bootstrap, formatErrorDetail };
+    return {
+      login, currentUser, logout, requestPasswordReset, confirmPasswordReset,
+      request, bootstrap, formatErrorDetail,
+      setTokenProvider(provider) { tokenProvider = typeof provider === 'function' ? provider : null; },
+    };
   }
 
   return { createClient, resolveApiBase };

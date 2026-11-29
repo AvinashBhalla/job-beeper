@@ -5,6 +5,10 @@ __pycache__/
 *.pyc
 *.pyo
 v2/jobs.db
+*.db-shm
+*.db-wal
+*.sqlite-shm
+*.sqlite-wal
 v2/config_token
 
 # Private isolated feature environment (dev bot credentials)

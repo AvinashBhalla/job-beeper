@@ -84,6 +84,8 @@ Do not deploy this consumer change until the public relay repository and its fir
 
 The dashboard is packaged with V2 and is served at `/dashboard/` by the FastAPI process. It reads jobs and settings from the V2 API rather than the legacy V1 GitHub JSON feed.
 
+The optional browser PostHog bootstrap requests `GET /api/posthog/config` with no caching. The server must expose `{enabled, token, host}` and enable it only for an explicitly opted-in dev environment (`POSTHOG_BROWSER_ENABLED=true`); absent, failing, disabled, or invalid configuration leaves the SDK unloaded. The project token is a public browser token, not a personal API key. No backend endpoint is added by the dashboard integration. Replay masks all text, inputs and element attributes, blocks media, and disables console, performance and network payload capture even when enabled in project settings. Automatic uncaught errors and rejections are captured with messages, stacks and contextual properties removed; this limits debugging detail. Replay can still include operational metadata such as page URLs: do not use sensitive values in URLs, and verify replay privacy in the isolated dev project before use.
+
 ## Run
 
 ```bash

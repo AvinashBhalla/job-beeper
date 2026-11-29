@@ -31,10 +31,10 @@ JobBeeper is evolving into an end-to-end job-search product: discover relevant j
 
 - Compose file: `v2/docker-compose.dev.yml`; safe defaults: `v2/config.dev.json`.
 - Loopback-only host port: `8001`; use an SSH tunnel to view it from your computer.
-- Independent database volume: `job-radar-dev_radar-dev-data`; independent generated config and config token.
+- Independent database volume: `job-beeper-dev-migrated-data` (declared external in the dev Compose file so deploys reuse the verified volume); independent generated config and config token.
 - Dev defaults: Naukri relay ingestion only; LinkedIn, Instahyre and Greenhouse disabled; Telegram notifications disabled and credentials blank. This keeps dev data separate, prevents test notifications, and avoids doubling LinkedIn requests/raising its 429 risk.
 - The development Compose file needs the VM-local ignored `.env` explicitly supplied: host-side checks showed that Compose's default dotenv discovery did not resolve `GEMINI_API_KEY`, while `--env-file .env` did. These commands must run only from an account/session already authorized to access the Docker socket; do not use `sudo` or weaken socket/group permissions as a workaround.
-- Before any create/recreate/restart, verify the existing dev container and actual `/data` volume mapping so the named `job-radar-dev_radar-dev-data` database is not replaced or confused with production. The current handover records the pending verification gate.
+- Before any create/recreate/restart, verify the existing dev container and actual `/data` volume mapping. On the current dev VM, `/data` is `job-beeper-dev-migrated-data`; the Compose volume is external so it cannot silently create an empty database. Keep an integrity-checked SQLite backup before schema migrations.
 - Build/start from the dev clone root **only after the volume and running environment have been verified by an authorized Docker operator**:
   ```bash
   docker compose --env-file .env -p job-radar-dev -f v2/docker-compose.dev.yml up -d --build

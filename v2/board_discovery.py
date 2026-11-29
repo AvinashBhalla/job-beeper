@@ -172,9 +172,11 @@ def detect_ats_board(value: str) -> dict[str, Any] | None:
                 "collector_available": True,
             }
         url = _normalise_candidate_url(value)
-        public_board = public_job_boards.detect(url)
-        if public_board and public_board.source == "jibe":
-            public_board = public_job_boards.detect(value)
+        # Keep query parameters for providers whose tenant is selected by them.
+        # The returned board URL still comes from the provider's canonical root.
+        original = urlsplit(value.strip())
+        public_url = urlunsplit(("https", urlsplit(url).netloc, urlsplit(url).path, original.query, ""))
+        public_board = public_job_boards.detect(public_url)
         if public_board:
             return {
                 "provider": public_board.source, "board_key": public_board.key,
@@ -191,7 +193,7 @@ def detect_ats_board(value: str) -> dict[str, Any] | None:
                 continue
             details = match.groupdict()
             if provider == "workday":
-                if segments and re.fullmatch(r"[a-z]{2}-[A-Z]{2}", segments[0]):
+                if segments and re.fullmatch(r"[a-z]{2}-[a-z]{2}", segments[0], re.I):
                     segments = segments[1:]
                 if not segments or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", segments[0]):
                     return None
@@ -243,11 +245,18 @@ def detect_ats_board(value: str) -> dict[str, Any] | None:
                 display_key = board_key
             if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,180}", board_key):
                 return None
+            board_url = url
+            if provider == "workday":
+                board_url = f"https://{host}/{site}"
+            elif provider in {"greenhouse", "ashby", "lever", "smartrecruiters", "workable"}:
+                board_url = f"https://{host}/{board_key}"
+            elif provider == "darwinbox":
+                board_url = f"https://{host}/ms/candidatev2/{board_key}/careers"
             candidate = {
                 "provider": provider,
                 "board_key": board_key,
                 "display_key": display_key,
-                "board_url": url,
+                "board_url": board_url,
                 "host": host,
                 "collector_source": COLLECTOR_SOURCES.get(provider),
                 "collector_available": provider in COLLECTOR_SOURCES,

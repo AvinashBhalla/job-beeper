@@ -449,7 +449,7 @@ class AuthApiTests(unittest.TestCase):
             else:
                 self.assertEqual(response.status_code, 403, f"user {method} {path}: {response.status_code}")
 
-    def test_user_preferences_require_authentication_and_role_location_onboarding(self):
+    def test_user_preferences_require_role_and_work_mode_but_not_location_onboarding(self):
         self.assertEqual(self.client.get("/api/preferences").status_code, 401)
         self.assertEqual(self.login().status_code, 200)
         initial = self.client.get("/api/preferences")
@@ -457,18 +457,18 @@ class AuthApiTests(unittest.TestCase):
         self.assertFalse(initial.json()["preferences"]["onboarding_complete"])
         csrf = self.client.cookies.get("job_beeper_csrf")
         missing_role = self.client.put(
-            "/api/preferences", json={"locations": ["Bengaluru"]},
+            "/api/preferences", json={"locations": ["Bengaluru"], "work_modes": ["Hybrid"]},
             headers={"X-CSRF-Token": csrf},
         )
         self.assertEqual(missing_role.status_code, 422)
-        missing_location = self.client.put(
+        missing_work_mode = self.client.put(
             "/api/preferences", json={"target_roles": ["Python Developer"]},
             headers={"X-CSRF-Token": csrf},
         )
-        self.assertEqual(missing_location.status_code, 422)
+        self.assertEqual(missing_work_mode.status_code, 422)
         saved = self.client.put(
             "/api/preferences",
-            json={"target_roles": ["Python Developer"], "locations": ["Bengaluru"]},
+            json={"target_roles": ["Python Developer"], "locations": [], "work_modes": ["Hybrid"]},
             headers={"X-CSRF-Token": csrf},
         )
         self.assertEqual(saved.status_code, 200)

@@ -417,6 +417,13 @@ class PublicJobBoardTests(unittest.TestCase):
         self.assertEqual(job.locations, ["Bengaluru, India", "Noida, India"])
         self.assertEqual(job.details["workplace_type"], "hybrid")
 
+    def test_paypal_eightfold_board_uses_public_tenant_domain(self):
+        board = public_job_boards.detect("https://paypal.eightfold.ai/careers")
+        self.assertEqual((board.source, board.tenant, board.url), (
+            "eightfold", "paypal.com", "https://paypal.eightfold.ai/careers/search",
+        ))
+        self.assertEqual(board_discovery.detect_ats_board("https://paypal.eightfold.ai/careers")["provider"], "eightfold")
+
     def test_jibe_reads_the_filtered_public_board_and_keeps_qualifications(self):
         url = "https://www.pepsicojobs.com/main/jobs?country=India"
         board = public_job_boards.detect(url)
