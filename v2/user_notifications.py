@@ -11,7 +11,6 @@ from typing import Any
 import requests
 
 from v2 import user_preferences
-from v2.source_labels import display_source_name
 from v2.sqlite_store import DB_LOCK, connect as connect_sqlite
 
 API = "https://api.telegram.org"
@@ -266,7 +265,9 @@ def _claim_one(db_path: Path) -> dict[str, Any] | None:
             )""", (stamp,))
         row = conn.execute("""SELECT l.id,l.user_id,l.attempt_count,l.backlog_override,
           l.canonical_opportunity_id,t.chat_id,j.title,j.company,j.location,j.url,
-          j.source,j.discovered_at,e.score,e.reasons_json
+          j.source,j.source_posted_at,j.posted_precision,j.discovered_at,
+          j.experience_min_years,j.experience_max_years,
+          e.score,e.reasons_json AS match_reasons_json
           FROM user_notification_ledger l
           JOIN user_notification_settings s ON s.user_id=l.user_id AND s.enabled=1
           JOIN user_telegram_chats t ON t.user_id=l.user_id AND t.chat_type='private'
@@ -412,11 +413,12 @@ def dispatch(db_path: Path, limit: int = 20, matcher_rules_version: int = 3) -> 
                 )
             continue
 
-        message = (
-            f"🚨 {int(item['score'])}% MATCH\n\n{item['title']}\n"
-            f"Company: {item['company']}\n📍 {item['location']}\n"
-            f"Source: {display_source_name(item['source'])}\n\nApply → {item['url']}"
-        )
+        # Keep member opt-in deliveries byte-for-byte consistent with the
+        # system notification template (posted/discovered/experience included).
+        # Import lazily because telegram imports radar's database helpers.
+        from v2.telegram import format_notification
+
+        message = format_notification(item)
         try:
             response = requests.post(
                 f"{API}/bot{token}/sendMessage",

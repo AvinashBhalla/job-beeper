@@ -57,6 +57,10 @@ class UserNotificationServiceTests(unittest.TestCase):
             INSERT INTO user_telegram_chats VALUES(1,'111','private'),(2,'222','private');
             ''')
         with user_notifications._connect(self.db) as conn:
+            conn.execute("ALTER TABLE jobs ADD COLUMN source_posted_at TEXT")
+            conn.execute("ALTER TABLE jobs ADD COLUMN posted_precision TEXT")
+            conn.execute("ALTER TABLE jobs ADD COLUMN experience_min_years REAL")
+            conn.execute("ALTER TABLE jobs ADD COLUMN experience_max_years REAL")
             conn.execute("ALTER TABLE jobs ADD COLUMN source_owner_user_id INTEGER")
             conn.execute("""
                 CREATE TABLE google_alerts_gmail_opportunities (
@@ -480,6 +484,36 @@ class UserNotificationServiceTests(unittest.TestCase):
         self.assertEqual(post.call_args.kwargs['json']['chat_id'], '111')
         with user_notifications._connect(self.db) as conn:
             self.assertEqual(conn.execute('SELECT status FROM user_notification_ledger').fetchone()[0], 'sent')
+
+    def test_member_notification_uses_full_shared_format_with_posted_and_experience(self):
+        posted = "2026-11-07T08:00:00+00:00"
+        discovered = "2026-11-07T10:00:00+00:00"
+        with user_notifications._connect(self.db) as conn:
+            conn.execute(
+                "INSERT INTO user_notification_settings(user_id,enabled,enabled_at,updated_at) VALUES(1,1,?,?)",
+                ("2026-11-07T00:00:00+00:00", "2026-11-07T00:00:00+00:00"),
+            )
+            conn.execute(
+                "UPDATE jobs SET source='brightdata_linkedin',source_posted_at=?,posted_precision='minute',experience_min_years=2,experience_max_years=4 WHERE id=1",
+                (posted,),
+            )
+            user_notifications._queue_new_matches(
+                conn, 1, "2026-11-07T00:00:00+00:00"
+            )
+        response = unittest.mock.Mock(status_code=200)
+        response.json.return_value = {"ok": True}
+        with patch.dict("os.environ", {"JOB_RADAR_TELEGRAM_BOT_TOKEN": "test-token"}), patch.object(
+            user_notifications.requests, "post", return_value=response
+        ) as post:
+            self.assertEqual(user_notifications.dispatch(self.db, 1), 1)
+
+        message = post.call_args.kwargs["json"]["text"]
+        self.assertIn("🕐 Posted: 07 Nov 2026, 1:30 PM IST", message)
+        self.assertIn("🔎 Discovered: 07 Nov 2026, 3:30 PM IST", message)
+        self.assertIn("🧾 Experience: 2-4", message)
+        self.assertIn("Source: LinkedIn", message)
+        self.assertNotIn("brightdata_linkedin", message)
+        self.assertIn("Apply → https://example.com/1", message)
 
     def test_repeated_enable_preserves_the_original_no_backlog_boundary(self):
         first = user_notifications.set_enabled(self.db, 1, True)
