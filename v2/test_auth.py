@@ -68,11 +68,11 @@ class AuthPersistenceTests(unittest.TestCase):
         self.assertIsNone(auth.verify_user(self.db_path, "person@example.com", "incorrect password value"))
         self.assertIsNone(auth.verify_user(self.db_path, "missing@example.com", "correct horse battery staple"))
 
-    def test_password_validation_accepts_five_characters_and_rejects_four(self):
-        user = auth.create_user(self.db_path, "five@example.com", "abcde")
-        self.assertEqual(auth.verify_user(self.db_path, "five@example.com", "abcde")["id"], user["id"])
+    def test_password_validation_requires_twelve_characters(self):
+        user = auth.create_user(self.db_path, "strong@example.com", "a sufficiently strong password")
+        self.assertEqual(auth.verify_user(self.db_path, "strong@example.com", "a sufficiently strong password")["id"], user["id"])
         with self.assertRaises(ValueError):
-            auth.create_user(self.db_path, "four@example.com", "abcd")
+            auth.create_user(self.db_path, "short@example.com", "abcde")
 
     def test_password_and_role_validation_reject_weak_or_unknown_values(self):
         with self.assertRaises(ValueError):
@@ -399,6 +399,11 @@ class AuthApiTests(unittest.TestCase):
             elif route.path == "/api/integrations/google-alerts/gmail/pubsub":
                 # Google authenticates Pub/Sub push using its signed OIDC identity token.
                 self.assertIn(radar.require_google_alerts_pubsub, dependency_calls, route.path)
+                self.assertNotIn(radar.require_authenticated, dependency_calls, route.path)
+                self.assertNotIn(radar.require_admin, dependency_calls, route.path)
+            elif route.path == "/api/webhooks/theirstack":
+                # TheirStack webhooks authenticate the raw body with a signed HMAC header.
+                self.assertIs(route.endpoint, radar.theirstack_job_webhook)
                 self.assertNotIn(radar.require_authenticated, dependency_calls, route.path)
                 self.assertNotIn(radar.require_admin, dependency_calls, route.path)
             elif route.path in {"/api/auth/me", "/api/auth/logout"}:

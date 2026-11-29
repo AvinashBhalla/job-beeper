@@ -29,7 +29,7 @@
           <input id="authEmail" name="email" type="email" autocomplete="username" maxlength="254" required>
           <label for="authPassword">Password</label>
           <div class="auth-password-field">
-            <input id="authPassword" name="password" type="password" autocomplete="current-password" minlength="5" maxlength="1024" required>
+            <input id="authPassword" name="password" type="password" autocomplete="current-password" maxlength="1024" required>
             <button type="button" class="auth-password-toggle" id="authPasswordToggle" aria-controls="authPassword" aria-pressed="false">Show</button>
           </div>
           <button type="submit" class="btn-pill btn-pill-primary" id="authLoginBtn">Sign in</button>
@@ -371,7 +371,7 @@
 
                 <!-- Structured fields supplied by the job source -->
                 <div class="inspector-section is-hidden" id="inspSourceDetailsSection">
-                  <span class="inspector-section-title">Naukri Listing Details</span>
+                  <span class="inspector-section-title" id="inspSourceDetailsHeading">Job Listing Details</span>
                   <div class="source-details-grid" id="inspSourceDetailsMeta"></div>
                   <span class="inspector-section-title source-key-skills-heading" id="inspSourceKeySkillsHeading">Key Skills</span>
                   <div class="opportunity-signals-row" id="inspSourceKeySkills"></div>

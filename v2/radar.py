@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import datetime as dt
 from email.utils import parsedate_to_datetime
 import hashlib
@@ -27,7 +28,7 @@ import requests
 from bs4 import BeautifulSoup, MarkupResemblesLocatorWarning
 from fastapi import BackgroundTasks, Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -36,6 +37,11 @@ from v2 import ats_directory, auth, board_discovery, board_scheduler, company_wa
 from v2.dedupe import auto_link_allowed, canonical_identity, canonical_match_score, canonicalize_url
 from v2.gemini_extractor import cached_matcher_experience, shadow_extract_jobs, shadow_status
 from v2.sqlite_store import DB_LOCK, connect as connect_sqlite, enable_wal
+from v2.skills_extractor import (
+    MAX_JOB_DESCRIPTION_CHARS,
+    description_to_text,
+    merge_description_skills,
+)
 
 ROOT = Path(__file__).resolve().parent
 DASHBOARD_PATH = ROOT.parent / "dashboard"
@@ -110,29 +116,84 @@ BRIGHTDATA_MIN_TRIGGER_INTERVAL_SECONDS = 3600
 PUBLIC_ATS_RATE_LIMIT_SOURCES = frozenset({"workday", "smartrecruiters", "workable", "keka", "darwinbox", "hirebase", "theirstack_api", "brightdata_linkedin"})
 INITIAL_SNAPSHOT_BASELINE_SOURCES = frozenset({"lever", "workday", "hirebase", "theirstack_api", "brightdata_linkedin"})
 
-app = FastAPI(title="Job Radar V2", version="2.0.0")
+app = FastAPI(
+    title="Job Radar V2",
+    version="2.0.0",
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+)
 
 cors_origins = [
     origin.strip()
-    for origin in os.getenv("JOB_RADAR_CORS_ORIGINS", "*").split(",")
-    if origin.strip()
+    for origin in os.getenv("JOB_RADAR_CORS_ORIGINS", "").split(",")
+    if origin.strip() and origin.strip() != "*"
 ]
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=cors_origins,
-    allow_credentials=False,
-    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["*"],
-)
+if cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type", "X-CSRF-Token", "X-Requested-With"],
+    )
+
+_API_SESSION_RATE_LIMIT = 300
+_API_SESSION_RATE_WINDOW_SECONDS = 60
+_API_SESSION_RATE_LOCK = threading.Lock()
+_API_SESSION_RATE_WINDOWS: dict[str, deque[float]] = {}
 
 
 @app.middleware("http")
 async def prevent_api_response_caching(request: Request, call_next):
-    response = await call_next(request)
+    rate_limited_response = None
+    if request.url.path.startswith("/api/"):
+        session_token = request.cookies.get(SESSION_COOKIE_NAME, "")
+        if session_token:
+            now_monotonic = time.monotonic()
+            session_key = hashlib.sha256(session_token.encode("utf-8")).hexdigest()
+            with _API_SESSION_RATE_LOCK:
+                if len(_API_SESSION_RATE_WINDOWS) > 10_000:
+                    oldest = sorted(
+                        _API_SESSION_RATE_WINDOWS,
+                        key=lambda key: _API_SESSION_RATE_WINDOWS[key][0]
+                        if _API_SESSION_RATE_WINDOWS[key] else now_monotonic,
+                    )[:2_000]
+                    for key in oldest:
+                        _API_SESSION_RATE_WINDOWS.pop(key, None)
+                hits = _API_SESSION_RATE_WINDOWS.setdefault(session_key, deque())
+                while hits and now_monotonic - hits[0] >= _API_SESSION_RATE_WINDOW_SECONDS:
+                    hits.popleft()
+                if len(hits) >= _API_SESSION_RATE_LIMIT:
+                    rate_limited_response = JSONResponse(
+                        {"detail": "API rate limit exceeded. Retry shortly."},
+                        status_code=429,
+                        headers={"Retry-After": "60"},
+                    )
+                else:
+                    hits.append(now_monotonic)
+    response = rate_limited_response or await call_next(request)
     if request.url.path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store"
         response.headers["Pragma"] = "no-cache"
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("X-Permitted-Cross-Domain-Policies", "none")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; "
+        "form-action 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: https:; font-src 'self' data: https:; "
+        "connect-src 'self' https: wss:; media-src 'self'",
+    )
+    if (
+        request.url.scheme == "https"
+        or request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower() == "https"
+    ):
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
     return response
 
 
@@ -1668,7 +1729,7 @@ def upsert_jobs(
                        description_format, experience_min_years,
                        experience_max_years, experience_provenance,
                        experience_confidence, title, experience_extraction_version,
-                       source_owner_user_id
+                       source_owner_user_id, source_details_json
                    FROM jobs
                    WHERE source=? AND source_job_id=?""",
                 (j["source"], j["source_job_id"]),
@@ -1678,6 +1739,25 @@ def upsert_jobs(
                 existing_owner_id = existing[13]
                 if existing_owner_id != incoming_owner_id:
                     raise ValueError("A job observation cannot change source ownership.")
+                try:
+                    previous_source_details = json.loads(existing[14] or "{}")
+                except (TypeError, json.JSONDecodeError):
+                    previous_source_details = {}
+                if not isinstance(previous_source_details, dict):
+                    previous_source_details = {}
+                incoming_source_details = source_details if isinstance(source_details, dict) else {}
+                merged_source_details = dict(previous_source_details)
+                merged_source_details.update({
+                    key: value for key, value in incoming_source_details.items()
+                    if value is not None and value != "" and value != [] and value != {}
+                })
+                source_details = merge_description_skills(
+                    merged_source_details, incoming_description,
+                )
+                j["source_details"] = source_details
+                source_details_json = json.dumps(
+                    source_details, ensure_ascii=False, sort_keys=True,
+                )
                 # Re-polls commonly return the same long job description. The
                 # experience parser is regex-heavy, so re-running it for every
                 # unchanged observation wastes CPU without changing the stored
@@ -1868,8 +1948,13 @@ def upsert_jobs(
                     else "plain"
                 )
                 source_details = j.get("source_details")
-                source_details_json = json.dumps(
+                source_details = merge_description_skills(
                     source_details if isinstance(source_details, dict) else {},
+                    incoming_description,
+                )
+                j["source_details"] = source_details
+                source_details_json = json.dumps(
+                    source_details,
                     ensure_ascii=False,
                     sort_keys=True,
                 )
@@ -3682,9 +3767,7 @@ def _linkedin_job_id(url: str) -> str | None:
 
 
 def _clean_detail_text(value: str) -> str:
-    soup = BeautifulSoup(value or "", "html.parser")
-    text = soup.get_text(" ", strip=True)
-    return re.sub(r"\s+", " ", text).strip()
+    return description_to_text(value)
 
 
 def _linkedin_job_description(url: str) -> str:
@@ -3785,7 +3868,7 @@ def _linkedin_job_description(url: str) -> str:
                 if re.search(r"\bexperience\b", text, re.I)
             ]
             pool = with_experience or unique
-            selected = max(pool, key=len)[:20000]
+            selected = max(pool, key=len)[:MAX_JOB_DESCRIPTION_CHARS]
             # LinkedIn sometimes renders its Experience field outside the
             # description element. Preserve that structured field explicitly
             # and place it first so it takes precedence over generic JD mentions.
@@ -3798,7 +3881,7 @@ def _linkedin_job_description(url: str) -> str:
                 )
                 if extract_linkedin_labeled_experience(selected) != labeled_experience:
                     selected = f"{label}. {selected}"
-            return selected[:20000]
+            return selected[:MAX_JOB_DESCRIPTION_CHARS]
 
     return ""
 
@@ -3810,7 +3893,6 @@ def enrich_linkedin_job(job: dict[str, Any]) -> dict[str, Any]:
     # Always inspect the actual LinkedIn JD when available. Search-result
     # snippets can contain unrelated numbers (or omit requirements entirely),
     # so a generic experience hit must not short-circuit JD enrichment.
-    existing_description = job.get("description") or ""
     detail = _linkedin_job_description(job.get("url", ""))
     if not detail:
         source_details = dict(job.get("source_details") or {})
@@ -3826,21 +3908,17 @@ def enrich_linkedin_job(job: dict[str, Any]) -> dict[str, Any]:
         job.pop("needs_jd_enrichment", None)
         return job
 
-    # Replace the previous captured JD section rather than appending a new
-    # copy on every poll; keep the source metadata and latest detail text.
-    existing_description = re.sub(
-        r"\s*JD:\s*.*$",
-        "",
-        existing_description,
-        flags=re.I,
-    ).strip()
-    job["description"] = (
-        f"{existing_description} JD: {detail}".strip()
-    )[:30000]
+    # The source listing already provides title/company/location separately.
+    # Store the complete posting body alone so a search-card summary cannot
+    # consume the description budget or make the expanded view look truncated.
+    job["description"] = description_to_text(detail)
+    job["description_format"] = "plain"
     source_details = dict(job.get("source_details") or {})
     source_details["linkedin_detail_fetch_status"] = "fetched"
     source_details["linkedin_details_fetched_at"] = iso(now())
+    source_details["linkedin_detail_extraction_version"] = 2
     source_details.pop("linkedin_detail_retry_at", None)
+    source_details = merge_description_skills(source_details, job["description"])
     job["source_details"] = source_details
 
     # The labeled LinkedIn metadata is more reliable than incidental years
@@ -3912,7 +3990,9 @@ def _linkedin_pending_detail_jobs(limit: int = 100) -> list[dict[str, Any]]:
                    FROM jobs
                    WHERE source='linkedin'
                      AND (source_details_json LIKE '%linkedin_detail_fetch_status%'
-                          OR description LIKE '%temporarily limiting full-description requests%')
+                          OR description LIKE '%temporarily limiting full-description requests%'
+                          OR (length(description)>=29500
+                              AND source_details_json LIKE '%linkedin_detail_fetch_status%'))
                    ORDER BY discovered_at ASC
                    LIMIT 500"""
             ).fetchall()
@@ -3930,14 +4010,25 @@ def _linkedin_pending_detail_jobs(limit: int = 100) -> list[dict[str, Any]]:
             details = {}
 
         status = str(details.get("linkedin_detail_fetch_status") or "").lower()
-        if status == "fetched":
+        description = str(row["description"] or "")
+        legacy_truncated_detail = (
+            status == "fetched"
+            and int(details.get("linkedin_detail_extraction_version") or 0) < 2
+        )
+        if status == "fetched" and not legacy_truncated_detail:
             continue
         retry_at = parse_relative(details.get("linkedin_detail_retry_at"))
         if retry_at and retry_at > current:
             continue
-        description = str(row["description"] or "")
         legacy_rate_limit_text = _linkedin_rate_limit_description_placeholder(description)
-        if status not in {"rate_limited", "retry_pending"} and not legacy_rate_limit_text:
+        if legacy_truncated_detail:
+            details["linkedin_detail_fetch_status"] = "retry_pending"
+            details.pop("linkedin_detail_retry_at", None)
+        if (
+            status not in {"rate_limited", "retry_pending"}
+            and not legacy_rate_limit_text
+            and not legacy_truncated_detail
+        ):
             continue
 
         pending.append({
@@ -4660,10 +4751,10 @@ def linkedin_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
         if status == "fetched" or (retry_at and retry_at > now()):
             job.pop("needs_jd_enrichment", None)
 
-    # Enrich independently of the final match threshold. A job can miss that
-    # threshold only because the search card omits skills that are present in
-    # its full description. Hard exclusions, location misses, and explicit
-    # experience mismatches still avoid an unnecessary detail request.
+    # Enrich independently of the final match threshold. LinkedIn's search
+    # card often omits the JD skills needed to classify an otherwise-vague
+    # title. Keep hard exclusions, location misses, and explicit experience
+    # mismatches out of the detail-request budget.
     candidates = []
     for job in jobs:
         if not job.get("needs_jd_enrichment"):
@@ -4686,18 +4777,21 @@ def linkedin_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
             str(reason).lower().startswith(hard_mismatch_prefixes)
             for reason in preliminary.get("reasons", [])
         )
-        role_or_skill_signal = any(
-            str(reason).lower().startswith(("role (", "skills:"))
-            for reason in preliminary.get("reasons", [])
-        )
-        if not hard_mismatch and (preliminary["match"] or role_or_skill_signal):
+        if not hard_mismatch:
+            # One detail request is allowed per source scan. Prefer likely
+            # profile matches, then inspect the newest vague titles so JD
+            # skills can recover category matches on this very ingestion pass.
+            job["_linkedin_detail_match_priority"] = 0 if preliminary["match"] else 1
             candidates.append(job)
 
     candidates.sort(key=lambda job: (
-        not bool(job.get("_linkedin_retry_pending")),
+        bool(job.get("_linkedin_retry_pending")),
+        int(job.get("_linkedin_detail_match_priority", 1)),
         -(parse_relative(job.get("source_posted_at")) or dt.datetime.min.replace(tzinfo=UTC)).timestamp(),
     ))
     candidates = candidates[:LINKEDIN_DETAIL_JOBS_PER_SCAN]
+    for job in candidates:
+        job.pop("_linkedin_detail_match_priority", None)
 
     with ThreadPoolExecutor(max_workers=LINKEDIN_DETAIL_WORKERS) as executor:
         futures = [executor.submit(enrich_linkedin_job, job) for job in candidates]
@@ -11777,6 +11871,9 @@ def jobs(
         item["source_details"] = (
             parsed_source_details if isinstance(parsed_source_details, dict) else {}
         )
+        item["source_details"] = merge_description_skills(
+            item["source_details"], item.get("description"),
+        )
         item["likely_match"] = bool(item.pop("evaluation_match", 0) or 0)
         score = item.pop("evaluation_score", None)
         item["match_score"] = int(score or 0)
@@ -12013,6 +12110,14 @@ def job_detail(
     if not row:
         raise HTTPException(status_code=404, detail="Job not found")
     result = dict(row)
+    try:
+        source_details = json.loads(result.pop("source_details_json", "{}") or "{}")
+    except (TypeError, json.JSONDecodeError):
+        source_details = {}
+    result["source_details"] = merge_description_skills(
+        source_details if isinstance(source_details, dict) else {},
+        result.get("description"),
+    )
     result["experience_min_years"] = (
         result.pop("evaluation_experience_min_years")
         if result.get("evaluation_experience_min_years") is not None

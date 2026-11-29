@@ -7,7 +7,6 @@ budget before starting a snapshot.
 from __future__ import annotations
 
 import datetime as dt
-import html
 import json
 import os
 import re
@@ -15,7 +14,7 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import requests
-from bs4 import BeautifulSoup
+from v2.skills_extractor import description_to_text
 
 API_BASE = "https://api.brightdata.com"
 LINKEDIN_JOBS_DATASET_ID = "gd_lpfll7v5hcqtkxl6l"
@@ -273,12 +272,7 @@ def normalize_provider_job(item: dict[str, Any]) -> dict[str, Any] | None:
         # The LinkedIn Jobs dataset returns its richest JD in
         # job_description_formatted, which may contain HTML markup. Store
         # readable plain text so expanded views never expose raw tags.
-        parsed_description = BeautifulSoup(html.unescape(description_raw), "html.parser")
-        lines = [
-            re.sub(r"\s+", " ", line).strip()
-            for line in parsed_description.get_text("\n", strip=True).splitlines()
-        ]
-        description = "\n".join(line for line in lines if line)[:6000]
+        description = description_to_text(html.unescape(description_raw))
     posted_at, precision = None, "unknown"
     for posted_value in (
         item.get("job_posted_date"), item.get("date_posted_parsed"),

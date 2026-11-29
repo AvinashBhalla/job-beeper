@@ -1569,6 +1569,8 @@
     if (!section || !metaContainer || !skillsContainer) return;
 
     const details = job.source_details || {};
+    const sourceHeading = $('inspSourceDetailsHeading');
+    if (sourceHeading) sourceHeading.textContent = `${displayJobSource(job)} Listing Details`;
     const education = details.education && typeof details.education === 'object'
       ? details.education
       : {};
