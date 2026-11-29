@@ -803,7 +803,12 @@ class MatcherTests(unittest.TestCase):
         with patch.object(radar.requests, "get", return_value=Response()):
             enriched = radar.enrich_linkedin_job(job)
 
-        self.assertIn("JD:", enriched["description"])
+        self.assertNotIn("JD:", enriched["description"])
+        self.assertEqual(enriched["description_format"], "plain")
+        self.assertIn("Python", enriched["source_details"]["key_skills"])
+        self.assertEqual(
+            enriched["source_details"]["linkedin_detail_extraction_version"], 2,
+        )
         self.assertEqual(
             radar.extract_experience(enriched["description"]),
             (5.0, None),
@@ -2758,7 +2763,16 @@ class MatcherTests(unittest.TestCase):
                     if entry["source_job_id"] == "nk-rich-description-1"
                 )
                 self.assertEqual(item["description_format"], "markdown")
-                self.assertEqual(item["source_details"], source_details)
+                self.assertEqual(
+                    item["source_details"]["key_skills"],
+                    ["python", "django", "pandas"],
+                )
+                self.assertEqual(
+                    item["source_details"]["key_skills_source"],
+                    "source_and_job_description",
+                )
+                for key, value in source_details.items():
+                    self.assertEqual(item["source_details"][key], value)
 
                 # A later legacy/plain relay record must not downgrade an
                 # already enriched Markdown description or erase metadata.
@@ -4371,7 +4385,7 @@ class SourceRegistryApiCoverageTests(unittest.TestCase):
                     payload = radar.source_status()
                 self.assertEqual(
                     {item["source"] for item in payload["sources"]},
-                    set(radar.COLLECTORS),
+                    set(radar.SOURCE_NAMES),
                 )
                 self.assertIn("ashby", {item["source"] for item in payload["sources"]})
             finally:

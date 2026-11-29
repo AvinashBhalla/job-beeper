@@ -45,6 +45,19 @@ class CompanyWatchManifestTests(unittest.TestCase):
             for row in manifest["rows"] if row["classification"] == "candidate_staged"
         ))
 
+    def test_manifest_hash_is_stable_across_windows_line_endings(self):
+        source = radar.COMPANY_WATCH_MANIFEST_PATH.read_bytes()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "manifest.csv"
+            source_lf = source.replace(b"\r\n", b"\n")
+            path.write_bytes(source_lf.replace(b"\n", b"\r\n"))
+            manifest = company_watch_manifest.parse_manifest(
+                path, radar._normalise_global_ats_candidate_url,
+            )
+        self.assertEqual(
+            manifest["manifest_sha256"], radar.COMPANY_WATCH_MANIFEST_SHA256,
+        )
+
     def test_provider_and_identity_mismatches_remain_manual(self):
         manifest = company_watch_manifest.parse_manifest(
             radar.COMPANY_WATCH_MANIFEST_PATH,

@@ -79,6 +79,29 @@ class LinkedInDescriptionRepairTests(unittest.TestCase):
             "retry_pending",
         )
 
+    def test_linkedin_description_extraction_keeps_the_complete_posting_tail(self):
+        ending = "Final qualification marker must survive extraction."
+
+        class Response:
+            status_code = 200
+            text = (
+                "<html><body><main><div class='show-more-less-html__markup'>"
+                "<p>About the job</p><p>"
+                + ("Full posting experience and responsibilities. " * 1200)
+                + "</p><ul><li>Build reliable services.</li></ul><p>"
+                + ending
+                + "</p></div></main></body></html>"
+            )
+
+        with patch.object(radar, "_linkedin_http_get", return_value=Response()):
+            description = radar._linkedin_job_description(
+                "https://www.linkedin.com/jobs/view/1234567890/"
+            )
+
+        self.assertTrue(description.endswith(ending))
+        self.assertIn("• Build reliable services.", description)
+        self.assertGreater(len(description), 50_000)
+
 
 if __name__ == "__main__":
     unittest.main()

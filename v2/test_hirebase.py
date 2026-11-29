@@ -160,7 +160,11 @@ class HirebaseClientTests(unittest.TestCase):
         summary = {"remaining": 485}
         self.assertEqual(hirebase.provider_allowance(
             summary, local_monthly_used=10, local_daily_used=2, provider_daily_used=1,
-        ), 3)
+        ), 18)
+        self.assertEqual(hirebase.provider_allowance(
+            summary, local_monthly_used=10, local_daily_used=2, provider_daily_used=1,
+            provider_daily_cap=3,
+        ), 2)
         self.assertEqual(hirebase.provider_allowance(
             {"remaining": 0}, local_monthly_used=0, local_daily_used=0, provider_daily_used=0,
         ), 0)
