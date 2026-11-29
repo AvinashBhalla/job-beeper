@@ -576,9 +576,11 @@
                   <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="darwinbox"> Darwinbox</label>
                   <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="hirebase"> Hirebase (optional, budgeted)</label>
                   <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="theirstack"> TheirStack (webhook)</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="theirstack_api"> TheirStack API polling (budgeted)</label>
                 </div>
                 <p class="auth-description" style="margin:0;">Hirebase is an optional external job index. It stays off by default, estimates every query before spending, and is capped locally at 400 results per billing period / 12 per day / 4 per ATS. Its key is server-side only. Commercial product use requires vendor licence approval.</p>
                 <p class="auth-description" style="margin:0;">TheirStack is inbound webhook-only: it does not poll the search API, but webhook events may use account credits. Enable it only after a signing secret is configured on the server and a public HTTPS callback is ready. Use a saved job search with the <code>job_new</code> event.</p>
+                <p class="auth-description" style="margin:0;">TheirStack API polling is a separate hourly backup source. In dev it is enabled with a server-only API key, capped at 8 credits/day and 200/month (one credit per returned job), leaving at least 150 of the 350 free monthly credits for other workspace use. It searches recent jobs against the configured target roles, deduplicates known TheirStack IDs, and sends results through the existing matcher. This is not a real-time delivery guarantee.</p>
                 <div class="admin-only-setting" style="display:flex;flex-direction:column;gap:6px;margin-top:var(--space-6);">
                   <label class="form-field-label" for="cfgWorkdayBoards">Workday public career boards (JSON)</label>
                   <textarea id="cfgWorkdayBoards" rows="4" spellcheck="false" placeholder='[{"url":"https://company.wd5.myworkdayjobs.com/CareerSite","company":"Company"}]' style="width:100%;font-family:var(--font-mono);font-size:12px;"></textarea>
@@ -638,6 +640,11 @@
                 <button type="button" class="btn-pill btn-pill-secondary hirebase-estimate-btn" data-provider="darwinbox">Estimate Darwinbox (free)</button>
               </div>
               <div id="hirebaseEstimateResults" class="auth-description" role="status" aria-live="polite" style="margin-top:var(--space-6);">Estimates do not consume job-result credits. Searches do.</div>
+            </div>
+            <div class="settings-block" id="theirStackApiBudgetPanel" style="margin-top:var(--space-10);">
+              <span class="settings-block-title">TheirStack API polling — development budget</span>
+              <p class="auth-description">This separate hourly poller complements the inbound webhook. Each returned job costs one TheirStack credit. The local hard cap is 8 credits per UTC day and 200 per UTC month; uncertain billable requests remain reserved. API credentials never appear in this page.</p>
+              <div id="theirStackApiBudgetStatus" class="auth-description" role="status" aria-live="polite">Loading TheirStack API configuration and local credit usage…</div>
             </div>
             <div class="settings-block" id="lastRoundDirectoryPanel" style="margin-top:var(--space-10);">
               <span class="settings-block-title">Global ATS directory seed</span>

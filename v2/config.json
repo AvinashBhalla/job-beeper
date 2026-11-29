@@ -11,7 +11,8 @@
     "workable": 120,
     "keka": 120,
     "darwinbox": 120,
-    "hirebase": 86400
+    "hirebase": 86400,
+    "theirstack_api": 3600
   },
   "locations": [
     "Bengaluru, Karnataka, India",
@@ -121,9 +122,10 @@
     "keka": false,
     "darwinbox": false,
     "hirebase": false,
-    "theirstack": false
+    "theirstack": false,
+    "theirstack_api": false
   },
-  "config_version": 18,
+  "config_version": 19,
   "workday_boards": [],
   "greenhouse_boards": [
     {

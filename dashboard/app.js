@@ -1732,6 +1732,7 @@
         darwinbox: 'Darwinbox',
         hirebase: 'Hirebase (budgeted index)',
         theirstack: 'TheirStack (webhook)',
+        theirstack_api: 'TheirStack API (budgeted polling)',
       };
       const sourceName = sourceLabels[src.source] || src.source;
       let statusBadge = `<span class="signal-pill signal-success">${SVG_ICONS.check} ACTIVE</span>`;
@@ -2434,6 +2435,7 @@
         { source: 'naukri', runtime: { running: false, error: 'Dashboard API unavailable', last_success: null }, jobs_seen: 0, new_jobs: 0 },
         { source: 'greenhouse', runtime: { running: false, error: 'Dashboard API unavailable', last_success: null }, jobs_seen: 0, new_jobs: 0 },
         { source: 'instahyre', runtime: { running: false, error: 'Dashboard API unavailable', last_success: null }, jobs_seen: 0, new_jobs: 0 },
+        { source: 'theirstack_api', runtime: { running: false, error: 'Dashboard API unavailable', last_success: null }, jobs_seen: 0, new_jobs: 0 },
       ];
     }
     if (state.activeSection === 'sourcesSection') {
@@ -2441,6 +2443,7 @@
       void loadDiscoveredBoards();
       void loadDirectoryCoverageSummary();
       void loadHirebaseBudgetStatus();
+      void loadTheirStackApiBudgetStatus();
       void loadWorkdayInventoryStatus();
       void loadBoardSchedulerStatus();
     }
@@ -2512,6 +2515,26 @@
       target.textContent = `API key: ${data.api_key_configured ? 'configured on server' : 'not configured'} · Source: ${data.source_enabled ? 'enabled' : 'disabled'} · Local budget: ${usage}/${budget.monthly_hard_cap || 400} this billing period · ${today}/${budget.daily_hard_cap || 12} today · per ATS: ${budget.per_provider_daily_cap || 4}/day (Workday ${provider.workday || 0}, Keka ${provider.keka || 0}, Darwinbox ${provider.darwinbox || 0}). Uncertain requests remain reserved.`;
     } catch (error) {
       target.textContent = error.message || 'Hirebase budget status unavailable.';
+    }
+  }
+
+  async function loadTheirStackApiBudgetStatus() {
+    if (!state.isAdmin) return;
+    const target = $('theirStackApiBudgetStatus');
+    if (!target) return;
+    try {
+      const response = await authClient.request('/theirstack-api/status', { cache: 'no-store' });
+      if (!response.ok) throw new Error(`Budget status unavailable (HTTP ${response.status}).`);
+      const data = await response.json();
+      const budget = data.budget || {};
+      const pending = Number(budget.pending_jobs || 0);
+      const uncertain = Number(budget.uncertain_requests || 0);
+      const remaining = budget.last_provider_credits_remaining != null && Number.isFinite(Number(budget.last_provider_credits_remaining))
+        ? ` · Last provider balance: ${budget.last_provider_credits_remaining}`
+        : '';
+      target.textContent = `API key: ${data.api_key_configured ? 'configured on server' : 'not configured'} · Source: ${data.source_enabled ? 'enabled' : 'disabled'} · Local usage: ${budget.locally_counted_period_credits || 0}/${budget.monthly_hard_cap || 200} this UTC month · ${budget.locally_counted_today_credits || 0}/${budget.daily_hard_cap || 8} today · pending jobs: ${pending} · uncertain reservations: ${uncertain}${remaining} · last request: ${budget.last_request_at || 'not yet run'}. Each returned job costs one provider credit.`;
+    } catch (error) {
+      target.textContent = error.message || 'TheirStack API budget status unavailable.';
     }
   }
 
@@ -3071,6 +3094,14 @@
         'Enable the optional Hirebase daily sampler in this environment? It may spend up to 12 job credits per day and 400 per billing period. Every query is estimated first. The source remains disabled until you save configuration.'
       )) {
         hirebaseSourceToggle.checked = false;
+      }
+    });
+    const theirStackApiToggle = document.querySelector('#cfgSourcesWrap input[data-source="theirstack_api"]');
+    if (theirStackApiToggle) theirStackApiToggle.addEventListener('change', () => {
+      if (theirStackApiToggle.checked && !window.confirm(
+        'Enable TheirStack API polling in this environment? Every returned job costs one provider credit. The local hard cap is 8 credits per UTC day and 200 per UTC month; provider usage from outside this app is separate. The source starts only after saving configuration.'
+      )) {
+        theirStackApiToggle.checked = false;
       }
     });
     document.querySelectorAll('.hirebase-estimate-btn').forEach(button => {

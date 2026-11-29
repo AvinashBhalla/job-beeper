@@ -15,7 +15,7 @@ This is an ingestion integration, not a freshness guarantee. TheirStack's webhoo
 - Idempotency: event ID is recorded after successful processing; provider job ID is also the stable `(source, source_job_id)` key, so duplicate events do not create duplicate listings or alerts.
 - Matching and alerts: jobs are evaluated using current admin/member preferences and existing rules. Notification delivery remains under existing per-user opt-in and delivery controls.
 - Activation: disabled by default. The admin source toggle appears as “TheirStack (webhook)”. The server secret must be configured before the toggle can be saved as enabled.
-- No `THEIRSTACK_API_KEY` is required for inbound webhook ingestion. An API key would be needed for a separate polling/API integration, which is not included.
+- No `THEIRSTACK_API_KEY` is required for inbound webhook ingestion. A separate, budgeted TheirStack API polling source is now implemented on the dev branch; see `docs/THEIRSTACK_API_POLLING_2026-11-29.md`. Polling does not replace or disable webhook ingestion.
 
 ## Setup required from the owner
 

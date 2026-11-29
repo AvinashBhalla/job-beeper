@@ -31,7 +31,7 @@ from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from v2 import ats_directory, auth, board_discovery, board_scheduler, company_watch_manifest, global_ats_discovery, google_oauth, google_alerts_gmail, google_alerts_job_verifier, hirebase, resume_parser, telegram_linking, user_preferences, user_notifications, user_applications
+from v2 import ats_directory, auth, board_discovery, board_scheduler, company_watch_manifest, global_ats_discovery, google_oauth, google_alerts_gmail, google_alerts_job_verifier, hirebase, theirstack_api, resume_parser, telegram_linking, user_preferences, user_notifications, user_applications
 
 from v2.dedupe import auto_link_allowed, canonical_identity, canonical_match_score, canonicalize_url
 from v2.gemini_extractor import cached_matcher_experience, shadow_extract_jobs, shadow_status
@@ -100,8 +100,11 @@ HIREBASE_PROVIDER_LIMIT = 4
 HIREBASE_MAX_MONTHLY_JOBS = 400
 HIREBASE_MAX_DAILY_JOBS = 12
 HIREBASE_PROVIDER_DAILY_JOBS = 4
-PUBLIC_ATS_RATE_LIMIT_SOURCES = frozenset({"workday", "smartrecruiters", "workable", "keka", "darwinbox", "hirebase"})
-INITIAL_SNAPSHOT_BASELINE_SOURCES = frozenset({"lever", "workday", "hirebase"})
+THEIRSTACK_API_MAX_MONTHLY_CREDITS = 200  # Keep 150 of the 350-credit free balance for other workspace use.
+THEIRSTACK_API_MAX_DAILY_CREDITS = 8
+THEIRSTACK_API_MAX_REQUEST_CREDITS = 8
+PUBLIC_ATS_RATE_LIMIT_SOURCES = frozenset({"workday", "smartrecruiters", "workable", "keka", "darwinbox", "hirebase", "theirstack_api"})
+INITIAL_SNAPSHOT_BASELINE_SOURCES = frozenset({"lever", "workday", "hirebase", "theirstack_api"})
 
 app = FastAPI(title="Job Radar V2", version="2.0.0")
 
@@ -245,6 +248,8 @@ def _merge_config(defaults: dict[str, Any], current: dict[str, Any]) -> dict[str
     # enable inbound ingestion during a config migration.
     if current_version < 18 <= default_version:
         merged.setdefault("source_enabled", {})["theirstack"] = False
+    # Version 19 adds budgeted TheirStack API polling. The environment's
+    # explicit repository default decides whether it is enabled (dev only).
     if isinstance(defaults.get("source_enabled"), dict):
         merged["source_enabled"] = {
             **defaults.get("source_enabled", {}),
@@ -622,6 +627,7 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
         "darwinbox": bool(source_enabled.get("darwinbox", False)),
         "hirebase": bool(source_enabled.get("hirebase", False)),
         "theirstack": bool(source_enabled.get("theirstack", False)),
+        "theirstack_api": bool(source_enabled.get("theirstack_api", False)),
     }
     if config["source_enabled"]["hirebase"] and not hirebase.api_key_configured():
         raise HTTPException(status_code=422, detail="Configure HIREBASE_API_KEY in the isolated server environment before enabling Hirebase.")
@@ -629,6 +635,11 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(
             status_code=422,
             detail="Configure a TheirStack webhook signing secret of at least 16 characters on the server before enabling TheirStack.",
+        )
+    if config["source_enabled"]["theirstack_api"] and not theirstack_api.api_key_configured():
+        raise HTTPException(
+            status_code=422,
+            detail="Configure THEIRSTACK_API_KEY in the isolated server environment before enabling TheirStack API polling.",
         )
     if config["source_enabled"]["workday"] and not normalized_workday_boards:
         raise HTTPException(
@@ -662,6 +673,7 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
             "keka": 120,
             "darwinbox": 120,
             "hirebase": 86400,
+            "theirstack_api": 3600,
         }.items()
     }
 
@@ -1221,6 +1233,30 @@ def init_db() -> None:
             processed_at TEXT NOT NULL
         )
         """)
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS theirstack_api_usage_ledger (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT NOT NULL,
+            period_start TEXT NOT NULL,
+            requested_credits INTEGER NOT NULL,
+            charged_credits INTEGER,
+            reserved_credits INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL,
+            provider_remaining INTEGER,
+            response_verified INTEGER NOT NULL DEFAULT 0
+        )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_theirstack_api_usage_period ON theirstack_api_usage_ledger(period_start, created_at)")
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS theirstack_api_job_queue (
+            provider_job_id TEXT PRIMARY KEY,
+            payload_json TEXT NOT NULL,
+            discovered_at TEXT NOT NULL,
+            received_at TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending'
+        )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_theirstack_api_job_queue_status ON theirstack_api_job_queue(status, received_at)")
         conn.execute("""
         CREATE TABLE IF NOT EXISTS source_feed_state (
             source TEXT PRIMARY KEY,
@@ -3873,7 +3909,7 @@ def match_details(job: dict[str, Any], config: dict[str, Any] | None = None) -> 
     title = job.get("title") or ""
     description = job.get("description") or ""
     structured_skill_text = ""
-    if str(job.get("source") or "").casefold() == "theirstack":
+    if str(job.get("source") or "").casefold() in {"theirstack", "theirstack_api"}:
         source_details = job.get("source_details")
         if not isinstance(source_details, dict):
             raw_source_details = job.get("source_details_json")
@@ -4207,7 +4243,8 @@ def restore_source_rate_limit_state(source: str) -> None:
     if detected_at is None:
         log.warning("%s: skipped invalid persisted rate-limit timestamp", source)
         return
-    cooldown_seconds = max(60, min(3600, int(row[3] or 300)))
+    maximum_cooldown = 21_600 if source == "theirstack_api" else 3600
+    cooldown_seconds = max(60, min(maximum_cooldown, int(row[3] or 300)))
     remaining = max(0.0, cooldown_seconds - max(0.0, (now() - detected_at).total_seconds()))
     runtime["rate_limit_detected_at"] = iso(detected_at)
     runtime["rate_limit_cooldown_seconds"] = cooldown_seconds
@@ -7216,6 +7253,278 @@ def hirebase_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
     return jobs
 
 
+def _theirstack_api_period_start(at: dt.datetime | None = None) -> str:
+    current = at or dt.datetime.now(UTC)
+    current = current.astimezone(UTC)
+    return current.replace(day=1, hour=0, minute=0, second=0, microsecond=0).isoformat()
+
+
+def _theirstack_api_reserve(period_start: str, today_start: str) -> tuple[int, int] | None:
+    """Atomically reserve the full requested limit against local hard caps."""
+    with db_lock, connect_sqlite(DB_PATH) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            """SELECT
+                 COALESCE(SUM(CASE WHEN period_start=? AND status IN ('reserved','unknown','complete_unverified','complete')
+                                   THEN CASE WHEN status IN ('reserved','unknown','complete_unverified')
+                                             THEN reserved_credits ELSE COALESCE(charged_credits,0) END ELSE 0 END),0),
+                 COALESCE(SUM(CASE WHEN created_at>=? AND status IN ('reserved','unknown','complete_unverified','complete')
+                                   THEN CASE WHEN status IN ('reserved','unknown','complete_unverified')
+                                             THEN reserved_credits ELSE COALESCE(charged_credits,0) END ELSE 0 END),0)
+               FROM theirstack_api_usage_ledger
+               WHERE status IN ('reserved','unknown','complete_unverified','complete')""",
+            (period_start, today_start),
+        ).fetchone()
+        monthly_used, daily_used = int(row[0] or 0), int(row[1] or 0)
+        request_limit = min(
+            THEIRSTACK_API_MAX_REQUEST_CREDITS,
+            THEIRSTACK_API_MAX_MONTHLY_CREDITS - monthly_used,
+            THEIRSTACK_API_MAX_DAILY_CREDITS - daily_used,
+        )
+        if request_limit <= 0:
+            conn.rollback()
+            return None
+        cursor = conn.execute(
+            """INSERT INTO theirstack_api_usage_ledger(
+                   created_at,period_start,requested_credits,charged_credits,
+                   reserved_credits,status,provider_remaining,response_verified
+               ) VALUES(?,?,?,NULL,?,'reserved',NULL,0)""",
+            (iso(now()), period_start, request_limit, request_limit),
+        )
+        conn.commit()
+        return int(cursor.lastrowid), request_limit
+
+
+def _theirstack_api_finish_reservation(
+    reservation_id: int,
+    *,
+    metering: dict[str, int] | None = None,
+    uncertain: bool = False,
+    successful: bool = False,
+) -> None:
+    if metering is not None:
+        status = "complete"
+        charged = int(metering["charged"])
+        reserved = 0
+        remaining: int | None = int(metering["remaining"])
+        verified = 1
+    elif uncertain:
+        status, charged, reserved, remaining, verified = "unknown", None, THEIRSTACK_API_MAX_REQUEST_CREDITS, None, 0
+    elif successful:
+        status, charged, reserved, remaining, verified = "complete_unverified", None, None, None, 0
+    else:
+        status, charged, reserved, remaining, verified = "failed", 0, 0, None, 0
+    with db_lock, connect_sqlite(DB_PATH) as conn:
+        if uncertain:
+            conn.execute(
+                """UPDATE theirstack_api_usage_ledger
+                   SET status=?,charged_credits=?,reserved_credits=requested_credits,
+                       provider_remaining=?,response_verified=? WHERE id=?""",
+                (status, charged, remaining, verified, reservation_id),
+            )
+        elif successful and metering is None:
+            conn.execute(
+                """UPDATE theirstack_api_usage_ledger
+                   SET status=?,charged_credits=NULL,reserved_credits=requested_credits,
+                       provider_remaining=NULL,response_verified=0 WHERE id=?""",
+                (status, reservation_id),
+            )
+        else:
+            conn.execute(
+                """UPDATE theirstack_api_usage_ledger
+                   SET status=?,charged_credits=?,reserved_credits=?,
+                       provider_remaining=?,response_verified=? WHERE id=?""",
+                (status, charged, reserved, remaining, verified, reservation_id),
+            )
+        conn.commit()
+
+
+def _theirstack_api_pending_jobs() -> list[dict[str, Any]]:
+    with connect_sqlite(DB_PATH) as conn:
+        rows = conn.execute(
+            """SELECT provider_job_id,payload_json FROM theirstack_api_job_queue
+               WHERE status='pending' ORDER BY received_at LIMIT 50"""
+        ).fetchall()
+    normalized: list[dict[str, Any]] = []
+    pending_ids: list[str] = []
+    rejected_ids: list[str] = []
+    for row in rows:
+        provider_id = str(row[0])
+        try:
+            raw = json.loads(row[1])
+        except (TypeError, json.JSONDecodeError):
+            raw = None
+        parsed = theirstack_api.normalize_provider_job(raw) if isinstance(raw, dict) else None
+        if not parsed:
+            rejected_ids.append(provider_id)
+            continue
+        normalized.append(normalize_job(
+            "theirstack_api", parsed["source_job_id"], parsed["company"],
+            parsed["title"], parsed["location"], parsed["url"],
+            parsed["posted_at"], parsed["posted_precision"], parsed["description"],
+            description_format="markdown", source_details=parsed["source_details"],
+        ))
+        pending_ids.append(provider_id)
+    if rejected_ids:
+        with db_lock, connect_sqlite(DB_PATH) as conn:
+            conn.executemany(
+                "UPDATE theirstack_api_job_queue SET status='rejected' WHERE provider_job_id=?",
+                ((provider_id,) for provider_id in rejected_ids),
+            )
+            conn.commit()
+    source_state.setdefault("theirstack_api", {})["pending_job_ids"] = pending_ids
+    return normalized
+
+
+def _theirstack_api_commit_pending_jobs() -> None:
+    pending_ids = source_state.setdefault("theirstack_api", {}).pop("pending_job_ids", [])
+    if not isinstance(pending_ids, list) or not pending_ids:
+        return
+    clean_ids = [str(value) for value in pending_ids if isinstance(value, (str, int)) and str(value).isdigit()]
+    if not clean_ids:
+        return
+    with db_lock, connect_sqlite(DB_PATH) as conn:
+        conn.executemany(
+            "UPDATE theirstack_api_job_queue SET status='ingested' WHERE provider_job_id=? AND status='pending'",
+            ((provider_id,) for provider_id in clean_ids),
+        )
+        conn.commit()
+
+
+def _theirstack_api_known_ids() -> list[int]:
+    with connect_sqlite(DB_PATH) as conn:
+        job_rows = conn.execute(
+            """SELECT source_job_id FROM jobs
+               WHERE source IN ('theirstack_api','theirstack')
+               ORDER BY discovered_at DESC LIMIT 500"""
+        ).fetchall()
+        queue_rows = conn.execute(
+            "SELECT provider_job_id FROM theirstack_api_job_queue ORDER BY received_at DESC LIMIT 100"
+        ).fetchall()
+        webhook_rows = conn.execute(
+            "SELECT provider_job_id FROM theirstack_webhook_events ORDER BY received_at DESC LIMIT 300"
+        ).fetchall()
+    ids: list[int] = []
+    for row in (*job_rows, *queue_rows, *webhook_rows):
+        value = str(row[0] or "")
+        if value.isdigit():
+            number = int(value)
+            if number > 0 and number not in ids:
+                ids.append(number)
+    return ids[:800]
+
+
+def _tracked_theirstack_api_request(method: str, endpoint: str, **kwargs):
+    """Measure the request without logging its bearer token or payload."""
+    started_monotonic = time.monotonic()
+    try:
+        response = requests.request(method, endpoint, **kwargs)
+    except Exception:
+        _record_source_request(
+            "theirstack_api", status_code=None,
+            duration_ms=(time.monotonic() - started_monotonic) * 1000,
+            exception=True,
+        )
+        raise
+    _record_source_request(
+        "theirstack_api", status_code=getattr(response, "status_code", None),
+        duration_ms=(time.monotonic() - started_monotonic) * 1000,
+    )
+    return response
+
+
+def theirstack_api_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
+    """Hourly, title-targeted TheirStack API poll under local credit hard caps."""
+    if not theirstack_api.api_key_configured():
+        raise RuntimeError("TheirStack API source enabled but THEIRSTACK_API_KEY is not configured")
+
+    # Recover any response persisted by a previous interrupted source run before
+    # spending more provider credits.
+    pending_jobs = _theirstack_api_pending_jobs()
+    if pending_jobs:
+        return pending_jobs
+
+    poll_started = dt.datetime.now(UTC)
+    period_start = _theirstack_api_period_start(poll_started)
+    today_start = poll_started.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+    reservation = _theirstack_api_reserve(period_start, today_start)
+    if reservation is None:
+        log.info("theirstack_api: poll skipped; local daily or monthly credit cap reached")
+        return []
+    reservation_id, request_limit = reservation
+
+    titles: list[str] = []
+    seen_titles: set[str] = set()
+    for value in config.get("target_roles", []):
+        if not isinstance(value, str):
+            continue
+        title = re.sub(r"\s+", " ", value).strip()[:100]
+        identity = title.casefold()
+        if title and "," not in title and identity not in seen_titles:
+            seen_titles.add(identity)
+            titles.append(title)
+        if len(titles) >= 40:
+            break
+    payload: dict[str, Any] = {
+        "posted_at_max_age_days": 14,
+        "discovered_at_max_age_days": 1,
+        "limit": request_limit,
+        "offset": 0,
+        "include_total_results": False,
+        "is_closed": False,
+    }
+    if titles:
+        payload["job_title_or"] = titles
+    known_ids = _theirstack_api_known_ids()
+    if known_ids:
+        payload["job_id_not"] = known_ids
+
+    try:
+        raw_jobs, metering = theirstack_api.search(
+            payload, requester=_tracked_theirstack_api_request,
+        )
+    except theirstack_api.TheirStackApiError as exc:
+        response = getattr(exc, "response", None)
+        status_code = getattr(response, "status_code", None)
+        uncertain = response is None or (status_code is not None and status_code >= 500) or status_code == 200
+        _theirstack_api_finish_reservation(reservation_id, uncertain=uncertain)
+        _record_source_page("theirstack_api", False)
+        if status_code == 429:
+            _set_source_rate_limit("theirstack_api", response, default_seconds=900, maximum_seconds=21_600)
+        if status_code in {401, 402, 403}:
+            raise RuntimeError(f"TheirStack API authentication, permission, or credit failure: {exc}") from exc
+        raise RuntimeError(str(exc)) from exc
+
+    _theirstack_api_finish_reservation(reservation_id, metering=metering, successful=True)
+    _record_source_page("theirstack_api", True)
+    received_at = iso(now()) or ""
+    if raw_jobs:
+        with db_lock, connect_sqlite(DB_PATH) as conn:
+            for item in raw_jobs:
+                raw_id = item.get("id")
+                if isinstance(raw_id, bool) or raw_id in (None, ""):
+                    continue
+                try:
+                    provider_id = str(int(raw_id))
+                except (TypeError, ValueError):
+                    continue
+                if int(provider_id) <= 0:
+                    continue
+                conn.execute(
+                    """INSERT OR IGNORE INTO theirstack_api_job_queue(
+                           provider_job_id,payload_json,discovered_at,received_at,status
+                       ) VALUES(?,?,?,?, 'pending')""",
+                    (provider_id, json.dumps(item, ensure_ascii=False, separators=(",", ":")),
+                     _text_or_empty(item.get("discovered_at")), received_at),
+                )
+            conn.commit()
+    return _theirstack_api_pending_jobs()
+
+
+def _text_or_empty(value: Any) -> str:
+    return value.strip()[:80] if isinstance(value, str) else ""
+
+
 COLLECTORS = {
     "linkedin": linkedin_collect,
     "naukri": lambda config: naukri_collect(),
@@ -7229,6 +7538,7 @@ COLLECTORS = {
     "keka": keka_collect,
     "darwinbox": darwinbox_collect,
     "hirebase": hirebase_collect,
+    "theirstack_api": theirstack_api_collect,
 }
 SOURCE_NAMES = (*tuple(COLLECTORS), "theirstack")
 
@@ -7258,6 +7568,8 @@ def run_source(
     runtime_at_start = source_state.setdefault(source, {})
     if source == "hirebase":
         runtime_at_start.pop("pending_watermarks", None)
+    elif source == "theirstack_api":
+        runtime_at_start.pop("pending_job_ids", None)
     elif source == "workday":
         runtime_at_start.pop("pending_board_states", None)
     runtime_at_start["running"] = True
@@ -7323,6 +7635,8 @@ def run_source(
             )
         if source == "hirebase":
             _hirebase_commit_pending_watermarks()
+        elif source == "theirstack_api":
+            _theirstack_api_commit_pending_jobs()
         elif source == "workday":
             _workday_commit_pending_board_states()
         board_baseline_suppressed = suppress_activated_board_inventory(source)
@@ -7773,6 +8087,7 @@ async def startup() -> None:
     restore_source_rate_limit_state("keka")
     restore_source_rate_limit_state("darwinbox")
     restore_source_rate_limit_state("hirebase")
+    restore_source_rate_limit_state("theirstack_api")
     ensure_runtime_config()
     config = get_config()
     refresh_job_evaluations(config)
@@ -10142,6 +10457,60 @@ def deactivate_discovered_board(board_id: int):
         "source_enabled": bool(saved.get("source_enabled", {}).get(source)),
         "remaining_boards": len(remaining),
         "takes_effect_next_poll": True,
+    }
+
+
+@app.get("/api/theirstack-api/status", dependencies=[Depends(require_admin)])
+def theirstack_api_status():
+    """Return safe poller and local-credit status without exposing the bearer key."""
+    config = get_config()
+    current = dt.datetime.now(UTC)
+    period_start = _theirstack_api_period_start(current)
+    today_start = current.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+    with connect_sqlite(DB_PATH) as conn:
+        usage = conn.execute(
+            """SELECT
+                 COALESCE(SUM(CASE WHEN period_start=? AND status IN ('reserved','unknown','complete_unverified','complete')
+                                   THEN CASE WHEN status IN ('reserved','unknown','complete_unverified')
+                                             THEN reserved_credits ELSE COALESCE(charged_credits,0) END ELSE 0 END),0),
+                 COALESCE(SUM(CASE WHEN created_at>=? AND status IN ('reserved','unknown','complete_unverified','complete')
+                                   THEN CASE WHEN status IN ('reserved','unknown','complete_unverified')
+                                             THEN reserved_credits ELSE COALESCE(charged_credits,0) END ELSE 0 END),0),
+                 SUM(CASE WHEN period_start=? AND status IN ('unknown','complete_unverified') THEN 1 ELSE 0 END),
+                 COUNT(*),MAX(created_at)
+               FROM theirstack_api_usage_ledger""",
+            (period_start, today_start, period_start),
+        ).fetchone()
+        latest = conn.execute(
+            """SELECT provider_remaining FROM theirstack_api_usage_ledger
+               WHERE provider_remaining IS NOT NULL ORDER BY id DESC LIMIT 1"""
+        ).fetchone()
+        pending = conn.execute(
+            "SELECT COUNT(*) FROM theirstack_api_job_queue WHERE status='pending'"
+        ).fetchone()
+    monthly_used = int(usage[0] or 0)
+    daily_used = int(usage[1] or 0)
+    return {
+        "api_key_configured": theirstack_api.api_key_configured(),
+        "source_enabled": bool(config.get("source_enabled", {}).get("theirstack_api", False)),
+        "poll_seconds": int(config.get("poll_seconds", {}).get("theirstack_api", 3600)),
+        "budget": {
+            "monthly_hard_cap": THEIRSTACK_API_MAX_MONTHLY_CREDITS,
+            "daily_hard_cap": THEIRSTACK_API_MAX_DAILY_CREDITS,
+            "max_request_credits": THEIRSTACK_API_MAX_REQUEST_CREDITS,
+            "free_monthly_allowance": 350,
+            "reserved_for_other_workspace_use": 150,
+            "locally_counted_period_credits": monthly_used,
+            "locally_counted_today_credits": daily_used,
+            "remaining_local_monthly_credits": max(0, THEIRSTACK_API_MAX_MONTHLY_CREDITS - monthly_used),
+            "remaining_local_daily_credits": max(0, THEIRSTACK_API_MAX_DAILY_CREDITS - daily_used),
+            "uncertain_requests": int(usage[2] or 0),
+            "ledger_rows": int(usage[3] or 0),
+            "last_request_at": usage[4],
+            "last_provider_credits_remaining": int(latest[0]) if latest and latest[0] is not None else None,
+            "pending_jobs": int(pending[0] or 0) if pending else 0,
+        },
+        "note": "Hourly dev-only backup polling. Each returned job costs one TheirStack credit; webhook/API usage outside this app is not counted in the local ledger.",
     }
 
 
