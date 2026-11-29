@@ -507,8 +507,16 @@
 
   function displayJobSource(job) {
     const source = String(job?.source || '').trim().toLowerCase();
-    const provider = String(job?.source_details?.job_board || '').trim().toLowerCase();
-    if (source === 'linkedin' || source === 'brightdata_linkedin' || (source === 'hirebase' && provider === 'linkedin')) {
+    const details = job?.source_details || {};
+    const provider = String(details.job_board || details.provider || '').trim().toLowerCase();
+    const linkedInSources = new Set([
+      'linkedin',
+      'brightdata_linkedin',
+      'hirebase_linkedin',
+      'theirstack_linkedin',
+      'theirstack_api_linkedin',
+    ]);
+    if (linkedInSources.has(source) || (['hirebase', 'theirstack', 'theirstack_api'].includes(source) && provider === 'linkedin')) {
       return 'LinkedIn';
     }
     return String(job?.source || 'Direct').replace(/_/g, ' ');
