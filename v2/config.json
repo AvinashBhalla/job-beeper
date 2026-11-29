@@ -125,9 +125,9 @@
     "hirebase": false,
     "theirstack": false,
     "theirstack_api": false,
-    "brightdata_linkedin": false
+    "brightdata_linkedin": true
   },
-  "config_version": 23,
+  "config_version": 24,
   "workday_boards": [],
   "greenhouse_boards": [
     {

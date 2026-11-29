@@ -366,6 +366,12 @@ def _merge_config(defaults: dict[str, Any], current: dict[str, Any]) -> dict[str
         merged.setdefault("poll_seconds", {})["brightdata_linkedin"] = max(
             120, int(defaults.get("poll_seconds", {}).get("brightdata_linkedin", 120) or 120)
         )
+    # Version 24 enables the already-configured, budgeted LinkedIn backup in
+    # production. Its API key and monthly/daily record caps remain mandatory.
+    if current_version < 24 <= default_version:
+        merged.setdefault("source_enabled", {})["brightdata_linkedin"] = bool(
+            defaults.get("source_enabled", {}).get("brightdata_linkedin", False)
+        )
     return merged
 
 
