@@ -1614,6 +1614,24 @@ class MatcherTests(unittest.TestCase):
         self.assertEqual(merged["poll_seconds"]["naukri"], 420)
         self.assertEqual(merged["require_explicit_experience_for_alerts"], False)
 
+    def test_v23_config_migrates_brightdata_to_two_minute_polling(self):
+        defaults = {
+            "config_version": 23,
+            "poll_seconds": {"brightdata_linkedin": 120, "theirstack_api": 3600},
+            "source_enabled": {"brightdata_linkedin": True},
+        }
+        previous = {
+            "config_version": 22,
+            "poll_seconds": {"brightdata_linkedin": 300, "theirstack_api": 1800},
+            "source_enabled": {"brightdata_linkedin": True},
+        }
+
+        merged = _merge_config(defaults, previous)
+
+        self.assertEqual(merged["config_version"], 23)
+        self.assertEqual(merged["poll_seconds"]["brightdata_linkedin"], 120)
+        self.assertEqual(merged["poll_seconds"]["theirstack_api"], 1800)
+
     def test_linkedin_request_budget_defaults_are_conservative(self):
         self.assertEqual(radar.LINKEDIN_MIN_REQUEST_INTERVAL_SECONDS, 4.0)
         self.assertEqual(radar.LINKEDIN_FAST_TARGETS_PER_SCAN, 2)

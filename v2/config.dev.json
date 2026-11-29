@@ -8,7 +8,7 @@
     "lever": 1800,
     "hirebase": 300,
     "theirstack_api": 3600,
-    "brightdata_linkedin": 300
+    "brightdata_linkedin": 120
   },
   "locations": [
     "Bengaluru, Karnataka, India",
@@ -117,7 +117,7 @@
     "theirstack_api": true,
     "brightdata_linkedin": true
   },
-  "config_version": 22,
+  "config_version": 23,
   "greenhouse_boards": [
     {
       "token": "coinbase",

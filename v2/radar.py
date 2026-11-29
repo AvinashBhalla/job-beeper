@@ -360,6 +360,12 @@ def _merge_config(defaults: dict[str, Any], current: dict[str, Any]) -> dict[str
         merged.setdefault("poll_seconds", {})["hirebase"] = max(
             300, int(defaults.get("poll_seconds", {}).get("hirebase", 300) or 300)
         )
+    # Version 23 checks Bright Data's LinkedIn fallback every two minutes.
+    # Provider usage is still bounded by its existing daily/monthly hard caps.
+    if current_version < 23 <= default_version:
+        merged.setdefault("poll_seconds", {})["brightdata_linkedin"] = max(
+            120, int(defaults.get("poll_seconds", {}).get("brightdata_linkedin", 120) or 120)
+        )
     return merged
 
 
