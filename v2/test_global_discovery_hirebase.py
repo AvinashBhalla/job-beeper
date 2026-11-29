@@ -110,6 +110,7 @@ class HirebaseLedgerTests(unittest.TestCase):
              patch.object(hirebase, "usage_summary", return_value=dict(self.usage)), \
              patch.object(hirebase, "estimate", side_effect=estimate), \
              patch.object(hirebase, "search", side_effect=search), \
+             patch.object(radar, "_hirebase_linkedin_fallback_needed", return_value=True), \
              patch.object(radar, "source_state", state), \
              patch.object(radar, "_record_source_page"), \
              patch.object(radar, "_record_source_board"):
@@ -146,6 +147,7 @@ class HirebaseLedgerTests(unittest.TestCase):
              patch.object(hirebase, "usage_summary", return_value=dict(self.usage)), \
              patch.object(hirebase, "estimate", side_effect=lambda payload, requester=None: calls.append(payload["job_board"][0]) or 0), \
              patch.object(hirebase, "search", side_effect=AssertionError("search must not run for zero estimate")), \
+             patch.object(radar, "_hirebase_linkedin_fallback_needed", return_value=True), \
              patch.object(radar, "source_state", {}), \
              patch.object(radar, "_record_source_page"), \
              patch.object(radar, "_record_source_board"):
@@ -164,7 +166,14 @@ class HirebaseLedgerTests(unittest.TestCase):
         def estimate(payload, requester=None):
             calls.append(payload["job_board"][0])
             return 1
-        with patch.object(hirebase, "api_key_configured", return_value=True),              patch.object(hirebase, "usage_summary", return_value=dict(self.usage)),              patch.object(hirebase, "estimate", side_effect=estimate),              patch.object(hirebase, "search", side_effect=exc),              patch.object(radar, "_set_source_rate_limit") as set_limit,              patch.object(radar, "_record_source_page"),              patch.object(radar, "_record_source_board"):
+        with patch.object(hirebase, "api_key_configured", return_value=True), \
+             patch.object(hirebase, "usage_summary", return_value=dict(self.usage)), \
+             patch.object(hirebase, "estimate", side_effect=estimate), \
+             patch.object(hirebase, "search", side_effect=exc), \
+             patch.object(radar, "_hirebase_linkedin_fallback_needed", return_value=True), \
+             patch.object(radar, "_set_source_rate_limit") as set_limit, \
+             patch.object(radar, "_record_source_page"), \
+             patch.object(radar, "_record_source_board"):
             jobs = radar.hirebase_collect({})
         self.assertEqual(jobs, [])
         self.assertEqual(calls, ["linkedin"])
