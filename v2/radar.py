@@ -7817,7 +7817,9 @@ def brightdata_linkedin_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
     now_iso = current.isoformat()
     with connect_sqlite(DB_PATH) as conn:
         last = conn.execute(
-            "SELECT created_at FROM brightdata_linkedin_usage_ledger ORDER BY id DESC LIMIT 1"
+            """SELECT created_at FROM brightdata_linkedin_usage_ledger
+               WHERE status IN ('running','unknown','complete')
+               ORDER BY id DESC LIMIT 1"""
         ).fetchone()
     if last:
         try:
