@@ -701,6 +701,20 @@
   function displayJobSource(job) {
     const source = String(job?.source || '').trim().toLowerCase();
     const details = job?.source_details || {};
+    const board = String(details.job_board || '').trim().toLowerCase();
+    const boardLabels = {
+      linkedin: 'LinkedIn', naukri: 'Naukri', indeed: 'Indeed', instahyre: 'Instahyre',
+      hiringcafe: 'HiringCafe', interndoor: 'InternDoor', wellfound: 'Wellfound', arc: 'Arc',
+      flexjobs: 'FlexJobs', weworkremotely: 'We Work Remotely', remoteok: 'Remote OK',
+      jobicy: 'Jobicy', himalayas: 'Himalayas', cutshort: 'Cutshort', hirist: 'Hirist',
+      foundit: 'Foundit', peerlist: 'Peerlist', welcometothejungle: 'Welcome to the Jungle',
+      jobspresso: 'Jobspresso', 'remote.co': 'Remote.co', justremote: 'JustRemote',
+      virtualvocations: 'Virtual Vocations', skipthedrive: 'SkipTheDrive', pangian: 'Pangian',
+      workingnomads: 'Working Nomads', remotive: 'Remotive', powertofly: 'PowerToFly',
+      dribbble: 'Dribbble', landingjobs: 'Landing.jobs', careervault: 'CareerVault',
+      authenticjobs: 'Authentic Jobs', upwork: 'Upwork',
+    };
+    if (boardLabels[board]) return boardLabels[board];
     const provider = String(details.job_board || details.provider || '').trim().toLowerCase();
     const linkedInSources = new Set([
       'linkedin',
@@ -712,6 +726,7 @@
     if (linkedInSources.has(source) || (['hirebase', 'theirstack', 'theirstack_api'].includes(source) && provider === 'linkedin')) {
       return 'LinkedIn';
     }
+    if (source === 'theirstack_api' && !board) return 'LinkedIn';
     const publicSourceLabels = {
       remoteok: 'Remote OK',
       himalayas: 'Himalayas',
@@ -1457,6 +1472,7 @@
         target = $('jobsSection');
         setPortalRoute('jobs');
       }
+      const activeSectionChanged = state.activeSection !== target.id;
       state.activeSection = target.id;
 
       pageViews.forEach(view => {
@@ -1492,6 +1508,11 @@
         void loadSourceStatusTelemetry();
         loadOpenSourceTools();
       }
+
+      // Hash-based views share the document scroll position. Reset it when the
+      // active page changes so a long Jobs Feed scroll cannot open Source Health
+      // halfway down the page or leave its header off screen.
+      if (activeSectionChanged) window.scrollTo(0, 0);
 
       if (updateRoute) {
         const route =
@@ -2251,7 +2272,7 @@
     const metaContainer = $('inspSourceDetailsMeta');
     const skillsContainer = $('inspSourceKeySkills');
     if (!section || !metaContainer || !skillsContainer) return;
-    const sourceLabel = sourceLabels[job.source];
+    const sourceLabel = displayJobSource(job) || sourceLabels[job.source];
     if (title) title.textContent = sourceLabel ? `${sourceLabel} Listing Details` : 'Listing Details';
 
     const details = job.source_details || {};

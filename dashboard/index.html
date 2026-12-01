@@ -723,7 +723,7 @@
                 </div>
                 <p class="auth-description" style="margin:0;">Hirebase is used only as a LinkedIn backup when configured LinkedIn collection paths cannot provide results. Queries are estimated before search and locally capped at 500 returned jobs per billing period / 20 per day. Its key is server-side only.</p>
                 <p class="auth-description" style="margin:0;">TheirStack is inbound webhook-only: it does not poll the search API, but webhook events may use account credits. Enable it only after a signing secret is configured on the server and a public HTTPS callback is ready. Use a saved job search with the <code>job_new</code> event.</p>
-                <p class="auth-description" style="margin:0;">TheirStack API polling is a separate hourly LinkedIn backup source. It uses a server-only key, is capped locally at 8 credits per day and 200 per UTC month, searches recent jobs against configured target roles, and sends results through the existing matcher. Each returned job costs one provider credit; this does not guarantee real-time delivery.</p>
+                <p class="auth-description" style="margin:0;">TheirStack API checks LinkedIn and supported job-board domains every 15 minutes under a server-only key. Usage is capped locally at 8 credits per UTC day and 200 per UTC month. Results include source-board attribution and go through the existing matcher. Each returned job costs one provider credit; source coverage and indexing delay vary, so this does not guarantee real-time delivery.</p>
                 <div class="admin-only-setting" style="display:flex;flex-direction:column;gap:6px;margin-top:var(--space-6);">
                   <label class="form-field-label" for="cfgWorkdayBoards">Workday public career boards (JSON)</label>
                   <textarea id="cfgWorkdayBoards" rows="4" spellcheck="false" placeholder='[{"url":"https://company.wd5.myworkdayjobs.com/CareerSite","company":"Company"}]' style="width:100%;font-family:var(--font-mono);font-size:12px;"></textarea>
@@ -830,8 +830,8 @@
             </div>
 
             <div class="settings-block" id="theirStackApiBudgetPanel" style="margin-top:var(--space-10);">
-              <span class="settings-block-title">TheirStack LinkedIn fallback budget</span>
-              <p class="auth-description">This hourly LinkedIn backup complements the primary collector. Each returned job uses one credit; local limits are 8 credits per UTC day and 200 per UTC month. Uncertain requests remain reserved. API credentials stay on the server.</p>
+              <span class="settings-block-title">TheirStack portal coverage budget</span>
+              <p class="auth-description">TheirStack checks LinkedIn and supported job-board domains every 15 minutes. Each returned job uses one credit; local limits are 8 credits per UTC day and 200 per UTC month. Uncertain requests remain reserved. API credentials stay on the server.</p>
               <div id="theirStackApiBudgetStatus" class="auth-description" role="status" aria-live="polite">Loading TheirStack API configuration and local credit usage…</div>
             </div>
 

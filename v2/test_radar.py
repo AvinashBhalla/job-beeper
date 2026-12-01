@@ -1950,6 +1950,26 @@ class MatcherTests(unittest.TestCase):
         self.assertFalse(merged["source_enabled"]["weworkremotely"])
         self.assertEqual(merged["jobicy_boards"], defaults["jobicy_boards"])
 
+    def test_v27_config_moves_theirstack_portal_polling_to_fifteen_minutes(self):
+        defaults = {
+            "config_version": 27,
+            "poll_seconds": {"theirstack_api": 900},
+            "source_enabled": {"theirstack_api": True},
+        }
+        previous = {
+            "config_version": 26,
+            "poll_seconds": {"theirstack_api": 3600},
+            "source_enabled": {"theirstack_api": True},
+        }
+        migrated = _merge_config(defaults, previous)
+        self.assertEqual(migrated["poll_seconds"]["theirstack_api"], 900)
+
+        customized = _merge_config(defaults, {
+            **previous, "config_version": 27,
+            "poll_seconds": {"theirstack_api": 1800},
+        })
+        self.assertEqual(customized["poll_seconds"]["theirstack_api"], 1800)
+
     def test_v25_jobicy_migration_makes_legacy_runtime_config_valid(self):
         defaults = json.loads(
             Path(radar.__file__).with_name("config.prod.json").read_text(encoding="utf-8")

@@ -167,7 +167,7 @@ HIREBASE_PROVIDER_LIMIT = 4
 HIREBASE_MAX_MONTHLY_JOBS = 500
 HIREBASE_MAX_DAILY_JOBS = 20
 HIREBASE_PROVIDER_DAILY_JOBS = 20
-THEIRSTACK_API_MAX_MONTHLY_CREDITS = 200  # Keep 150 of the 350-credit free balance for other workspace use.
+THEIRSTACK_API_MAX_MONTHLY_CREDITS = 200  # Keep 150 of the 350-credit workspace balance for other use.
 THEIRSTACK_API_MAX_DAILY_CREDITS = 8
 THEIRSTACK_API_MAX_REQUEST_CREDITS = 8
 BRIGHTDATA_MAX_MONTHLY_RECORDS = 134000  # Hard ceiling sized for 31 days at the configured 2-minute cadence.
@@ -513,6 +513,13 @@ def _merge_config(defaults: dict[str, Any], current: dict[str, Any]) -> dict[str
     # written confirmation that a job-search product may use its feed/data.
     if current_version < 26 <= default_version:
         merged.setdefault("source_enabled", {})["weworkremotely"] = False
+    # Version 27 expands the capped TheirStack query to approved portal domains
+    # and checks their index every 15 minutes. Preserve the existing hard credit
+    # limits; old persisted hourly settings must not silently keep the feed slow.
+    if current_version < 27 <= default_version:
+        merged.setdefault("poll_seconds", {})["theirstack_api"] = int(
+            defaults.get("poll_seconds", {}).get("theirstack_api", 900) or 900
+        )
     return merged
 
 
@@ -965,7 +972,7 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
             "keka": 120,
             "darwinbox": 120,
             "hirebase": 300,
-            "theirstack_api": 3600,
+            "theirstack_api": 900,
             "brightdata_linkedin": 300,
             "remoteok": 900,
             "himalayas": 3600,
@@ -8584,6 +8591,7 @@ def theirstack_api_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
     payload: dict[str, Any] = {
         "posted_at_max_age_days": 14,
         "discovered_at_max_age_days": 1,
+        "url_domain_or": list(theirstack_api.PORTAL_SOURCE_DOMAINS),
         "limit": request_limit,
         "offset": 0,
         "include_total_results": False,
@@ -12971,7 +12979,7 @@ def theirstack_api_status():
     return {
         "api_key_configured": theirstack_api.api_key_configured(),
         "source_enabled": bool(config.get("source_enabled", {}).get("theirstack_api", False)),
-        "poll_seconds": int(config.get("poll_seconds", {}).get("theirstack_api", 3600)),
+        "poll_seconds": int(config.get("poll_seconds", {}).get("theirstack_api", 900)),
         "budget": {
             "monthly_hard_cap": THEIRSTACK_API_MAX_MONTHLY_CREDITS,
             "daily_hard_cap": THEIRSTACK_API_MAX_DAILY_CREDITS,

@@ -18,6 +18,100 @@ API_BASE = "https://api.theirstack.com"
 API_TIMEOUT_SECONDS = 25
 MAX_RESULT_LIMIT = 8
 
+# TheirStack's documented url_domain_or filter narrows returned jobs by the
+# original listing URL or source URL. Keep the requested job-board coverage in
+# one place so we can query through the licensed API without adding portal
+# specific scraping adapters.
+PORTAL_SOURCE_DOMAINS = (
+    "linkedin.com",
+    "naukri.com",
+    "indeed.com",
+    "instahyre.com",
+    "hiringcafe.com",
+    "interndoor.com",
+    "wellfound.com",
+    "arc.dev",
+    "flexjobs.com",
+    "weworkremotely.com",
+    "remoteok.com",
+    "jobicy.com",
+    "himalayas.app",
+    "cutshort.io",
+    "hirist.com",
+    "foundit.in",
+    "foundit.com",
+    "peerlist.io",
+    "welcometothejungle.com",
+    "jobspresso.co",
+    "remote.co",
+    "justremote.co",
+    "virtualvocations.com",
+    "skipthedrive.com",
+    "pangian.com",
+    "workingnomads.com",
+    "remotive.com",
+    "remotive.io",
+    "powertofly.com",
+    "dribbble.com",
+    "landing.jobs",
+    "careervault.io",
+    "authenticjobs.com",
+    "upwork.com",
+)
+
+_JOB_BOARD_BY_DOMAIN = {
+    "linkedin.com": "linkedin",
+    "naukri.com": "naukri",
+    "indeed.com": "indeed",
+    "instahyre.com": "instahyre",
+    "hiringcafe.com": "hiringcafe",
+    "interndoor.com": "interndoor",
+    "wellfound.com": "wellfound",
+    "arc.dev": "arc",
+    "flexjobs.com": "flexjobs",
+    "weworkremotely.com": "weworkremotely",
+    "remoteok.com": "remoteok",
+    "jobicy.com": "jobicy",
+    "himalayas.app": "himalayas",
+    "cutshort.io": "cutshort",
+    "hirist.com": "hirist",
+    "foundit.in": "foundit",
+    "foundit.com": "foundit",
+    "peerlist.io": "peerlist",
+    "welcometothejungle.com": "welcometothejungle",
+    "jobspresso.co": "jobspresso",
+    "remote.co": "remote.co",
+    "justremote.co": "justremote",
+    "virtualvocations.com": "virtualvocations",
+    "skipthedrive.com": "skipthedrive",
+    "pangian.com": "pangian",
+    "workingnomads.com": "workingnomads",
+    "remotive.com": "remotive",
+    "remotive.io": "remotive",
+    "powertofly.com": "powertofly",
+    "dribbble.com": "dribbble",
+    "landing.jobs": "landingjobs",
+    "careervault.io": "careervault",
+    "authenticjobs.com": "authenticjobs",
+    "upwork.com": "upwork",
+}
+
+
+def _job_board(item: dict[str, Any]) -> str | None:
+    """Derive original board attribution from documented job/source URLs."""
+    for value in (item.get("source_url"), item.get("url")):
+        candidate = _public_https_url(value)
+        if not candidate:
+            continue
+        try:
+            host = (urlsplit(candidate).hostname or "").lower().rstrip(".")
+        except ValueError:
+            continue
+        for domain, board in _JOB_BOARD_BY_DOMAIN.items():
+            if host == domain or host.endswith("." + domain):
+                return board
+    return None
+
 
 class TheirStackApiError(RuntimeError):
     """Sanitized API failure that never includes credentials or request data."""
@@ -213,6 +307,7 @@ def normalize_provider_job(item: dict[str, Any]) -> dict[str, Any] | None:
         "description": description,
         "source_details": {
             "provider": "theirstack_api",
+            "job_board": _job_board(item),
             "provider_job_id": source_job_id,
             "provider_discovered_at": _text(item.get("discovered_at"), 80) or None,
             "provider_source_url": _public_https_url(item.get("source_url")),

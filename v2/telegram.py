@@ -85,7 +85,9 @@ def format_notification(item: dict[str, Any]) -> str:
     title = item.get("title") or "Untitled role"
     company = item.get("company") or "Unknown company"
     location = item.get("location") or "Unknown location"
-    source = display_source_name(item.get("source"))
+    source = display_source_name(
+        item.get("source"), item.get("source_details") or item.get("source_details_json")
+    )
     url = item.get("url") or ""
 
     posted = item.get("source_posted_at")
