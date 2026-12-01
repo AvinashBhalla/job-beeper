@@ -499,6 +499,16 @@ def _merge_config(defaults: dict[str, Any], current: dict[str, Any]) -> dict[str
             merged.setdefault("source_enabled", {})[source] = bool(
                 defaults.get("source_enabled", {}).get(source, False)
             )
+        # Jobicy was introduced with a default public feed endpoint. Older
+        # persisted configs can contain an explicit empty list from before the
+        # feed existed; when this environment opts into Jobicy, seed that
+        # repository-owned endpoint so startup validation and migration agree.
+        if merged["source_enabled"].get("jobicy") and not merged.get("jobicy_boards"):
+            default_jobicy_boards = defaults.get("jobicy_boards", [])
+            if default_jobicy_boards:
+                merged["jobicy_boards"] = json.loads(
+                    json.dumps(default_jobicy_boards)
+                )
     # Version 26 pauses We Work Remotely ingestion until the operator has
     # written confirmation that a job-search product may use its feed/data.
     if current_version < 26 <= default_version:

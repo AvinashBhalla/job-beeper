@@ -1926,6 +1926,9 @@ class MatcherTests(unittest.TestCase):
                 "weworkremotely": False,
                 "jobicy": True,
             },
+            "jobicy_boards": [
+                {"careers_url": "https://jobicy.com/api/jobs", "company": "Jobicy"},
+            ],
         }
         previous = {
             "config_version": 24,
@@ -1935,6 +1938,7 @@ class MatcherTests(unittest.TestCase):
                 "weworkremotely": True,
                 "jobicy": False,
             },
+            "jobicy_boards": [],
         }
 
         merged = _merge_config(defaults, previous)
@@ -1944,6 +1948,28 @@ class MatcherTests(unittest.TestCase):
         self.assertTrue(merged["source_enabled"]["himalayas"])
         self.assertTrue(merged["source_enabled"]["jobicy"])
         self.assertFalse(merged["source_enabled"]["weworkremotely"])
+        self.assertEqual(merged["jobicy_boards"], defaults["jobicy_boards"])
+
+    def test_v25_jobicy_migration_makes_legacy_runtime_config_valid(self):
+        defaults = json.loads(
+            Path(radar.__file__).with_name("config.prod.json").read_text(encoding="utf-8")
+        )
+        previous = json.loads(
+            Path(radar.__file__).with_name("config.json").read_text(encoding="utf-8")
+        )
+        previous["config_version"] = 24
+        previous["jobicy_boards"] = []
+
+        merged = _merge_config(defaults, previous)
+        # These integrations are environment-secret gated and are irrelevant to
+        # this config migration test; do not require live credentials here.
+        for source in ("hirebase", "theirstack_api", "brightdata_linkedin"):
+            merged["source_enabled"][source] = False
+
+        validated = radar.validate_config(merged)
+
+        self.assertTrue(validated["source_enabled"]["jobicy"])
+        self.assertEqual(validated["jobicy_boards"], defaults["jobicy_boards"])
 
     def test_linkedin_request_budget_defaults_are_conservative(self):
         self.assertEqual(radar.LINKEDIN_MIN_REQUEST_INTERVAL_SECONDS, 4.0)
