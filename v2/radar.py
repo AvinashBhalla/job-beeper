@@ -8052,8 +8052,15 @@ def _hirebase_linkedin_fallback_needed(config: dict[str, Any]) -> bool:
         source for source in ("linkedin", "theirstack_api", "brightdata_linkedin")
         if enabled.get(source)
     ]
-    # Hirebase is a true backup: use it only after every enabled LinkedIn
-    # discovery path is cooling down, out of budget, unconfigured, or failing.
+    if not active_paths:
+        return False
+    # A LinkedIn 429 disables the primary path even while an aggregator API is
+    # healthy. Use Hirebase as a capped secondary feed during that cooldown so
+    # the working provider does not prevent the backup from contributing.
+    if enabled.get("linkedin") and _hirebase_provider_unavailable("linkedin"):
+        return True
+    # Outside a first-party LinkedIn cooldown, retain the stricter backup rule:
+    # use Hirebase only after every enabled LinkedIn path is unavailable.
     return bool(active_paths) and all(
         _hirebase_provider_unavailable(source) for source in active_paths
     )
@@ -8584,7 +8591,23 @@ def _brightdata_request(method: str, endpoint: str, **kwargs):
 
 
 def _brightdata_query_inputs(config: dict[str, Any], limit: int) -> tuple[list[dict[str, str]], int]:
-    roles = config.get("target_roles", [])
+    # Use the app's broader LinkedIn search phrases rather than expanding every
+    # individual target role. This keeps the provider's rotating query set small
+    # enough to revisit each configured location promptly while preserving the
+    # same role coverage as the primary LinkedIn search lane.
+    roles = config.get("linkedin_queries")
+    target_roles = config.get("target_roles", [])
+    if not isinstance(roles, list) or not any(isinstance(role, str) and role.strip() for role in roles):
+        roles = target_roles
+    elif isinstance(target_roles, list):
+        query_text = " ".join(role.casefold() for role in roles if isinstance(role, str))
+        uncovered_roles = [
+            role.strip() for role in target_roles
+            if isinstance(role, str) and role.strip()
+            and role.strip().casefold() not in query_text
+        ]
+        if uncovered_roles:
+            roles = [*roles, " OR ".join(uncovered_roles)]
     locations = config.get("locations", [])
     country_codes = {
         "india": "IN", "canada": "CA", "united states": "US", "usa": "US",
