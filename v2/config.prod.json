@@ -12,7 +12,7 @@
     "keka": 120,
     "darwinbox": 120,
     "hirebase": 300,
-    "theirstack_api": 3600,
+    "theirstack_api": 900,
     "brightdata_linkedin": 120,
     "remoteok": 900,
     "himalayas": 3600,
@@ -137,7 +137,7 @@
     "weworkremotely": false,
     "jobicy": true
   },
-  "config_version": 26,
+  "config_version": 27,
   "workday_boards": [],
   "greenhouse_boards": [
     {

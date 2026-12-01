@@ -20,6 +20,20 @@ class DisplaySourceNameTests(unittest.TestCase):
     def test_other_source_labels_are_preserved(self):
         self.assertEqual(display_source_name("instahyre"), "instahyre")
 
+    def test_theirstack_jobs_use_the_original_job_board_label(self):
+        self.assertEqual(
+            display_source_name("theirstack_api", {"job_board": "wellfound"}),
+            "Wellfound",
+        )
+        self.assertEqual(
+            display_source_name("theirstack_api", {"job_board": "linkedin"}),
+            "LinkedIn",
+        )
+        self.assertEqual(
+            display_source_name("theirstack_api", '{"job_board":"hirist"}'),
+            "Hirist",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
