@@ -3,7 +3,21 @@
     "linkedin": 180,
     "naukri": 300,
     "instahyre": 600,
-    "greenhouse": 900
+    "greenhouse": 900,
+    "ashby": 1800,
+    "lever": 1800,
+    "workday": 120,
+    "smartrecruiters": 120,
+    "workable": 120,
+    "keka": 120,
+    "darwinbox": 120,
+    "hirebase": 300,
+    "theirstack_api": 3600,
+    "brightdata_linkedin": 120,
+    "remoteok": 900,
+    "himalayas": 3600,
+    "weworkremotely": 600,
+    "jobicy": 3600
   },
   "locations": [
     "Bengaluru, Karnataka, India",
@@ -75,7 +89,7 @@
     "workflow",
     "orchestration"
   ],
-  "candidate_experience_years": 2,
+  "candidate_experience_years": 2.0,
   "match_threshold": 55,
   "title_exclude": [
     "senior",
@@ -93,20 +107,60 @@
     "vp",
     "vice president"
   ],
-  "max_experience_years": 3,
+  "max_experience_years": 3.0,
   "remote_only": false,
   "min_experience_years": null,
   "max_age_hours": 72,
   "require_explicit_experience_for_alerts": false,
   "excluded_role_terms": [],
   "notifications_enabled": true,
+  "hiring_posts_enabled": true,
   "source_enabled": {
     "linkedin": true,
     "naukri": true,
     "instahyre": false,
-    "greenhouse": false
+    "greenhouse": false,
+    "ashby": false,
+    "lever": false,
+    "workday": false,
+    "smartrecruiters": false,
+    "workable": false,
+    "keka": false,
+    "darwinbox": false,
+    "recruitee": false,
+    "hirebase": false,
+    "theirstack": false,
+    "theirstack_api": false,
+    "brightdata_linkedin": false,
+    "remoteok": false,
+    "himalayas": false,
+    "weworkremotely": false,
+    "jobicy": false,
+    "teamtailor": false,
+    "breezy": false,
+    "bamboohr": false,
+    "jobvite": false,
+    "hireology": false,
+    "rippling": false,
+    "oraclecloud": false,
+    "avature": false,
+    "ycombinator": false,
+    "icims": false,
+    "freshteam": false,
+    "cutshort": false,
+    "platsbanken": false,
+    "hrsmart": false,
+    "ukg": false,
+    "phenom": false,
+    "zoho": false,
+    "taleo": false,
+    "successfactors": false,
+    "peoplestrong": false,
+    "eightfold": false,
+    "jibe": false
   },
-  "config_version": 10,
+  "config_version": 26,
+  "workday_boards": [],
   "greenhouse_boards": [
     {
       "token": "coinbase",
@@ -119,6 +173,56 @@
     {
       "token": "zocdoc",
       "company": "Zocdoc"
+    }
+  ],
+  "ashby_boards": [
+    {
+      "board": "openai",
+      "company": "OpenAI"
+    },
+    {
+      "board": "posthog",
+      "company": "PostHog"
+    }
+  ],
+  "lever_boards": [],
+  "smartrecruiters_boards": [],
+  "workable_boards": [],
+  "keka_boards": [],
+  "darwinbox_boards": [],
+  "recruitee_boards": [],
+  "teamtailor_boards": [],
+  "breezy_boards": [],
+  "bamboohr_boards": [],
+  "jobvite_boards": [],
+  "hireology_boards": [],
+  "rippling_boards": [],
+  "oraclecloud_boards": [],
+  "avature_boards": [],
+  "ycombinator_boards": [],
+  "icims_boards": [],
+  "freshteam_boards": [],
+  "cutshort_boards": [],
+  "hrsmart_boards": [],
+  "ukg_boards": [],
+  "phenom_boards": [],
+  "zoho_boards": [],
+  "taleo_boards": [],
+  "successfactors_boards": [],
+  "peoplestrong_boards": [],
+  "eightfold_boards": [],
+  "jibe_boards": [],
+  "platsbanken_boards": [],
+  "weworkremotely_boards": [
+    {
+      "careers_url": "https://weworkremotely.com/remote-jobs.rss",
+      "company": "We Work Remotely"
+    }
+  ],
+  "jobicy_boards": [
+    {
+      "careers_url": "https://jobicy.com/api/jobs",
+      "company": "Jobicy"
     }
   ]
 }

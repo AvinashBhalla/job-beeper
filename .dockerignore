@@ -1,0 +1,16 @@
+.git
+.github
+.agent
+.pytest_cache
+__pycache__
+*.py[cod]
+*.db
+*.sqlite
+*.sqlite3
+.env
+.env.*
+v2/config.json
+v2/config.dev.json
+v2/config.feature-test.json
+**/__pycache__
+**/*.py[cod]

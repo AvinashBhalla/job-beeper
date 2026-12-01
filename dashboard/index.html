@@ -4,14 +4,98 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Job Beeper — Opportunity Radar</title>
+  <script src="/dashboard/posthog.js?v=1"></script>
+  <title>Break-up — Opportunity Radar</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="styles.css?v=obsidian_v2">
+  <link rel="stylesheet" href="/dashboard/styles.css?v=fb40cfd">
 </head>
 
 <body>
+  <main class="auth-gate" id="authGate" aria-label="Break-up account authentication">
+    <div class="auth-card">
+      <div id="authLoginPanel" hidden>
+        <h1 id="authGateTitle">Sign in to <em class="brand-word">Break-up</em></h1>
+        <p class="auth-description">Sign in to see your saved job profile and alerts.</p>
+        <form id="authLoginForm" class="auth-form" method="post">
+          <label for="authName" id="authNameLabel" hidden>Your name</label>
+          <input id="authName" name="name" type="text" autocomplete="name" maxlength="120" hidden>
+          <label for="authEmail">Email address</label>
+          <input id="authEmail" name="email" type="email" autocomplete="username" maxlength="254" required>
+          <label for="authPassword">Password</label>
+          <div class="auth-password-field">
+            <input id="authPassword" name="password" type="password" autocomplete="current-password" maxlength="1024" required>
+            <button type="button" class="auth-password-toggle" id="authPasswordToggle" aria-controls="authPassword" aria-pressed="false">Show</button>
+          </div>
+          <button type="submit" class="btn-pill btn-pill-primary" id="authLoginBtn">Sign in</button>
+          <p class="auth-status" id="authStatusMsg" role="status" aria-live="polite"></p>
+        </form>
+        <button type="button" class="auth-mode-toggle" id="forgotPasswordBtn">Forgot password?</button>
+        <button type="button" class="auth-mode-toggle" id="authModeToggle" aria-pressed="false">Create an account</button>
+        <div class="auth-google-signup" id="googleSignupWrap" hidden>
+          <p class="auth-description">Or continue with Google</p>
+          <a class="btn-pill btn-pill-secondary" id="googleSignInBtn" href="/api/auth/google/start" hidden>
+            Continue with Google
+          </a>
+        </div>
+      </div>
+
+      <div id="authLoadingPanel">
+        <h1>Connecting secure sign-in</h1>
+        <p class="auth-description">Please wait while we connect to Clerk.</p>
+      </div>
+
+      <div id="authClerkPanel" hidden>
+        <div id="clerkSignInMount"></div>
+        <p class="auth-status" id="clerkAuthStatus" role="status" aria-live="polite"></p>
+      </div>
+
+      <div id="authPasswordResetRequestPanel" hidden>
+        <h1>Reset your password</h1>
+        <p class="auth-description">Enter your account email. If recovery is enabled, we’ll send a one-time reset link.</p>
+        <form id="authPasswordResetRequestForm" class="auth-form" novalidate>
+          <label for="resetEmail">Email address</label>
+          <input id="resetEmail" name="email" type="email" autocomplete="email" maxlength="254" required>
+          <button type="submit" class="btn-pill btn-pill-primary" id="requestPasswordResetBtn">Send reset link</button>
+          <p class="auth-status" id="passwordResetRequestStatus" role="status" aria-live="polite"></p>
+        </form>
+        <button type="button" class="auth-mode-toggle" id="backToSignInFromReset">Back to sign in</button>
+      </div>
+
+      <div id="authPasswordResetConfirmPanel" hidden>
+        <h1>Choose a new password</h1>
+        <p class="auth-description">Use at least 12 characters. Reset links expire after 30 minutes and can only be used once.</p>
+        <form id="authPasswordResetConfirmForm" class="auth-form" novalidate>
+          <label for="resetNewPassword">New password</label>
+          <input id="resetNewPassword" name="password" type="password" autocomplete="new-password" minlength="12" maxlength="1024" required>
+          <label for="resetConfirmPassword">Confirm new password</label>
+          <input id="resetConfirmPassword" name="confirm_password" type="password" autocomplete="new-password" minlength="12" maxlength="1024" required>
+          <button type="submit" class="btn-pill btn-pill-primary" id="confirmPasswordResetBtn">Update password</button>
+          <p class="auth-status" id="passwordResetConfirmStatus" role="status" aria-live="polite"></p>
+        </form>
+        <button type="button" class="auth-mode-toggle" id="backToSignInFromConfirm">Back to sign in</button>
+      </div>
+
+      <div id="authUserPanel" hidden>
+        <h1 id="authUserHeading">Your account is ready</h1>
+        <p class="auth-description">You are signed in as <strong id="authUserEmail"></strong>.</p>
+        <p class="auth-description">Your personalized job workspace is loading. If this takes more than a moment, refresh the page or sign out and back in.</p>
+        <button type="button" class="btn-pill btn-pill-secondary" id="authUserLogoutBtn">Sign out</button>
+      </div>
+
+      <div id="authUnavailablePanel" hidden>
+        <h1>Unable to verify your session</h1>
+        <p class="auth-description" id="authUnavailableMsg">The authentication service could not be reached. No job data has been loaded.</p>
+        <button type="button" class="btn-pill btn-pill-secondary" id="authRetryBtn">Try again</button>
+      </div>
+    </div>
+  </main>
+
+  <main id="onboardingGate" class="onboarding-gate" hidden aria-live="polite">
+    <div id="onboardingRoot"></div>
+  </main>
+
   <div class="app-shell">
     <!-- Desktop Left Navigation Sidebar -->
     <aside class="app-sidebar" aria-label="Main Navigation">
@@ -26,7 +110,7 @@
           </svg>
         </div>
         <div class="brand-info">
-          <span class="brand-title">JOB BEEPER</span>
+          <span class="brand-title"><em class="brand-word">Break-up</em></span>
           <span class="brand-descriptor">Opportunity Radar</span>
         </div>
       </div>
@@ -40,6 +124,10 @@
             <span>Jobs Feed</span>
             <span class="nav-counter" id="jobsNavCount">0</span>
           </a>
+          <a class="nav-link-item" href="#hiring-posts" data-section="hiringPostsSection">
+            <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M20 14a2 2 0 0 1-2 2H8l-4 4V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2zM8 9h8m-8 3h5"></path></svg>
+            <span>Hiring Posts</span>
+          </a>
           <a class="nav-link-item" href="#applied" data-section="appliedSection" id="navApplied">
             <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path><polyline points="22 4 12 14.01 9 11.01"></polyline></svg>
             <span>Applied</span>
@@ -47,10 +135,10 @@
           </a>
         </div>
 
-        <!-- Group 2: Intelligence -->
-        <div class="nav-group">
+        <!-- Group 2: Admin-only intelligence tools -->
+        <div class="nav-group admin-only-navigation" id="navIntelligenceGroup" hidden>
           <span class="nav-group-title">Intelligence</span>
-          <a class="nav-link-item" href="#sources" data-section="sourcesSection" id="navSources">
+          <a class="nav-link-item admin-only-navigation" href="#sources" data-section="sourcesSection" id="navSources" hidden>
             <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"></path></svg>
             <span>Source Health</span>
             <span class="pulse-dot" id="sidebarSourcePulse"></span>
@@ -66,7 +154,7 @@
           </a>
           <a class="nav-link-item" href="#access" data-section="accessSection" id="navAccess">
             <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="m21 2-2 2m-1.5 1.5L14 9m-2 2-3 3 2 2 1-1 2 2 1-1-2-2 1.5-1.5M3 21l6-6"></path><circle cx="7.5" cy="7.5" r="4.5"></circle></svg>
-            <span>Access Token</span>
+            <span>Account</span>
           </a>
         </div>
       </nav>
@@ -157,10 +245,11 @@
             </div>
           </div>
 
-          <button type="button" id="refreshFeedBtn" class="header-action-btn" title="Refresh live feed (auto 10s)">
+          <button type="button" id="refreshFeedBtn" class="header-action-btn" title="Refresh live feed (auto 60s)">
             <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path><path d="M3 3v5h5"></path><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path><path d="M16 21h5v-5"></path></svg>
             <span>Sync</span>
           </button>
+          <button type="button" id="headerLogoutBtn" class="header-action-btn" title="Sign out">Sign out</button>
         </div>
       </header>
 
@@ -184,10 +273,22 @@
                   </div>
 
                   <!-- Custom Accessible Dropdown Mount Points -->
-                  <div id="sourceFilterMount" class="dropdown-mount-cell"></div>
-                  <div id="scoreFilterMount" class="dropdown-mount-cell"></div>
+                  <div id="sourceFilterMount" class="dropdown-mount-cell dashboard-filter-hidden"></div>
+                  <div id="scoreFilterMount" class="dropdown-mount-cell dashboard-filter-hidden"></div>
                   <div id="ageFilterMount" class="dropdown-mount-cell"></div>
                   <div id="sortFilterMount" class="dropdown-mount-cell"></div>
+                </div>
+
+                <div class="feed-view-classification-row">
+                  <div class="feed-view-switch" role="group" aria-label="Choose jobs to browse">
+                    <button type="button" class="feed-view-btn active" data-feed-status="all" aria-pressed="true">All jobs</button>
+                    <button type="button" class="feed-view-btn" data-feed-status="matched" aria-pressed="false">Matched</button>
+                  </div>
+
+                  <div class="search-controls-row feed-classification-filters">
+                    <div id="roleCategoryFilterMount" class="dropdown-mount-cell"></div>
+                    <div id="experienceBandFilterMount" class="dropdown-mount-cell"></div>
+                  </div>
                 </div>
 
                 <div class="filter-secondary-row">
@@ -196,10 +297,10 @@
                       <svg class="icon icon-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><line x1="12" x2="12" y1="8" y2="12"></line><line x1="12" x2="12.01" y1="16" y2="16"></line></svg>
                       <span>Alertable Only</span>
                     </button>
-                    <button type="button" id="toggleRemote" class="quick-toggle-btn" aria-pressed="false">
-                      <svg class="icon icon-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><line x1="2" x2="22" y1="12" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg>
-                      <span>Remote Only</span>
-                    </button>
+                  </div>
+
+                  <div class="job-location-filters">
+                    <div id="locationFilterMount" class="dropdown-mount-cell"></div>
                   </div>
 
                   <div class="active-filter-pills" id="activeFiltersBar">
@@ -211,13 +312,18 @@
               <!-- Feed Status Strip -->
               <div class="feed-status-strip">
                 <span id="feedCountText">Showing <b>0</b> jobs</span>
-                <span style="font-family:var(--font-mono);font-size:11px;" id="feedAutoRefreshText">Auto-refresh: 10s</span>
+                <span style="font-family:var(--font-mono);font-size:11px;" id="feedAutoRefreshText">Auto-refresh: 60s</span>
               </div>
 
               <!-- High-Density Opportunity Feed Scroll List -->
               <div class="feed-scroll-list" id="jobsListContainer" role="feed" aria-busy="false">
                 <!-- Opportunity cards dynamically injected -->
               </div>
+              <nav class="feed-pagination" id="feedPagination" aria-label="Job feed pages" hidden>
+                <button type="button" class="btn-action-secondary" id="previousJobsPageBtn" disabled>Previous</button>
+                <span id="feedPageLabel" aria-live="polite">Page 1 of 1</span>
+                <button type="button" class="btn-action-secondary" id="nextJobsPageBtn" disabled>Next</button>
+              </nav>
             </div>
 
             <!-- Right Inspector Research Pane -->
@@ -262,6 +368,7 @@
                       <span id="inspAppliedBtnLabel">Mark Applied</span>
                     </button>
                   </div>
+                  <div class="job-stale-banner inspector-stale-banner" id="inspStaleNotice" role="status" hidden></div>
                 </div>
 
                 <!-- Structured Opportunity Specifications -->
@@ -303,7 +410,7 @@
                 <!-- Detected Skills -->
                 <div class="inspector-section">
                   <div style="display:flex;align-items:baseline;justify-content:space-between;">
-                    <span class="inspector-section-title">Detected Skills</span>
+                    <span class="inspector-section-title">Matched Skills</span>
                     <span class="meta-mono" style="font-size:11px;color:var(--text-muted);" id="inspSkillsCount">0 detected</span>
                   </div>
                   <div class="opportunity-signals-row" id="inspSkillsContainer">
@@ -316,6 +423,14 @@
                   <span class="inspector-section-title">Job Description</span>
                   <div class="description-formatted-view" id="inspDescription">No description available.</div>
                 </div>
+
+                <!-- Structured fields supplied by the job source -->
+                <div class="inspector-section is-hidden" id="inspSourceDetailsSection">
+                  <span class="inspector-section-title" id="inspSourceDetailsHeading">Job Listing Details</span>
+                  <div class="source-details-grid" id="inspSourceDetailsMeta"></div>
+                  <span class="inspector-section-title source-key-skills-heading" id="inspSourceKeySkillsHeading">Key Skills</span>
+                  <div class="opportunity-signals-row" id="inspSourceKeySkills"></div>
+                </div>
               </div>
             </aside>
           </div>
@@ -324,6 +439,12 @@
         <!-- ===================================================================
              2. APPLIED JOBS SECTION
              =================================================================== -->
+        <section id="hiringPostsSection" class="workspace-page" aria-label="Hiring Posts">
+          <div class="view-content-wrapper">
+            <div id="hiringPostsList" class="hiring-posts-list" aria-live="polite">Loading hiring posts…</div>
+          </div>
+        </section>
+
         <section id="appliedSection" class="workspace-page" aria-label="Applied Workspace">
           <div class="view-content-wrapper">
             <div class="view-headline-row">
@@ -390,37 +511,118 @@
               </div>
             </div>
 
+            <div id="userOnboardingNotice" class="auth-description" hidden>Add at least one target role and either a target location or enable Remote only. With no location selected, Remote only searches worldwide.</div>
+            <div id="linkedinPreferencesPanel" class="settings-block" hidden>
+              <span class="settings-block-title">Import LinkedIn profile (optional)</span>
+              <p class="form-help-text">Choose your LinkedIn data export ZIP (up to 20 MB) to find suggested roles and skills. Your file is processed for suggestions and is not retained. Existing preferences stay in place until you save.</p>
+              <button id="linkedinPreferencesHelp" class="btn btn-secondary" type="button">How to download your LinkedIn data</button>
+              <div class="form-field-group">
+                <label class="form-field-label" for="linkedinPreferencesFile">LinkedIn export ZIP</label>
+                <input id="linkedinPreferencesFile" type="file" accept=".zip,application/zip">
+                <button id="linkedinPreferencesParse" class="btn btn-secondary" type="button">Find suggestions</button>
+                <p id="linkedinPreferencesStatus" class="auth-description" role="status" aria-live="polite"></p>
+                <div id="linkedinPreferencesReview" hidden>
+                  <p class="form-help-text">Select the suggestions to add to your preferences. You can edit them before saving.</p>
+                  <div id="linkedinPreferencesSuggestions"></div>
+                  <button id="linkedinPreferencesApply" class="btn btn-secondary" type="button">Add selected suggestions</button>
+                </div>
+              </div>
+            </div>
+            <div id="resumeAssistPanel" class="settings-block" hidden>
+              <span class="settings-block-title">Prefill from your resume (optional)</span>
+              <p class="form-help-text">Upload a PDF or DOCX (up to 5 MB; PDF up to 10 pages). We suggest roles, skills, experience and locations. Review and edit everything before you save. Your file is processed for suggestions and is not retained.</p>
+              <div class="form-field-group">
+                <label class="form-field-label" for="resumeUploadInput">Resume file</label>
+                <input id="resumeUploadInput" type="file" accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document">
+                <button id="parseResumeBtn" class="btn btn-secondary" type="button">Extract suggestions</button>
+                <p id="resumeParseStatus" class="auth-description" role="status" aria-live="polite"></p>
+              </div>
+            </div>
+            <div id="telegramConnectPanel" class="settings-block" hidden>
+              <span class="settings-block-title">Connect Telegram (optional)</span>
+              <p class="form-help-text">Connect your private Telegram chat to your <em class="brand-word">Break-up</em> account. Linking is optional and does not enable job notifications by itself.</p>
+              <p id="telegramConnectionStatus" class="auth-description" role="status" aria-live="polite">Checking Telegram connection…</p>
+              <div class="form-field-group">
+                <label class="form-field-label" for="telegramNotificationsEnabled">Job alerts</label>
+                <label><input id="telegramNotificationsEnabled" type="checkbox" disabled> Send matching new-job alerts to my connected Telegram chat</label>
+                <p id="telegramNotificationSettingsStatus" class="form-help-text">Connect Telegram before enabling alerts. Alerts are off by default.</p>
+              </div>
+              <div class="form-field-group">
+                <button id="createTelegramLinkBtn" class="btn btn-secondary" type="button">Generate Telegram connection link</button>
+                <button id="refreshTelegramStatusBtn" class="btn btn-secondary" type="button">Refresh connection status</button>
+                <a id="openTelegramLink" href="#" target="_blank" rel="noopener noreferrer" hidden>Open <em class="brand-word">Break-up</em> in Telegram</a>
+                <button id="disconnectTelegramBtn" class="btn btn-secondary" type="button" hidden>Disconnect Telegram</button>
+              </div>
+            </div>
+
             <!-- Matching Criteria Group -->
             <div class="settings-block">
               <span class="settings-block-title">Matching Criteria</span>
-              
+
               <div class="form-field-group">
                 <label class="form-field-label" for="rolesInput">
                   <span>Target Roles</span>
-                  <small>Press Enter or comma to create tag</small>
+                  <small>Select a suggestion or request a new category for review</small>
                 </label>
                 <div class="tag-input-shell" id="rolesTagContainer">
                   <input type="text" id="rolesInput" class="tag-text-input" placeholder="e.g. Software Engineer, Full Stack Developer…">
                 </div>
               </div>
 
-              <div class="form-field-group">
+              <div class="form-field-group admin-only-setting" id="adminTargetLocationField">
                 <label class="form-field-label" for="locationsInput">
-                  <span>Target Locations</span>
-                  <small>Press Enter to create tag</small>
+                  <span>Global candidate location</span>
+                  <small>Search and select a country, state, or city</small>
                 </label>
                 <div class="tag-input-shell" id="locationsTagContainer">
                   <input type="text" id="locationsInput" class="tag-text-input" placeholder="e.g. Bengaluru, Gurugram, Remote India…">
                 </div>
               </div>
 
+              <fieldset class="form-field-group user-only-setting" id="workModeLocationSettings" style="margin:0;padding:14px;border:1px solid var(--border-default);border-radius:10px;">
+                <legend class="form-field-label" style="padding:0 6px;">Preferred work modes and locations <span class="required-indicator" aria-hidden="true">*</span></legend>
+                <p class="form-help-text">Choose a location scope separately for each work mode. “Anywhere in the World” applies only to that mode.</p>
+                <div class="preferences-mode-grid">
+                  <section class="preferences-mode-scope" data-preference-mode-scope="On-site">
+                    <label class="preferences-mode-toggle"><input type="checkbox" name="preferredWorkMode" value="On-site"><span>On-site</span></label>
+                    <div class="preferences-mode-location" data-preference-mode-location="On-site" hidden>
+                      <div class="tag-input-shell" id="onsiteLocationsTagContainer" data-preference-location-mode="On-site"><input type="text" id="onsiteLocationsInput" class="tag-text-input" placeholder="Search On-site locations…"></div>
+                      <button class="btn-pill btn-pill-secondary" type="button" data-location-worldwide="On-site">Anywhere in the World</button>
+                      <small class="mode-location-error" data-mode-location-error="On-site" hidden>Choose Anywhere in the World or at least one On-site location.</small>
+                    </div>
+                  </section>
+                  <section class="preferences-mode-scope" data-preference-mode-scope="Hybrid">
+                    <label class="preferences-mode-toggle"><input type="checkbox" name="preferredWorkMode" value="Hybrid"><span>Hybrid</span></label>
+                    <div class="preferences-mode-location" data-preference-mode-location="Hybrid" hidden>
+                      <label class="form-help-text preferences-mode-copy"><input id="hybridSameAsOnsiteLocations" type="checkbox"> Include On-site locations in Hybrid</label>
+                      <div class="tag-input-shell" id="hybridLocationsTagContainer" data-preference-location-mode="Hybrid"><input type="text" id="hybridLocationsInput" class="tag-text-input" placeholder="Search Hybrid locations…"></div>
+                      <button class="btn-pill btn-pill-secondary" type="button" data-location-worldwide="Hybrid">Anywhere in the World</button>
+                      <small class="mode-location-error" data-mode-location-error="Hybrid" hidden>Choose Anywhere in the World or at least one Hybrid location.</small>
+                    </div>
+                  </section>
+                  <section class="preferences-mode-scope" data-preference-mode-scope="Remote">
+                    <label class="preferences-mode-toggle"><input type="checkbox" name="preferredWorkMode" value="Remote"><span>Remote</span></label>
+                    <div class="preferences-mode-location" data-preference-mode-location="Remote" hidden>
+                      <div class="tag-input-shell" id="remoteLocationsTagContainer" data-preference-location-mode="Remote"><input type="text" id="remoteLocationsInput" class="tag-text-input" placeholder="Search Remote locations…"></div>
+                      <button class="btn-pill btn-pill-secondary" type="button" data-location-worldwide="Remote">Anywhere in the World</button>
+                      <small class="mode-location-error" data-mode-location-error="Remote" hidden>Choose Anywhere in the World or at least one Remote location.</small>
+                    </div>
+                  </section>
+                </div>
+                <p id="workModeLocationStatus" class="form-help-text mode-location-error-summary" role="status" aria-live="polite"></p>
+              </fieldset>
+
               <div class="form-field-group">
                 <label class="form-field-label" for="skillsInput">
                   <span>Skills &amp; Technologies</span>
-                  <small>Press Enter to create tag</small>
+                  <small>Select a suggestion or request a new skill for review</small>
                 </label>
                 <div class="tag-input-shell" id="skillsTagContainer">
                   <input type="text" id="skillsInput" class="tag-text-input" placeholder="e.g. React, Python, FastAPI, TypeScript…">
+                </div>
+                <div class="form-field-group user-only-setting" id="skillsMustMatchSetting">
+                  <label class="form-field-label" for="skillsMustMatchToggle"><span><input type="checkbox" id="skillsMustMatchToggle"> Skills must match</span></label>
+                  <p class="form-help-text">When on, a job needs at least one selected skill. When off, selected skills help rank jobs and do not hide other role matches.</p>
                 </div>
               </div>
             </div>
@@ -474,19 +676,128 @@
 
               <!-- Sources & Toggles -->
               <div style="display:flex;flex-direction:column;gap:var(--space-6);margin-top:var(--space-8);">
-                <div style="display:flex;gap:var(--space-12);flex-wrap:wrap;" id="cfgSourcesWrap">
+                <details class="source-disclosure admin-only-setting" id="sourceSettings">
+                  <summary>Source settings</summary>
+                  <div class="source-disclosure-content">
+                    <p class="auth-description">Choose which providers can fetch jobs, then use Save Preferences below. To add an employer, use <a href="#sources" id="sourceSettingsBoardLink">Employer boards</a> in Source Health.</p>
+                <div class="source-health-actions" id="cfgSourcesWrap">
                   <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="linkedin" checked> LinkedIn</label>
                   <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="naukri" checked> Naukri</label>
                   <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="greenhouse"> Greenhouse</label>
                   <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="instahyre"> Instahyre</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="ashby"> Ashby</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="lever"> Lever</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="workday"> Workday</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="smartrecruiters"> SmartRecruiters</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="workable"> Workable</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="keka"> Keka</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="darwinbox"> Darwinbox</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="recruitee"> Recruitee</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="teamtailor"> Teamtailor</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="breezy"> Breezy HR</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="bamboohr"> BambooHR</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="jobvite"> Jobvite</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="hireology"> Hireology</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="rippling"> Rippling ATS</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="oraclecloud"> Oracle Cloud Recruiting</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="avature"> Avature</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="ycombinator"> Y Combinator</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="icims"> iCIMS</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="freshteam"> Freshteam</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="cutshort"> Cutshort</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="platsbanken"> Platsbanken</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="weworkremotely"> We Work Remotely</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="jobicy"> Jobicy</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="hrsmart"> HRsmart</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="ukg"> UKG Pro / UltiPro</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="phenom"> Phenom People</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="zoho"> Zoho Recruit</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="taleo"> Oracle Taleo</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="successfactors"> SAP SuccessFactors</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="peoplestrong"> PeopleStrong</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="eightfold"> Eightfold AI</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="jibe"> Jibe (iCIMS)</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="hirebase"> Hirebase LinkedIn fallback (budgeted)</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="theirstack"> TheirStack (webhook)</label>
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" data-source="theirstack_api"> TheirStack API polling (budgeted)</label>
+                </div>
+                <p class="auth-description" style="margin:0;">Hirebase is used only as a LinkedIn backup when configured LinkedIn collection paths cannot provide results. Queries are estimated before search and locally capped at 500 returned jobs per billing period / 20 per day. Its key is server-side only.</p>
+                <p class="auth-description" style="margin:0;">TheirStack is inbound webhook-only: it does not poll the search API, but webhook events may use account credits. Enable it only after a signing secret is configured on the server and a public HTTPS callback is ready. Use a saved job search with the <code>job_new</code> event.</p>
+                <p class="auth-description" style="margin:0;">TheirStack API polling is a separate hourly LinkedIn backup source. It uses a server-only key, is capped locally at 8 credits per day and 200 per UTC month, searches recent jobs against configured target roles, and sends results through the existing matcher. Each returned job costs one provider credit; this does not guarantee real-time delivery.</p>
+                <div class="admin-only-setting" style="display:flex;flex-direction:column;gap:6px;margin-top:var(--space-6);">
+                  <label class="form-field-label" for="cfgWorkdayBoards">Workday public career boards (JSON)</label>
+                  <textarea id="cfgWorkdayBoards" rows="4" spellcheck="false" placeholder='[{"url":"https://company.wd5.myworkdayjobs.com/CareerSite","company":"Company"}]' style="width:100%;font-family:var(--font-mono);font-size:12px;"></textarea>
+                  <span style="font-size:11px;color:var(--text-muted);">Add only verified public myworkdayjobs.com URLs. Use the employer's real careers URL; tenant and site identifiers are derived from it. Workday remains off until a board is added and the source is enabled.</span>
                 </div>
 
+                <div class="form-field-group">
+                  <label class="form-field-label" for="cfgSmartRecruitersBoards">SmartRecruiters company identifiers (JSON)</label>
+                  <textarea id="cfgSmartRecruitersBoards" rows="3" spellcheck="false" placeholder='[{"company_identifier":"BoschGroup","company":"Bosch Group"}]' style="width:100%;font-family:var(--font-mono);font-size:12px;"></textarea>
+                  <label class="form-field-label" for="cfgWorkableBoards">Workable public account slugs (JSON)</label>
+                  <textarea id="cfgWorkableBoards" rows="3" spellcheck="false" placeholder='[{"account":"huggingface","company":"Hugging Face"}]' style="width:100%;font-family:var(--font-mono);font-size:12px;"></textarea>
+                  <label class="form-field-label" for="cfgKekaBoards">Keka public careers URLs (JSON)</label>
+                  <textarea id="cfgKekaBoards" rows="3" spellcheck="false" placeholder='[{"careers_url":"https://company.keka.com/careers","company":"Company"}]' style="width:100%;font-family:var(--font-mono);font-size:12px;"></textarea>
+                  <label class="form-field-label" for="cfgDarwinboxBoards">Darwinbox public careers URLs (JSON)</label>
+                  <textarea id="cfgDarwinboxBoards" rows="3" spellcheck="false" placeholder='[{"careers_url":"https://tenant.darwinbox.in/ms/candidatev2/companyId/careers/allJobs","company":"Company"}]' style="width:100%;font-family:var(--font-mono);font-size:12px;"></textarea>
+                  <label class="form-field-label" for="cfgEightfoldBoards">Eightfold public careers URLs (JSON)</label>
+                  <textarea id="cfgEightfoldBoards" rows="3" spellcheck="false" placeholder='[{"careers_url":"https://paypal.eightfold.ai/careers","company":"PayPal"}]' style="width:100%;font-family:var(--font-mono);font-size:12px;"></textarea>
+                  <span class="form-help-text">Use verified public board identifiers. Provider checkboxes control which boards are scheduled.</span>
+                </div>
+                  </div>
+                </details>
+                  </div>
+                </details>
                 <div style="display:flex;flex-direction:column;gap:4px;margin-top:var(--space-6);">
                   <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" id="cfgRemoteOnly"> Remote opportunities only</label>
+                  <span class="form-help-text">Remote only uses explicit remote workplace evidence, excludes hybrid/on-site roles, and intersects with a selected location. With no location selected, explicitly remote jobs worldwide are eligible.</span>
+                </div>
+                <div class="admin-only-setting" style="display:flex;flex-direction:column;gap:4px;margin-top:var(--space-6);">
                   <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" id="cfgRequireExp"> Require explicit experience for Telegram alerts</label>
                   <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;"><input type="checkbox" id="cfgTelegramAlerts"> Telegram alerts enabled</label>
                 </div>
               </div>
+
+              <section id="profileTaxonomyAdmin" class="settings-block admin-only-setting taxonomy-admin" aria-label="Shared profile taxonomy" hidden>
+                <div>
+                  <span class="settings-block-title">Shared profile catalogs</span>
+                  <p class="form-help-text">Only administrators can change the shared role, skill, and location catalogs. Member suggestions appear in the review queue below.</p>
+                </div>
+                <div class="taxonomy-admin-toolbar">
+                  <label class="form-field-group" for="taxonomyAdminKind"><span class="form-field-label">Catalog</span>
+                    <select id="taxonomyAdminKind" class="number-field-input">
+                      <option value="role">Roles</option><option value="skill">Skills</option><option value="location">Locations</option>
+                    </select>
+                  </label>
+                  <label class="form-field-group" for="taxonomyAdminSearch"><span class="form-field-label">Search catalog</span>
+                    <input id="taxonomyAdminSearch" class="number-field-input" type="search" maxlength="160" placeholder="Search labels and location paths">
+                  </label>
+                </div>
+                <form id="taxonomyFlatAddForm" class="taxonomy-admin-add" hidden>
+                  <input id="taxonomyFlatLabel" class="number-field-input" maxlength="120" placeholder="Add a role or skill" required>
+                  <button class="btn-pill btn-pill-primary" type="submit">Add item</button>
+                </form>
+                <div id="taxonomyLocationEditor" class="taxonomy-location-editor" hidden>
+                  <div class="taxonomy-location-parent">
+                    <div><span class="form-field-label">Selected parent</span><div id="taxonomyLocationParentLabel">Top level · add a country</div></div>
+                    <button id="taxonomyLocationParentClear" class="btn-pill btn-pill-secondary" type="button" hidden>Top level</button>
+                  </div>
+                  <form id="taxonomyLocationAddForm" class="taxonomy-admin-add">
+                    <label class="form-field-group" for="taxonomyLocationLabel"><span id="taxonomyLocationLevelLabel" class="form-field-label">New country</span>
+                      <input id="taxonomyLocationLabel" class="number-field-input" maxlength="120" placeholder="Location name" required>
+                    </label>
+                    <button class="btn-pill btn-pill-primary" type="submit">Add location</button>
+                  </form>
+                  <p class="form-help-text">Build locations as country → state → city. Choose a country or state below to add its children.</p>
+                </div>
+                <p id="taxonomyAdminStatus" class="form-help-text" role="status" aria-live="polite">Loading shared catalog…</p>
+                <div id="taxonomyAdminItems" class="taxonomy-admin-items" aria-live="polite"></div>
+                <div class="taxonomy-request-review">
+                  <h3>Member suggestions</h3>
+                  <p class="form-help-text">Approve a suggestion to add it to the shared catalog. For a location, select its parent country or state first.</p>
+                  <p id="taxonomyRequestsStatus" class="form-help-text" role="status" aria-live="polite">Loading suggestions…</p>
+                  <div id="taxonomyRequests" class="taxonomy-admin-items" aria-live="polite"></div>
+                </div>
+              </section>
 
               <!-- Save Actions Bar -->
               <div style="display:flex;align-items:center;justify-content:space-between;padding-top:var(--space-10);border-top:1px solid var(--border-default);margin-top:var(--space-8);">
@@ -500,14 +811,140 @@
         <!-- ===================================================================
              4. SOURCE HEALTH SECTION
              =================================================================== -->
-        <section id="sourcesSection" class="workspace-page" aria-label="Source Health Workspace">
-          <div class="view-content-wrapper">
+        <section id="sourcesSection" class="workspace-page admin-only-section" aria-label="Source Health" hidden>
+          <div class="view-content-wrapper source-health-page">
             <div class="view-headline-row">
               <div>
-                <h2 class="view-title-main">Source Health &amp; Ingestion Telemetry</h2>
-                <p class="view-subtitle-main">Real-time status of scrapers, rate-limits, and discovery metrics.</p>
+                <h2 class="view-title-main">Source Health</h2>
+                <p class="view-subtitle-main">See which job sources are fetching and what needs attention.</p>
               </div>
-              <button type="button" class="btn-pill btn-pill-secondary" id="refreshSourcesBtn">Refresh Telemetry</button>
+              <div class="source-health-actions">
+                <button type="button" class="btn-pill btn-pill-secondary" id="refreshSourcesBtn">Refresh status</button>
+                <button type="button" class="btn-pill btn-pill-primary" id="configureSourcesBtn">Configure sources</button>
+              </div>
+            </div>
+
+            <div class="source-overview">
+              <p id="sourceOverviewStatus" class="auth-description" role="status">Loading sources…</p>
+              <div id="sourceOverviewTable" class="source-overview" aria-label="Job platforms and company boards"></div>
+            </div>
+
+            <div class="settings-block" id="theirStackApiBudgetPanel" style="margin-top:var(--space-10);">
+              <span class="settings-block-title">TheirStack LinkedIn fallback budget</span>
+              <p class="auth-description">This hourly LinkedIn backup complements the primary collector. Each returned job uses one credit; local limits are 8 credits per UTC day and 200 per UTC month. Uncertain requests remain reserved. API credentials stay on the server.</p>
+              <div id="theirStackApiBudgetStatus" class="auth-description" role="status" aria-live="polite">Loading TheirStack API configuration and local credit usage…</div>
+            </div>
+
+            <details class="source-disclosure" id="sourceBoardTools">
+              <summary>Employer boards <span>Find and activate company career boards</span></summary>
+              <div class="source-disclosure-content">
+              <p class="auth-description">Paste a public employer career or job URL. The board root and provider are detected automatically; a verified board starts scanning.</p>
+            <div class="settings-block" id="boardDiscoveryPanel">
+              <span class="settings-block-title">Add an employer board</span>
+              <form id="boardDiscoveryForm" style="display:flex;gap:var(--space-8);align-items:end;flex-wrap:wrap;">
+                <div class="form-field-group" style="flex:1 1 320px;min-width:0;">
+                  <label class="form-field-label" for="discoveryCareersUrl">Public careers URL</label>
+                  <input id="discoveryCareersUrl" class="number-field-input" type="url" placeholder="https://paypal.eightfold.ai/careers" required>
+                </div>
+                <button type="submit" class="btn-pill btn-pill-primary" id="discoverCompanyBtn">Add board</button>
+              </form>
+              <p id="boardDiscoveryStatus" class="auth-description" role="status" aria-live="polite" style="margin-top:var(--space-6);">Paste a URL to add a board.</p>
+              <div class="data-table-container" style="margin-top:var(--space-6);">
+                <table class="table-dataset">
+                  <thead><tr><th>Company</th><th>ATS provider</th><th>Board identifier</th><th>Collector</th><th>Review status</th><th>Discovered from</th><th>Actions</th></tr></thead>
+                  <tbody id="discoveredBoardsTableBody"><tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:var(--space-12);">No discovered boards yet.</td></tr></tbody>
+                </table>
+              </div>
+            </div>
+              </div>
+            </details>
+            <details class="source-disclosure" id="sourceImportTools">
+              <summary>Candidate imports <span>Stage boards for review</span></summary>
+              <div class="source-disclosure-content">
+            <div class="settings-block" id="lastRoundDirectoryPanel">
+              <span class="settings-block-title">LastRound AI directory</span>
+              <p class="auth-description">Stage Greenhouse, Lever, and Ashby boards from the attributed August 2026 directory. Imported boards need verification and activation.</p>
+              <button type="button" class="btn-pill btn-pill-secondary" id="importLastRoundDirectoryBtn">Import 9,935 candidate boards</button>
+              <div id="directoryCoverageSummary" class="auth-description" role="status" aria-live="polite">Loading current registry coverage…</div>
+              <p id="lastRoundDirectoryStatus" class="auth-description" role="status" aria-live="polite"></p>
+            </div>
+            <div class="settings-block" id="globalCandidatesPanel">
+              <span class="settings-block-title">Unmatched global ATS candidates</span>
+              <p class="auth-description">Stage public Workday, Keka and Darwinbox URLs without inventing an employer record. Preserve the capture source, link a candidate to an existing employer after review, or reject it. Linking only adds a discovered board; verification and activation are separate steps.</p>
+              <form id="globalCandidateForm" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:var(--space-8);align-items:end;">
+                <div class="form-field-group">
+                  <label class="form-field-label" for="globalCandidateUrl">Public ATS URL</label>
+                  <input id="globalCandidateUrl" class="number-field-input" type="url" placeholder="https://tenant.wd5.myworkdayjobs.com/site" required>
+                </div>
+                <div class="form-field-group">
+                  <label class="form-field-label" for="globalCandidateMethod">Discovery method</label>
+                  <select id="globalCandidateMethod" class="number-field-input" required>
+                    <option value="manual">Manual review / external capture</option>
+                    <option value="commoncrawl_cdx">Common Crawl CDX</option>
+                    <option value="commoncrawl_url_index">Common Crawl URL Index</option>
+                    <option value="sitemap">Public sitemap</option>
+                    <option value="career_link">Employer careers link</option>
+                    <option value="licensed_seed">Licensed directory seed</option>
+                  </select>
+                </div>
+                <div class="form-field-group">
+                  <label class="form-field-label" for="globalCandidateReference">Source reference</label>
+                  <input id="globalCandidateReference" class="number-field-input" type="text" maxlength="2048" placeholder="Crawl ID, capture URL, sitemap URL…" required>
+                </div>
+                <div class="form-field-group">
+                  <label class="form-field-label" for="globalCandidateCapturedAt">Source captured at (optional)</label>
+                  <input id="globalCandidateCapturedAt" class="number-field-input" type="datetime-local">
+                </div>
+                <button type="submit" class="btn-pill btn-pill-primary" id="importGlobalCandidateBtn">Stage candidate only</button>
+              </form>
+              <p id="globalCandidateStatus" class="auth-description" role="status" aria-live="polite" style="margin-top:var(--space-6);">No unmatched ATS candidates loaded.</p>
+              <div class="data-table-container" style="margin-top:var(--space-6);">
+                <table class="table-dataset">
+                  <thead><tr><th>Provider</th><th>Board root</th><th>Discovered by / source</th><th>Captured at</th><th>Confidence / status</th><th>Employer association</th><th>Actions</th></tr></thead>
+                  <tbody id="globalCandidatesTableBody"><tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:var(--space-10);">No unmatched ATS candidates yet.</td></tr></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="settings-block" id="companyWatchManifestPanel">
+              <span class="settings-block-title">Company Watch manifest — review only</span>
+              <p class="auth-description">Import the pinned 100-company manifest into the V2 review queue. The import stages supported ATS candidates and retains ambiguous, disabled, generic and unsupported records for manual review. It does not create employers, verify or activate boards, poll sources, change schedules or send notifications.</p>
+              <button type="button" class="btn-pill btn-pill-secondary" id="importCompanyWatchManifestBtn">Validate and import 100-company manifest</button>
+              <p id="companyWatchManifestStatus" class="auth-description" role="status" aria-live="polite" style="margin-top:var(--space-6);">Checking Company Watch manifest status…</p>
+              <div class="data-table-container" style="margin-top:var(--space-6);max-height:420px;overflow:auto;">
+                <table class="table-dataset">
+                  <thead><tr><th>Row</th><th>Company</th><th>Country</th><th>Manifest scan setting</th><th>Verification evidence</th><th>Manual-review reason</th><th>Careers URL</th></tr></thead>
+                  <tbody id="companyWatchManualReviewBody"><tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:var(--space-8);">Loading manifest review rows…</td></tr></tbody>
+                </table>
+              </div>
+            </div>
+
+              </div>
+            </details>
+            <details class="source-disclosure" id="sourceDiagnostics">
+              <summary>Technical diagnostics <span>Polling schedules, request counts, and errors</span></summary>
+              <div class="source-disclosure-content">
+            <div class="settings-block" id="workdayInventoryPanel">
+              <span class="settings-block-title">Workday board inventory progress</span>
+              <div id="workdayInventoryStatus" class="auth-description" role="status" aria-live="polite">Loading Workday inventory cursors…</div>
+            </div>
+            <div class="settings-block" id="boardSchedulerPanel">
+              <span class="settings-block-title">Persistent employer-board scheduler</span>
+              <p class="auth-description">Each explicitly activated employer board has its own persisted due time and outcome. API-host budgets allow one active board poll per host, apply a small request spacing interval, and retain cooldowns after HTTP 429. Discovered or merely verified boards are never scheduled.</p>
+              <div id="boardSchedulerSummary" class="auth-description" role="status" aria-live="polite">Loading persistent board schedules…</div>
+              <div class="data-table-container" style="margin-top:var(--space-6);">
+                <table class="table-dataset">
+                  <thead><tr><th>Provider</th><th>Employer</th><th>Board key</th><th>API host</th><th>Cadence</th><th>Next due (IST)</th><th>Last result</th><th>Jobs seen / new</th><th>Failures</th><th>Baseline</th></tr></thead>
+                  <tbody id="boardSchedulerTableBody"><tr><td colspan="10" style="text-align:center;color:var(--text-muted);padding:var(--space-10);">Loading board schedules…</td></tr></tbody>
+                </table>
+              </div>
+              <div style="margin-top:var(--space-8);font-weight:600;color:var(--text-primary);">Shared API-host budgets</div>
+              <div class="data-table-container" style="margin-top:var(--space-4);">
+                <table class="table-dataset">
+                  <thead><tr><th>API host</th><th>Active lease</th><th>Next request allowed</th><th>Cooldown until</th><th>HTTP 429 count</th><th>Last result</th></tr></thead>
+                  <tbody id="boardSchedulerHostTableBody"><tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:var(--space-8);">Loading host budgets…</td></tr></tbody>
+                </table>
+              </div>
             </div>
 
             <div class="data-table-container">
@@ -516,8 +953,14 @@
                   <tr>
                     <th>Source</th>
                     <th>Status</th>
-                    <th>Jobs Seen</th>
-                    <th>New Today</th>
+                    <th>Jobs Seen (Latest)</th>
+                    <th>New Jobs (Latest)</th>
+                    <th>Measured Runs (24h)</th>
+                    <th>Requests (24h)</th>
+                    <th>HTTP 429 (24h)</th>
+                    <th>Retries (24h)</th>
+                    <th>Avg Request (24h)</th>
+                    <th>Page / Board Failures (24h)</th>
                     <th>Last Success (IST)</th>
                     <th>Diagnostics</th>
                   </tr>
@@ -527,43 +970,61 @@
                 </tbody>
               </table>
             </div>
+              </div>
+            </details>
+            <details class="source-disclosure" id="hirebaseBudgetPanel">
+              <summary>LinkedIn fallback budget</summary>
+              <div class="source-disclosure-content">
+                <p class="auth-description">Hirebase is reserved for LinkedIn fallback discovery. Its budget and status are shown below; the API key is never returned to the browser.</p>
+                <div id="hirebaseBudgetStatus" class="auth-description" role="status" aria-live="polite">Loading LinkedIn fallback budget…</div>
+                <div id="hirebaseEstimateResults" class="auth-description" role="status" aria-live="polite"></div>
+              </div>
+            </details>
           </div>
         </section>
 
         <!-- ===================================================================
-             5. CONFIGURATION ACCESS SECTION
+             5. ACCOUNT SECTION
              =================================================================== -->
-        <section id="accessSection" class="workspace-page" aria-label="Configuration Access">
+        <section id="accessSection" class="workspace-page" aria-label="Account">
           <div class="view-content-wrapper">
             <div class="view-headline-row">
               <div>
-                <h2 class="view-title-main">Configuration Access</h2>
-                <p class="view-subtitle-main">V2 authentication token required for updating preferences on the Oracle VM.</p>
+                <h2 class="view-title-main">Account</h2>
+                <p class="view-subtitle-main">Your signed-in <em class="brand-word">Break-up</em> account.</p>
               </div>
             </div>
+            <div class="settings-block account-details-block">
+              <span class="settings-block-title">Signed-in account</span>
+              <strong id="accountEmail" class="account-email">—</strong>
+              <span id="accountRole" class="account-role">Administrator</span>
+              <p class="auth-description">Your session is stored in a secure, HttpOnly browser cookie. No access token needs to be copied or saved.</p>
+              <button type="button" class="btn-pill btn-pill-secondary" id="accountLogoutBtn">Sign out</button>
+            </div>
 
-            <div class="settings-block">
-              <div class="form-field-group">
-                <label class="form-field-label" for="accessMainTokenInput">
-                  <span>Configuration Token</span>
-                  <small>Kept in browser session storage only</small>
-                </label>
-                <div style="display:flex;gap:var(--space-6);align-items:center;">
-                  <input type="password" id="accessMainTokenInput" class="number-field-input" style="flex:1;font-family:var(--font-mono);" placeholder="Enter token..." autocomplete="off">
-                  <button type="button" class="btn-pill btn-pill-secondary" id="accessMainTokenToggleBtn">Show/Hide</button>
-                </div>
+            <div class="settings-block" id="googleAlertsGmailPanel" hidden>
+              <span class="settings-block-title">Google Alerts Gmail connection</span>
+              <p class="auth-description">Personal inbox integration for Google Alerts only. <em class="brand-word">Break-up</em> reads messages carrying your <strong>JobBeeper/GoogleAlerts</strong> label. Create the label and Gmail filter yourself; <em class="brand-word">Break-up</em> never edits mailbox labels or filters.</p>
+              <div class="form-help-text" id="googleAlertsGmailDataUseDisclosure">
+                <p><strong>How this data is used:</strong> <em class="brand-word">Break-up</em> checks message metadata and sender authentication, then temporarily parses eligible message bodies in memory to extract destination links. It does not save raw email bodies, email snippets, alert search queries, subjects or sender addresses. A one-way message-key digest and sync/processing status are retained for deduplication and sync recovery.</p>
+                <p><em class="brand-word">Break-up</em> follows each destination link, fetches and verifies the public job posting, and saves public posting fields (such as title, company, location, description and public URL) as a private job discovery in your account. Those records are matched against your <em class="brand-word">Break-up</em> preferences and displayed in your dashboard.</p>
+                <p><strong>Telegram:</strong> if you separately enable <em class="brand-word">Break-up</em> Telegram notifications, matching job details and public posting links may be sent to your linked private Telegram chat. Telegram is a separate service. Gmail connection alone does not turn Telegram notifications on.</p>
+                <p><strong>Consent record:</strong> when you accept, <em class="brand-word">Break-up</em> stores your account ID, the disclosure version and the acceptance time as a consent record. It remains until your account is deleted, even after Gmail is disconnected.</p>
+                <p><strong>Disconnect and deletion:</strong> disconnect revokes the Gmail grant where possible and removes Gmail credentials, sync/message metadata and Gmail-only private discoveries. Pending Gmail historical notifications are cancelled; notification-ledger history may remain. Job records also known independently from public sources are retained.</p>
               </div>
-
-              <div style="display:flex;gap:var(--space-8);align-items:center;margin-top:var(--space-6);">
-                <button type="button" class="btn-pill btn-pill-primary" id="accessSaveTokenBtn">Remember Token</button>
-                <button type="button" class="btn-pill btn-pill-secondary" id="accessClearTokenBtn">Clear Token</button>
-                <span id="accessStatusMsg" style="font-size:11.5px;color:var(--text-muted);"></span>
+              <p><label for="googleAlertsGmailDataUseConsent"><input type="checkbox" id="googleAlertsGmailDataUseConsent"> I have read this notice and authorize <em class="brand-word">Break-up</em> to process messages in my Google Alerts label for the personal job-discovery feature described above. I understand Telegram delivery requires a separate notification opt-in.</label></p>
+              <p id="googleAlertsGmailStatus" class="auth-description" role="status" aria-live="polite">Checking personal Gmail connection…</p>
+              <p id="googleAlertsGmailSyncProgress" class="form-help-text" role="status" aria-live="polite">Sync progress will appear here after the connection is enabled.</p>
+              <p id="googleAlertsGmailDeliveryProgress" class="form-help-text" role="status" aria-live="polite">Historical Telegram delivery status will appear here after sync begins.</p>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button type="button" class="btn-pill btn-pill-primary" id="connectGoogleAlertsGmailBtn" hidden>Connect personal Gmail</button>
+                <button type="button" class="btn-pill btn-pill-secondary" id="refreshGoogleAlertsGmailBtn">Refresh status</button>
+                <button type="button" class="btn-pill btn-pill-secondary" id="pauseGoogleAlertsBackfillBtn" hidden>Pause historical Telegram alerts</button>
+                <button type="button" class="btn-pill btn-pill-secondary" id="resumeGoogleAlertsBackfillBtn" hidden>Resume historical Telegram alerts</button>
+                <button type="button" class="btn-pill btn-pill-secondary" id="retryGoogleAlertsBackfillBtn" hidden>Retry failed historical alerts</button>
+                <button type="button" class="btn-pill btn-pill-secondary" id="disconnectGoogleAlertsGmailBtn" hidden>Disconnect and erase Gmail data</button>
               </div>
-
-              <div style="margin-top:var(--space-12);padding:var(--space-10);background-color:var(--bg-subtle);border:1px solid var(--border-default);border-radius:var(--radius-xs);font-size:11.5px;color:var(--text-muted);">
-                <b style="color:var(--text-primary);display:block;margin-bottom:4px;">To retrieve the token on your Oracle VM:</b>
-                <code style="font-family:var(--font-mono);color:#79c0ff;background-color:var(--bg-elevated);padding:2px 6px;border-radius:3px;">sudo docker compose -f v2/docker-compose.yml exec radar cat /data/config_token</code>
-              </div>
+              <p class="form-help-text">Disconnect revokes the Gmail grant where possible and removes Gmail-only local credentials, sync state and private discoveries. Public job records already known from public sources are retained.</p>
             </div>
           </div>
         </section>
@@ -581,20 +1042,30 @@
       <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path><polyline points="22 4 12 14.01 9 11.01"></polyline></svg>
       <span>Applied</span>
     </a>
-    <a href="#sources" class="mobile-tab-btn" data-section="sourcesSection">
+    <a href="#hiring-posts" class="mobile-tab-btn" data-section="hiringPostsSection">
+      <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M20 14a2 2 0 0 1-2 2H8l-4 4V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2zM8 9h8m-8 3h5"></path></svg>
+      <span>Hiring Posts</span>
+    </a>
+    <a href="#sources" class="mobile-tab-btn admin-only-navigation" data-section="sourcesSection" hidden>
       <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"></path></svg>
-      <span>Health</span>
+      <span>Coverage</span>
     </a>
     <a href="#preferences" class="mobile-tab-btn" data-section="preferencesSection">
       <svg class="icon icon-sm" viewBox="0 0 24 24"><line x1="21" x2="14" y1="4" y2="4"></line><line x1="10" x2="3" y1="4" y2="4"></line><line x1="21" x2="12" y1="12" y2="12"></line><line x1="8" x2="3" y1="12" y2="12"></line><line x1="21" x2="16" y1="20" y2="20"></line><line x1="12" x2="3" y1="20" y2="20"></line><line x1="14" x2="14" y1="2" y2="6"></line><line x1="8" x2="8" y1="10" y2="14"></line><line x1="16" x2="16" y1="18" y2="22"></line></svg>
-      <span>Settings</span>
+      <span>Preferences</span>
+    </a>
+    <a href="#access" class="mobile-tab-btn" data-section="accessSection">
+      <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="m21 2-2 2m-1.5 1.5L14 9m-2 2-3 3 2 2 1-1 2 2 1-1-2-2 1.5-1.5M3 21l6-6"></path><circle cx="7.5" cy="7.5" r="4.5"></circle></svg>
+      <span>Account</span>
     </a>
   </nav>
 
   <!-- Toast Notification Mount Host -->
   <div class="toast-notifications-host" id="toastContainer" aria-live="polite"></div>
 
-  <script src="app.js?v=obsidian_v2"></script>
+  <script src="/dashboard/auth.js?v=auth_v4"></script>
+  <script src="/dashboard/onboarding.js?v=profile_taxonomy_v3"></script>
+  <script src="/dashboard/app.js?v=shared_workspace_v5"></script>
 </body>
 
 </html>

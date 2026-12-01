@@ -1,0 +1,303 @@
+"""Regression tests for filtering and paging before loading job details."""
+import gc
+from datetime import timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+
+from v2 import auth, profile_taxonomy, radar, user_preferences
+
+
+class JobsFeedQueryTests(TestCase):
+    def setUp(self):
+        temp_dir = TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.addCleanup(gc.collect)  # Release legacy SQLite handles before Windows cleanup.
+        db_path = Path(temp_dir.name) / "feed.sqlite"
+        database = patch.multiple(
+            radar, DB_PATH=db_path, RUNTIME_CONFIG_PATH=db_path.with_name("config.json")
+        )
+        database.start()
+        self.addCleanup(database.stop)
+        radar.init_db()
+        self.member = auth.create_user(db_path, "member@example.com", "member-password-long")
+        recent = radar.iso(radar.now() - timedelta(hours=1))
+        old = radar.iso(radar.now() - timedelta(days=4))
+        with radar.connect_sqlite(db_path) as conn:
+            conn.executemany(
+                """INSERT INTO jobs (
+                       id, source, source_job_id, company, title, location, url, description,
+                       discovered_at, first_seen_at, last_seen_at, source_owner_user_id,
+                       canonical_opportunity_id
+                   ) VALUES (?, 'linkedin', ?, ?, 'Python Developer', 'India', '',
+                             ?, ?, ?, ?, ?, ?)""",
+                [
+                    (job_id, str(job_id), company, "Work on 100%_remote Python services.",
+                     timestamp, timestamp, timestamp, owner, job_id)
+                    for job_id, company, timestamp, owner in [
+                        (1, "Zeta", recent, None), (2, "Alpha", recent, 2),
+                        (3, "Alpha", old, 1), (4, "Alpha", recent, None),
+                    ]
+                ],
+            )
+            conn.execute(
+                """INSERT INTO job_evaluations VALUES
+                   (4, ?, '', 1, 90, '["Global evidence"]', NULL, NULL, 1, '[]')""",
+                (recent,),
+            )
+            conn.execute(
+                """INSERT INTO notification_ledger
+                       (canonical_opportunity_id, status, created_at, updated_at)
+                   VALUES (4, 'sent', ?, ?)""",
+                (recent, recent),
+            )
+        self.admin = {"id": 1, "role": "admin"}
+
+    def test_search_and_date_range_respect_visibility_and_page_clamping(self):
+        params = dict(user=self.member, search="%_remote", source="LinkedIn", per_page=1)
+        recent = radar.jobs(**params, minutes=4320, max_age_hours=72, sort="company")
+        self.assertEqual([job["id"] for job in recent["jobs"]], [4])
+        self.assertEqual(recent["jobs"][0]["notification_status"], "not_eligible")
+        self.assertEqual(recent["pagination"]["total"], 2)
+        self.assertTrue(recent["pagination"]["has_next"])
+        last = radar.jobs(**params, all_time=True, page=99)
+        self.assertEqual([job["id"] for job in last["jobs"]], [3])
+        self.assertEqual(last["pagination"]["page"], 3)
+        self.assertFalse(last["pagination"]["has_next"])
+
+    def test_admin_search_and_score_filter_include_global_evaluation(self):
+        result = radar.jobs(
+            user=self.admin, all_time=True, sort="match", search="Global evidence",
+            min_score=55, alertable_only=True, per_page=1,
+        )
+        self.assertEqual(result["pagination"]["total"], 1)
+        self.assertEqual(result["jobs"][0]["id"], 4)
+        self.assertTrue(result["jobs"][0]["likely_match"])
+        self.assertEqual(result["jobs"][0]["match_score"], 90)
+        self.assertIn("Global evidence", result["jobs"][0]["match_reasons"])
+        self.assertTrue(result["jobs"][0]["alertable"])
+        self.assertEqual(result["jobs"][0]["notification_status"], "sent")
+        detail = radar.job_detail(4, user=self.admin)
+        self.assertTrue(detail["likely_match"])
+        self.assertEqual(detail["match_score"], 90)
+        self.assertIn("Global evidence", detail["match_reasons"])
+        self.assertTrue(detail["alertable"])
+
+    def test_location_and_work_mode_filter_before_pagination(self):
+        with radar.connect_sqlite(radar.DB_PATH) as conn:
+            conn.execute(
+                """UPDATE jobs SET location='Hybrid',
+                   description='**Available Locations:**
+                   - Austin, TX
+                   - London, UK
+
+                   **Work arrangement:** Hybrid',
+                   source_details_json='{"workplace_type":"remote"}' WHERE id=3"""
+            )
+        filters = dict(user=self.member, all_time=True, per_page=1, location="lOnDoN")
+        result = radar.jobs(**filters, work_mode="hybrid")
+        self.assertEqual(result["pagination"]["total"], 1)
+        self.assertEqual(result["jobs"][0]["id"], 3)
+        self.assertEqual(result["jobs"][0]["location"],
+                         "Austin, Texas, United States / London, England, United Kingdom")
+        self.assertEqual(result["jobs"][0]["work_mode"], "Hybrid")
+        self.assertEqual(radar.jobs(**filters, work_mode="remote")["jobs"], [])
+        self.assertEqual(
+            radar.jobs(user=self.member, all_time=True, work_mode="remote")["jobs"], []
+        )
+
+    def test_location_options_are_normalized_and_split(self):
+        with radar.connect_sqlite(radar.DB_PATH) as conn:
+            conn.execute("UPDATE jobs SET location=? WHERE id=1", ("Austin, TX orSan Francisco, CA",))
+            conn.execute("UPDATE jobs SET location=? WHERE id=2", ("*** VIRGINIA ***, VA, US, *** do not",))
+            conn.execute("UPDATE jobs SET location=? WHERE id=3", ("Zürich",))
+            conn.execute("UPDATE jobs SET location=? WHERE id=4", ("Zurich, Switzerland",))
+        result = radar.job_locations(all_time=True, user=self.member)
+        self.assertIn("Austin, Texas, United States", result["locations"])
+        self.assertIn("San Francisco, California, United States", result["locations"])
+        self.assertIn("Zürich, Switzerland", result["locations"])
+        self.assertNotIn("*** VIRGINIA ***, VA, US, *** do not", result["locations"])
+
+    def test_location_options_follow_feed_filters_and_each_option_has_results(self):
+        with radar.connect_sqlite(radar.DB_PATH) as conn:
+            conn.execute("UPDATE jobs SET location='Bommasandra, Bengaluru, Karnataka, India' WHERE id=3")
+            conn.execute("UPDATE jobs SET location='Austin, TX orSan Francisco, CA' WHERE id=4")
+        scoped = dict(user=self.admin, minutes=4320, max_age_hours=72)
+        recent = radar.job_locations(**scoped)["locations"]
+        self.assertNotIn("Bommasandra, Bengaluru, Karnataka, India", recent)
+        self.assertIn("Austin, Texas, United States", recent)
+        self.assertIn("San Francisco, California, United States", recent)
+        for location in recent:
+            self.assertGreater(
+                radar.jobs(**scoped, location=location)["pagination"]["total"], 0,
+                location,
+            )
+        self.assertIn(
+            "Bommasandra Industrial Area, Karnataka, India",
+            radar.job_locations(user=self.admin, all_time=True)["locations"],
+        )
+        self.assertEqual(
+            radar.job_locations(**scoped, source="greenhouse")["locations"], [],
+        )
+        self.assertEqual(
+            radar.job_locations(**scoped, min_score=55, alertable_only=True)["locations"],
+            ["Austin, Texas, United States", "San Francisco, California, United States"],
+        )
+
+    def test_country_location_filter_includes_city_only_indian_jobs(self):
+        with radar.connect_sqlite(radar.DB_PATH) as conn:
+            conn.execute("UPDATE jobs SET location='Ahmedabad' WHERE id=3")
+            conn.execute("UPDATE jobs SET location='Bengaluru' WHERE id=4")
+        india = radar.jobs(user=self.admin, all_time=True, location="India", per_page=20)
+        self.assertEqual({job["id"] for job in india["jobs"]}, {1, 3, 4})
+        options = radar.job_locations(user=self.admin, all_time=True)["locations"]
+        self.assertIn("Ahmedabad, Gujarat, India", options)
+        self.assertIn("Bengaluru, Karnataka, India", options)
+
+    def test_dropdown_location_is_always_selectable_against_its_source_job(self):
+        with radar.connect_sqlite(radar.DB_PATH) as conn:
+            conn.execute("UPDATE jobs SET location='Chandigarh' WHERE id=3")
+        options = radar.job_locations(user=self.admin, all_time=True)["locations"]
+        self.assertIn("Chandigarh, India", options)
+        matching = radar.jobs(
+            user=self.admin, all_time=True, location="Chandigarh, India",
+        )
+        # Country-wide postings are valid matches for a selected city, so the
+        # result can include more than the single city-specific test row.
+        self.assertGreaterEqual(matching["pagination"]["total"], 1)
+        self.assertIn(3, {job["id"] for job in matching["jobs"]})
+
+    def test_city_filter_distinguishes_same_named_cities_and_keeps_broad_scopes(self):
+        with radar.connect_sqlite(radar.DB_PATH) as conn:
+            conn.execute("UPDATE jobs SET location='Springfield, Illinois, United States' WHERE id=1")
+            conn.execute("UPDATE jobs SET location='Springfield, Missouri, United States' WHERE id=2")
+            conn.execute("UPDATE jobs SET location='Illinois, United States' WHERE id=3")
+            conn.execute("UPDATE jobs SET location='United States' WHERE id=4")
+        options = radar.job_locations(user=self.admin, all_time=True)["locations"]
+        self.assertIn("Springfield, Illinois, United States", options)
+        result = radar.jobs(user=self.admin, all_time=True,
+                            location="Springfield, Illinois, United States", per_page=20)
+        self.assertEqual({job["id"] for job in result["jobs"]}, {1, 3, 4})
+
+    def test_multiple_locations_and_work_modes_are_or_filters(self):
+        with radar.connect_sqlite(radar.DB_PATH) as conn:
+            conn.execute("UPDATE jobs SET location=?, source_details_json=? WHERE id=1", (
+                "Austin, TX orSan Francisco, CA", '{"workplace_type":"remote"}',
+            ))
+            conn.execute("UPDATE jobs SET location=?, description=?, source_owner_user_id=1 WHERE id=2", (
+                "Bengaluru", "**Work arrangement:** Hybrid",
+            ))
+        result = radar.jobs(
+            user=self.member, all_time=True, per_page=20,
+            location="Austin, TX||Bengaluru", work_mode="remote||hybrid",
+        )
+        self.assertEqual({job["id"] for job in result["jobs"]}, {1, 2})
+
+    def test_complete_preferences_bootstrap_once_and_keep_matched_visibility(self):
+        user_preferences.save_user_preferences(
+            radar.DB_PATH, self.member["id"],
+            {"target_roles": ["Python Developer"], "locations": ["India"], "work_modes": ["Hybrid"]},
+        )
+        with patch.object(
+            radar, "ensure_user_job_evaluations_initialized",
+            wraps=radar.ensure_user_job_evaluations_initialized,
+        ) as initialize:
+            first = radar.jobs(user=self.member, status="matched", all_time=True, per_page=1)
+            second = radar.jobs(user=self.member, status="matched", all_time=True, per_page=1, page=2)
+        initialize.assert_called_once()
+        self.assertEqual(first["pagination"]["total"], 3)
+        self.assertEqual([job["id"] for job in first["jobs"]], [4])
+        self.assertEqual([job["id"] for job in second["jobs"]], [1])
+        self.assertTrue(second["jobs"][0]["likely_match"])
+
+    def test_members_can_browse_all_jobs_and_filter_role_and_experience_server_side(self):
+        preferences = user_preferences.save_user_preferences(
+            radar.DB_PATH, self.member["id"],
+            {"target_roles": ["Python Developer"], "locations": ["India"], "work_modes": ["Hybrid"]},
+        )
+        radar.ensure_user_job_evaluations_initialized(self.member["id"], preferences)
+        with radar.connect_sqlite(radar.DB_PATH) as conn:
+            conn.execute("UPDATE user_job_evaluations SET match=0 WHERE user_id=?", (self.member["id"],))
+            conn.execute("UPDATE jobs SET title='Backend Engineer', experience_min_years=2, experience_max_years=3 WHERE id=1")
+            conn.execute("UPDATE jobs SET experience_min_years=NULL, experience_max_years=NULL WHERE id=3")
+
+        all_jobs = radar.jobs(user=self.member, all_time=True, per_page=20)
+        self.assertEqual(all_jobs["pagination"]["total"], 3)
+        self.assertEqual(len(all_jobs["jobs"]), 3)
+        self.assertEqual(radar.jobs(user=self.member, status="matched", all_time=True)["jobs"], [])
+
+        categorized = radar.jobs(
+            user=self.member, all_time=True, role_category="Backend", experience_band="junior",
+        )
+        self.assertEqual([job["id"] for job in categorized["jobs"]], [1])
+        self.assertEqual(categorized["jobs"][0]["role_category"], "Backend")
+        unknown_exp = radar.jobs(user=self.member, all_time=True, experience_band="unknown")
+        self.assertIn(3, {job["id"] for job in unknown_exp["jobs"]})
+
+    def test_experience_bands_use_inclusive_lower_and_exclusive_upper_minimum(self):
+        with radar.connect_sqlite(radar.DB_PATH) as conn:
+            conn.executemany(
+                "UPDATE jobs SET experience_min_years=?, experience_max_years=? WHERE id=?",
+                [(1, 4, 1), (2, 5, 2), (0, 1, 3), (3, 6, 4)],
+            )
+            conn.executemany(
+                "UPDATE jobs SET location=? WHERE id=?",
+                [("Junior City, India", 1), ("Hidden City, India", 2),
+                 ("Entry City, India", 3), ("Mid City, India", 4)],
+            )
+
+        expected = {
+            "entry": {3},
+            "junior": {1},
+            "mid": {4},
+            "senior": set(),
+        }
+        for band, job_ids in expected.items():
+            with self.subTest(band=band):
+                result = radar.jobs(user=self.admin, all_time=True, experience_band=band)
+                self.assertEqual({job["id"] for job in result["jobs"]}, job_ids)
+
+        entry_ids = {
+            job["id"]
+            for job in radar.jobs(user=self.admin, all_time=True, experience_band="entry")["jobs"]
+        }
+        self.assertNotIn(1, entry_ids)
+        self.assertEqual(
+            radar.job_locations(user=self.admin, all_time=True, experience_band="entry")["locations"],
+            ["Entry City, India"],
+        )
+
+    def test_multiple_role_categories_filter_jobs_and_location_options(self):
+        with radar.connect_sqlite(radar.DB_PATH) as conn:
+            conn.execute("UPDATE jobs SET title='Backend Engineer', location='Austin, TX' WHERE id=1")
+            conn.execute("UPDATE jobs SET title='Frontend Engineer', location='London, UK' WHERE id=3")
+            conn.execute("UPDATE jobs SET title='Product Manager', location='Bengaluru' WHERE id=4")
+        filters = dict(user=self.member, all_time=True, role_category="backend|| FRONTEND ||Backend")
+        first = radar.jobs(**filters, per_page=1, page=1)
+        second = radar.jobs(**filters, per_page=1, page=2)
+        self.assertEqual(first["pagination"]["total"], 2)
+        self.assertEqual({first["jobs"][0]["id"], second["jobs"][0]["id"]}, {1, 3})
+        locations = radar.job_locations(**filters)["locations"]
+        self.assertIn("Austin, Texas, United States", locations)
+        self.assertIn("London, England, United Kingdom", locations)
+        self.assertNotIn("Bengaluru, Karnataka, India", locations)
+        for endpoint in (radar.jobs, radar.job_locations):
+            with self.assertRaises(radar.HTTPException) as error:
+                endpoint(user=self.member, all_time=True, role_category="Backend||invalid")
+            self.assertEqual(error.exception.status_code, 422)
+
+    def test_admin_added_category_is_available_and_filters_matching_job_titles(self):
+        profile_taxonomy.init_schema(
+            radar.DB_PATH, radar._JOB_ROLE_CATEGORIES, radar.resume_parser.SKILLS,
+        )
+        category = profile_taxonomy.add_item(radar.DB_PATH, "role", "Climate Tech")
+        with radar.connect_sqlite(radar.DB_PATH) as conn:
+            conn.execute("UPDATE jobs SET title='Climate Tech Engineer' WHERE id=1")
+
+        result = radar.jobs(
+            user=self.member, all_time=True, role_category=category["label"],
+        )
+
+        self.assertEqual([job["id"] for job in result["jobs"]], [1])
+        self.assertEqual(result["jobs"][0]["role_category"], "Climate Tech")
