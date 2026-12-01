@@ -13,7 +13,11 @@
     "darwinbox": 120,
     "hirebase": 300,
     "theirstack_api": 3600,
-    "brightdata_linkedin": 120
+    "brightdata_linkedin": 120,
+    "remoteok": 900,
+    "himalayas": 3600,
+    "weworkremotely": 600,
+    "jobicy": 3600
   },
   "locations": [
     "Bengaluru, Karnataka, India",
@@ -127,9 +131,13 @@
     "hirebase": true,
     "theirstack": false,
     "theirstack_api": true,
-    "brightdata_linkedin": true
+    "brightdata_linkedin": true,
+    "remoteok": true,
+    "himalayas": true,
+    "weworkremotely": false,
+    "jobicy": true
   },
-  "config_version": 24,
+  "config_version": 26,
   "workday_boards": [],
   "greenhouse_boards": [
     {
@@ -183,6 +191,16 @@
   "eightfold_boards": [],
   "jibe_boards": [],
   "platsbanken_boards": [],
-  "weworkremotely_boards": [],
-  "jobicy_boards": []
+  "weworkremotely_boards": [
+    {
+      "careers_url": "https://weworkremotely.com/remote-jobs.rss",
+      "company": "We Work Remotely"
+    }
+  ],
+  "jobicy_boards": [
+    {
+      "careers_url": "https://jobicy.com/api/jobs",
+      "company": "Jobicy"
+    }
+  ]
 }

@@ -1911,6 +1911,40 @@ class MatcherTests(unittest.TestCase):
         self.assertEqual(merged["config_version"], 24)
         self.assertTrue(merged["source_enabled"]["brightdata_linkedin"])
 
+    def test_v26_config_enables_reviewed_feeds_and_keeps_wwr_disabled(self):
+        defaults = {
+            "config_version": 26,
+            "poll_seconds": {
+                "remoteok": 900,
+                "himalayas": 3600,
+                "weworkremotely": 600,
+                "jobicy": 3600,
+            },
+            "source_enabled": {
+                "remoteok": True,
+                "himalayas": True,
+                "weworkremotely": False,
+                "jobicy": True,
+            },
+        }
+        previous = {
+            "config_version": 24,
+            "source_enabled": {
+                "remoteok": False,
+                "himalayas": False,
+                "weworkremotely": True,
+                "jobicy": False,
+            },
+        }
+
+        merged = _merge_config(defaults, previous)
+
+        self.assertEqual(merged["config_version"], 26)
+        self.assertTrue(merged["source_enabled"]["remoteok"])
+        self.assertTrue(merged["source_enabled"]["himalayas"])
+        self.assertTrue(merged["source_enabled"]["jobicy"])
+        self.assertFalse(merged["source_enabled"]["weworkremotely"])
+
     def test_linkedin_request_budget_defaults_are_conservative(self):
         self.assertEqual(radar.LINKEDIN_MIN_REQUEST_INTERVAL_SECONDS, 4.0)
         self.assertEqual(radar.LINKEDIN_FAST_TARGETS_PER_SCAN, 1)

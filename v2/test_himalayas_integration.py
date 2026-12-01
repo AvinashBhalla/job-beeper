@@ -24,3 +24,10 @@ class HimalayasIntegrationTests(unittest.TestCase):
         self.assertEqual(jobs[0]["url"], posting.application_url)
         self.assertEqual(jobs[0]["description_format"], "markdown")
         self.assertEqual(jobs[0]["source_details"]["expires_at"], posting.expires_at)
+        self.assertEqual(jobs[0]["source_details"]["listing_url"], posting.guid)
+
+    def test_himalayas_uses_documented_hourly_poll_limit(self):
+        config = radar._default_config()
+        config["source_enabled"] = {}
+        config = radar.validate_config(config)
+        self.assertEqual(config["poll_seconds"]["himalayas"], 3600)

@@ -34,6 +34,14 @@
 
 # Job Radar V2 — Knowledge Transfer
 
+## 2026-12-01 — Public job feeds and portal access research
+
+- Local working tree on `codex/remove-feed-source-match-filters` adds Remote OK JSON and reconnects Himalayas and Jobicy API in the shared collector pipeline. They retain source links/attribution and use normal normalization, deduplication, matching, and notification processing. WWR's parser is retained but disabled pending written permission because its data terms exclude job-search services. HiringCafe and InternDoor are not implemented.
+- Dev and production configs enable Remote OK at 15m and Himalayas/Jobicy hourly. Jobicy is hourly because its current API guidance says not to start automated passes more often than once per hour. WWR is off in all environments; generic defaults keep the other added feeds off. Migration version is 26. These working-tree changes are not deployed; production remains on the prior release/config.
+- No instant discovery guarantee: Himalayas documents an hour-or-more cache; Jobicy delays publication into its API by three hours. Remote OK and WWR are feed-based, but their upstream update/ingestion time is not guaranteed. Track source-posted versus first-seen timestamps before making freshness claims.
+- Wellfound, Arc, FlexJobs, Cutshort, Hirist, Foundit, and Welcome to the Jungle have no verified redistribution-ready public feed/API for this multi-user product in this review; several explicitly restrict harvesting or competitive redistribution. Peerlist also has no verified public jobs API/feed. Use licensed data providers or request written partner rights.
+- Focused tests passed previously (36 cases), but the full V2 suite failed in this environment (12 failures and 163 errors with a dummy Bright Data key). Re-run focused checks after edits and do not claim full-suite acceptance. Detailed findings and official source links: `docs/JOB_PORTAL_FEED_RESEARCH_2026-12-01.md`.
+
 ## CURRENT SOURCE OF TRUTH — 17 November 2026, 18:30 UTC
 
 **Read first:** [Fetcher and Feed Reliability Plan](FETCHER_AND_FEED_RELIABILITY_PLAN_2026-11-17.md).

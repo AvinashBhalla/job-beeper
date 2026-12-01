@@ -16,4 +16,9 @@ def display_source_name(source: object) -> str:
     value = str(source or "unknown").strip()
     if value.casefold() in _LINKEDIN_PROVIDER_SOURCES:
         return "LinkedIn"
-    return value
+    return {
+        "remoteok": "Remote OK",
+        "himalayas": "Himalayas",
+        "weworkremotely": "We Work Remotely",
+        "jobicy": "Jobicy",
+    }.get(value.casefold(), value)

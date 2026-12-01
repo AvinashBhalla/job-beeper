@@ -57,7 +57,10 @@ from v2 import (
     user_applications,
 )
 
-from v2 import hiring_posts, himalayas_feed, instahyre_details, public_job_boards, recruitee
+from v2 import (
+    hiring_posts, himalayas_feed, instahyre_details,
+    public_job_boards, recruitee, remoteok_feed,
+)
 from v2.dedupe import auto_link_allowed, canonical_identity, canonical_match_score, canonicalize_url
 from v2.gemini_extractor import cached_matcher_experience, shadow_extract_jobs, shadow_status
 from v2.sqlite_store import DB_LOCK, connect as connect_sqlite, enable_wal
@@ -170,8 +173,15 @@ BRIGHTDATA_MAX_MONTHLY_RECORDS = 134000  # Hard ceiling sized for 31 days at the
 BRIGHTDATA_MAX_DAILY_RECORDS = 4320  # 720 two-minute cycles/day × six results per snapshot.
 BRIGHTDATA_MAX_REQUEST_RECORDS = 6
 BRIGHTDATA_MIN_TRIGGER_INTERVAL_SECONDS = 120
-PUBLIC_ATS_RATE_LIMIT_SOURCES = frozenset({"workday", "smartrecruiters", "workable", "keka", "darwinbox", "hirebase", "theirstack_api", "brightdata_linkedin"})
-INITIAL_SNAPSHOT_BASELINE_SOURCES = frozenset({"lever", "workday", "hirebase", "theirstack_api", "brightdata_linkedin"})
+PUBLIC_ATS_RATE_LIMIT_SOURCES = frozenset({
+    "workday", "smartrecruiters", "workable", "keka", "darwinbox",
+    "hirebase", "theirstack_api", "brightdata_linkedin",
+    "remoteok", "himalayas", "weworkremotely", "jobicy",
+} | set(public_job_boards.LABELS))
+INITIAL_SNAPSHOT_BASELINE_SOURCES = frozenset({
+    "lever", "workday", "hirebase", "theirstack_api", "brightdata_linkedin",
+    "teamtailor", "remoteok", "himalayas", "weworkremotely", "jobicy",
+})
 
 
 class SafePosthogExceptionMiddleware:
@@ -482,6 +492,16 @@ def _merge_config(defaults: dict[str, Any], current: dict[str, Any]) -> dict[str
         merged.setdefault("source_enabled", {})["brightdata_linkedin"] = bool(
             defaults.get("source_enabled", {}).get("brightdata_linkedin", False)
         )
+    # Version 25 adds public job feeds. Preserve each environment's opt-in policy.
+    if current_version < 25 <= default_version:
+        for source in ("remoteok", "himalayas", "weworkremotely", "jobicy"):
+            merged.setdefault("source_enabled", {})[source] = bool(
+                defaults.get("source_enabled", {}).get(source, False)
+            )
+    # Version 26 pauses We Work Remotely ingestion until the operator has
+    # written confirmation that a job-search product may use its feed/data.
+    if current_version < 26 <= default_version:
+        merged.setdefault("source_enabled", {})["weworkremotely"] = False
     return merged
 
 
@@ -877,7 +897,13 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
         "theirstack": bool(source_enabled.get("theirstack", False)),
         "theirstack_api": bool(source_enabled.get("theirstack_api", False)),
         "brightdata_linkedin": bool(source_enabled.get("brightdata_linkedin", False)),
+        "remoteok": bool(source_enabled.get("remoteok", False)),
+        "himalayas": bool(source_enabled.get("himalayas", False)),
+        "weworkremotely": bool(source_enabled.get("weworkremotely", False)),
+        "jobicy": bool(source_enabled.get("jobicy", False)),
     }
+    for source in public_job_boards.LABELS:
+        config["source_enabled"][source] = bool(source_enabled.get(source, False))
     if config["source_enabled"]["hirebase"] and not hirebase.api_key_configured():
         raise HTTPException(status_code=422, detail="Configure HIREBASE_API_KEY in the isolated server environment before enabling Hirebase.")
     if config["source_enabled"]["theirstack"] and len(os.getenv("THEIRSTACK_WEBHOOK_SECRET", "")) < 16:
@@ -930,6 +956,10 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
             "hirebase": 300,
             "theirstack_api": 3600,
             "brightdata_linkedin": 300,
+            "remoteok": 900,
+            "himalayas": 3600,
+            "weworkremotely": 600,
+            "jobicy": 3600,
         }.items()
     }
     # Qualified intervals use the same stable identity as the scheduler.
@@ -8944,8 +8974,14 @@ def public_job_board_collect(source: str, config: dict[str, Any]) -> list[dict[s
 def himalayas_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
     jobs = []
     with requests.Session() as session:
+        def get(url, **kwargs):
+            response = _tracked_source_get("himalayas", url, session=session, **kwargs)
+            if response.status_code == 429:
+                _set_source_rate_limit("himalayas", response)
+            return response
+
         for page in range(1, 4):
-            postings = himalayas_feed.search_india_page(session, page)
+            postings = himalayas_feed.search_india_page(session, page, get=get)
             if not postings:
                 break
             for posting in postings:
@@ -8958,8 +8994,42 @@ def himalayas_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
                     "Remote, India", posting.application_url, posted_at,
                     "minute" if posted_at else "unknown", posting.description,
                     description_format="markdown",
-                    source_details={"expires_at": posting.expires_at, "board": "himalayas"},
+                    source_details={
+                        "expires_at": posting.expires_at,
+                        "board": "himalayas",
+                        "listing_url": posting.guid,
+                    },
                 ))
+    return jobs
+
+
+def remoteok_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
+    """Read the attributed Remote OK public JSON feed with bounded response size."""
+    jobs = []
+    with requests.Session() as session:
+        def get(url, *, headers, timeout, stream, **kwargs):
+            response = _tracked_source_get(
+                "remoteok", url, headers=headers, timeout=timeout,
+                stream=stream, session=session,
+            )
+            if response.status_code == 429:
+                _set_source_rate_limit("remoteok", response)
+            return response
+
+        postings = remoteok_feed.fetch_jobs(session, get=get)
+    for posting in postings:
+        region = str(posting.source_details.get("source_region") or "")
+        eligible_location = public_job_boards.india_remote_location(
+            posting.title, posting.description, region,
+        )
+        if not eligible_location:
+            continue
+        jobs.append(normalize_job(
+            "remoteok", f"remoteok:{posting.job_id}", posting.company,
+            posting.title, eligible_location, posting.url, posting.posted_at,
+            posting.posted_precision, posting.description,
+            description_format="html", source_details=posting.source_details,
+        ))
     return jobs
 
 
@@ -8999,7 +9069,11 @@ COLLECTORS = {
     "hirebase": hirebase_collect,
     "theirstack_api": theirstack_api_collect,
     "brightdata_linkedin": brightdata_linkedin_collect,
+    "himalayas": himalayas_collect,
+    "remoteok": remoteok_collect,
 }
+for _public_source in public_job_boards.LABELS:
+    COLLECTORS[_public_source] = lambda config, source=_public_source: public_job_board_collect(source, config)
 SOURCE_NAMES = (*tuple(COLLECTORS), "theirstack")
 
 
