@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from v2 import auth, radar, user_preferences, user_notifications
+from v2 import auth, radar, user_preferences, user_notifications, profile_taxonomy, resume_parser
 
 
 class UserScopedJobFeedTests(unittest.TestCase):
@@ -22,6 +22,11 @@ class UserScopedJobFeedTests(unittest.TestCase):
         self.db_patch.start()
         self.config_patch.start()
         radar.init_db()
+        # Mirror application startup so API tests exercise the shared enabled
+        # taxonomy used to constrain resume-parser suggestions.
+        profile_taxonomy.init_schema(
+            self.db_path, radar._JOB_ROLE_CATEGORIES, resume_parser.SKILLS
+        )
         user_preferences.init_preferences_schema(self.db_path)
         from v2 import telegram_linking
         telegram_linking.init_schema(self.db_path)
