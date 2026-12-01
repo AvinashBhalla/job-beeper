@@ -1509,10 +1509,14 @@
         loadOpenSourceTools();
       }
 
-      // Hash-based views share the document scroll position. Reset it when the
-      // active page changes so a long Jobs Feed scroll cannot open Source Health
-      // halfway down the page or leave its header off screen.
-      if (activeSectionChanged) window.scrollTo(0, 0);
+      // Workspace pages are their own scroll containers. Reset the selected
+      // page when navigating so its remembered scroll position cannot reopen
+      // Source Health or another section halfway down the page.
+      if (activeSectionChanged) {
+        target.scrollTop = 0;
+        target.scrollLeft = 0;
+        window.scrollTo(0, 0);
+      }
 
       if (updateRoute) {
         const route =
