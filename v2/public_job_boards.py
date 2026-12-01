@@ -255,7 +255,7 @@ def _location(*parts: str) -> str:
     return ", ".join(dict.fromkeys(part for part in parts if part))
 
 
-def _india_remote_location(title: str, description: str, region: str) -> str:
+def india_remote_location(title: str, description: str, region: str) -> str:
     """Require job-level evidence when a feed supplies only broad eligibility."""
     region = region.strip().casefold()
     regions = re.split(r"\s*,\s*", region)
@@ -363,7 +363,7 @@ def _weworkremotely(board: Board, get) -> list[Posting]:
         if expires and expires <= checked_at:
             continue
         region = item.findtext("country", "").strip() or item.findtext("region", "").strip()
-        location = _india_remote_location(title, description, region)
+        location = india_remote_location(title, description, region)
         if not location:
             continue
         published, precision = _publication(item.findtext("pubDate", ""), rss=True)
@@ -392,7 +392,7 @@ def _jobicy(board: Board, get, *, probe: bool) -> list[Posting]:
         description, region = _text(item.get("jobDescription")), _text(item.get("jobGeo"))
         if not link or not title or not company or not description:
             continue
-        location = _india_remote_location(title, description, region)
+        location = india_remote_location(title, description, region)
         if not location:
             continue
         published, precision = _publication(_text(item.get("pubDate")))

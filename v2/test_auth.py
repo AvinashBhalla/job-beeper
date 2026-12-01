@@ -413,10 +413,20 @@ class AuthApiTests(unittest.TestCase):
                 self.assertIs(route.endpoint, radar.browser_posthog_config)
                 self.assertNotIn(radar.require_authenticated, dependency_calls, route.path)
                 self.assertNotIn(radar.require_admin, dependency_calls, route.path)
+            elif route.path == "/api/auth/clerk/config":
+                # Clerk's publishable key and frontend API are public client configuration.
+                self.assertNotIn(radar.require_authenticated, dependency_calls, route.path)
+                self.assertNotIn(radar.require_admin, dependency_calls, route.path)
             elif route.path in {"/api/auth/me", "/api/auth/logout"}:
-                self.assertIn(radar.get_current_user, dependency_calls, route.path)
+                self.assertIn(radar.require_authenticated, dependency_calls, route.path)
             elif route.path in {
-                "/api/preferences", "/api/preferences/resume", "/api/telegram/status", "/api/telegram/link", "/api/notifications/settings", "/api/jobs", "/api/daily-summary", "/api/jobs/{job_id}",
+                "/api/preferences", "/api/preferences/resume", "/api/preferences/linkedin",
+                "/api/onboarding", "/api/onboarding/phone-countries", "/api/onboarding/validate-phone",
+                "/api/onboarding/skip", "/api/onboarding/resume", "/api/onboarding/linkedin",
+                "/api/onboarding/complete", "/api/profile-taxonomy/options", "/api/profile-taxonomy/requests",
+                "/api/job-locations", "/api/telegram/status", "/api/telegram/link",
+                "/api/notifications/settings", "/api/hiring-posts", "/api/jobs",
+                "/api/daily-summary", "/api/jobs/{job_id}",
                 "/api/applications", "/api/applications/{application_id}", "/api/applications/import",
             }:
                 self.assertIn(radar.require_authenticated, dependency_calls, route.path)
@@ -453,8 +463,10 @@ class AuthApiTests(unittest.TestCase):
         for method, path, *body in endpoints:
             kwargs = {"json": body[0]} if body else {}
             response = self.client.request(method, path, **kwargs)
-            if path in {"/api/jobs", "/api/daily-summary"}:
+            if path == "/api/jobs":
                 self.assertEqual(response.status_code, 200, f"member browse endpoint {method} {path}: {response.status_code}")
+            elif path == "/api/daily-summary":
+                self.assertEqual(response.status_code, 403, f"incomplete member summary gate {method} {path}: {response.status_code}")
             elif path == "/api/jobs/1":
                 self.assertEqual(response.status_code, 404, f"missing member job detail {method} {path}: {response.status_code}")
             else:

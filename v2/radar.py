@@ -41,6 +41,7 @@ from v2.job_requirements import (
     clean_skills,
     description_to_markdown,
     experience_mismatch,
+    extract_explicit_work_location,
     listed_skills,
     location_matches_filter,
     location_option_label,
@@ -57,7 +58,10 @@ from v2 import (
     user_applications,
 )
 
-from v2 import hiring_posts, himalayas_feed, instahyre_details, public_job_boards, recruitee
+from v2 import (
+    hiring_posts, himalayas_feed, instahyre_details,
+    public_job_boards, recruitee, remoteok_feed,
+)
 from v2.dedupe import auto_link_allowed, canonical_identity, canonical_match_score, canonicalize_url
 from v2.gemini_extractor import cached_matcher_experience, shadow_extract_jobs, shadow_status
 from v2.sqlite_store import DB_LOCK, connect as connect_sqlite, enable_wal
@@ -166,12 +170,19 @@ HIREBASE_PROVIDER_DAILY_JOBS = 20
 THEIRSTACK_API_MAX_MONTHLY_CREDITS = 200  # Keep 150 of the 350-credit free balance for other workspace use.
 THEIRSTACK_API_MAX_DAILY_CREDITS = 8
 THEIRSTACK_API_MAX_REQUEST_CREDITS = 8
-BRIGHTDATA_MAX_MONTHLY_RECORDS = 4000  # Keep 1,000 of the 5,000 free records unallocated.
-BRIGHTDATA_MAX_DAILY_RECORDS = 150
+BRIGHTDATA_MAX_MONTHLY_RECORDS = 134000  # Hard ceiling sized for 31 days at the configured 2-minute cadence.
+BRIGHTDATA_MAX_DAILY_RECORDS = 4320  # 720 two-minute cycles/day × six results per snapshot.
 BRIGHTDATA_MAX_REQUEST_RECORDS = 6
-BRIGHTDATA_MIN_TRIGGER_INTERVAL_SECONDS = 3600
-PUBLIC_ATS_RATE_LIMIT_SOURCES = frozenset({"workday", "smartrecruiters", "workable", "keka", "darwinbox", "hirebase", "theirstack_api", "brightdata_linkedin"})
-INITIAL_SNAPSHOT_BASELINE_SOURCES = frozenset({"lever", "workday", "hirebase", "theirstack_api", "brightdata_linkedin"})
+BRIGHTDATA_MIN_TRIGGER_INTERVAL_SECONDS = 120
+PUBLIC_ATS_RATE_LIMIT_SOURCES = frozenset({
+    "workday", "smartrecruiters", "workable", "keka", "darwinbox",
+    "hirebase", "theirstack_api", "brightdata_linkedin",
+    "remoteok", "himalayas", "weworkremotely", "jobicy",
+} | set(public_job_boards.LABELS))
+INITIAL_SNAPSHOT_BASELINE_SOURCES = frozenset({
+    "lever", "workday", "hirebase", "theirstack_api", "brightdata_linkedin",
+    "teamtailor", "remoteok", "himalayas", "weworkremotely", "jobicy",
+})
 
 
 class SafePosthogExceptionMiddleware:
@@ -471,7 +482,7 @@ def _merge_config(defaults: dict[str, Any], current: dict[str, Any]) -> dict[str
             300, int(defaults.get("poll_seconds", {}).get("hirebase", 300) or 300)
         )
     # Version 23 checks Bright Data's LinkedIn fallback every two minutes.
-    # Provider usage is still bounded by its existing daily/monthly hard caps.
+    # Snapshot cadence and the provider record budget are enforced separately.
     if current_version < 23 <= default_version:
         merged.setdefault("poll_seconds", {})["brightdata_linkedin"] = max(
             120, int(defaults.get("poll_seconds", {}).get("brightdata_linkedin", 120) or 120)
@@ -482,6 +493,16 @@ def _merge_config(defaults: dict[str, Any], current: dict[str, Any]) -> dict[str
         merged.setdefault("source_enabled", {})["brightdata_linkedin"] = bool(
             defaults.get("source_enabled", {}).get("brightdata_linkedin", False)
         )
+    # Version 25 adds public job feeds. Preserve each environment's opt-in policy.
+    if current_version < 25 <= default_version:
+        for source in ("remoteok", "himalayas", "weworkremotely", "jobicy"):
+            merged.setdefault("source_enabled", {})[source] = bool(
+                defaults.get("source_enabled", {}).get(source, False)
+            )
+    # Version 26 pauses We Work Remotely ingestion until the operator has
+    # written confirmation that a job-search product may use its feed/data.
+    if current_version < 26 <= default_version:
+        merged.setdefault("source_enabled", {})["weworkremotely"] = False
     return merged
 
 
@@ -877,7 +898,13 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
         "theirstack": bool(source_enabled.get("theirstack", False)),
         "theirstack_api": bool(source_enabled.get("theirstack_api", False)),
         "brightdata_linkedin": bool(source_enabled.get("brightdata_linkedin", False)),
+        "remoteok": bool(source_enabled.get("remoteok", False)),
+        "himalayas": bool(source_enabled.get("himalayas", False)),
+        "weworkremotely": bool(source_enabled.get("weworkremotely", False)),
+        "jobicy": bool(source_enabled.get("jobicy", False)),
     }
+    for source in public_job_boards.LABELS:
+        config["source_enabled"][source] = bool(source_enabled.get(source, False))
     if config["source_enabled"]["hirebase"] and not hirebase.api_key_configured():
         raise HTTPException(status_code=422, detail="Configure HIREBASE_API_KEY in the isolated server environment before enabling Hirebase.")
     if config["source_enabled"]["theirstack"] and len(os.getenv("THEIRSTACK_WEBHOOK_SECRET", "")) < 16:
@@ -930,6 +957,10 @@ def validate_config(config: dict[str, Any]) -> dict[str, Any]:
             "hirebase": 300,
             "theirstack_api": 3600,
             "brightdata_linkedin": 300,
+            "remoteok": 900,
+            "himalayas": 3600,
+            "weworkremotely": 600,
+            "jobicy": 3600,
         }.items()
     }
     # Qualified intervals use the same stable identity as the scheduler.
@@ -5512,8 +5543,11 @@ def naukri_collect() -> list[dict[str, Any]]:
 
 INSTAHYRE_PAGE_SIZE = 35
 INSTAHYRE_MAX_PAGES_PER_SCAN = 4
-INSTAHYRE_MAX_DETAIL_FETCHES_PER_SCAN = 8
+INSTAHYRE_MAX_DETAIL_FETCHES_PER_SCAN = 4
 INSTAHYRE_DETAIL_MIN_DESCRIPTION_CHARS = 800
+INSTAHYRE_DETAIL_FAILURE_BACKOFF_SECONDS = 15 * 60
+INSTAHYRE_DETAIL_ROBOTS_BACKOFF_SECONDS = 24 * 60 * 60
+INSTAHYRE_DETAIL_FORBIDDEN_BACKOFF_SECONDS = 3 * 60 * 60
 
 
 def _instahyre_search_location(config: dict[str, Any]) -> str:
@@ -5610,6 +5644,8 @@ def _instahyre_job_description(url: str) -> str:
     """Fetch a public Instahyre detail page, accepting only its job URLs."""
     if not _instahyre_job_url_is_allowed(url):
         return ""
+    runtime = source_state.setdefault("instahyre", {})
+    runtime.pop("detail_last_http_status", None)
     try:
         response = _tracked_source_get(
             "instahyre",
@@ -5618,6 +5654,7 @@ def _instahyre_job_description(url: str) -> str:
             timeout=20,
             allow_redirects=False,
         )
+        runtime["detail_last_http_status"] = int(response.status_code)
         if 300 <= int(response.status_code) < 400:
             redirected_url = urljoin(url, str(response.headers.get("Location") or ""))
             if not _instahyre_job_url_is_allowed(redirected_url):
@@ -5630,14 +5667,147 @@ def _instahyre_job_description(url: str) -> str:
                 timeout=20,
                 allow_redirects=False,
             )
+            runtime["detail_last_http_status"] = int(response.status_code)
         response.raise_for_status()
         description = _instahyre_extract_page_description(response.text)
         _record_source_page("instahyre", bool(description))
         return description
     except Exception as exc:
+        response = getattr(exc, "response", None)
+        status_code = getattr(response, "status_code", None)
+        if status_code is not None:
+            runtime["detail_last_http_status"] = int(status_code)
         _record_source_page("instahyre", False)
         log.info("Instahyre detail fetch failed (%s)", type(exc).__name__)
         return ""
+
+
+def _instahyre_detail_backlog() -> list[dict[str, Any]]:
+    """Load a small ordered set of persisted Instahyre listings needing detail enrichment."""
+    if not Path(DB_PATH).exists():
+        return []
+    try:
+        with connect_sqlite(DB_PATH) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """SELECT * FROM jobs
+                   WHERE source='instahyre'
+                     AND length(COALESCE(description, '')) < ?
+                   ORDER BY discovered_at ASC, id ASC
+                   LIMIT 100""",
+                (INSTAHYRE_DETAIL_MIN_DESCRIPTION_CHARS,),
+            ).fetchall()
+    except sqlite3.Error:
+        log.info("Instahyre detail backlog could not be read", exc_info=True)
+        return []
+
+    backlog: list[dict[str, Any]] = []
+    for row in rows:
+        job = dict(row)
+        job["source_job_id"] = str(job.get("source_job_id") or "")
+        job["source_details"] = _job_source_details(job)
+        backlog.append(job)
+    return backlog
+
+
+def _hydrate_instahyre_listings(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Enrich a bounded set of short Instahyre listings, reserving one slot for backlog."""
+    if not jobs:
+        return jobs
+
+    runtime = source_state.setdefault("instahyre", {})
+    persisted_backlog = _instahyre_detail_backlog()
+    supplied_ids = {str(job.get("source_job_id") or "") for job in jobs}
+    working_jobs = list(jobs)
+    working_jobs.extend(
+        job for job in persisted_backlog
+        if str(job.get("source_job_id") or "") not in supplied_ids
+    )
+    if not working_jobs:
+        return jobs
+
+    persisted_ids = {
+        str(job.get("source_job_id") or "") for job in persisted_backlog
+    }
+    short_indexes = [
+        index for index, job in enumerate(working_jobs)
+        if len(str(job.get("description") or "")) < INSTAHYRE_DETAIL_MIN_DESCRIPTION_CHARS
+        and _instahyre_job_url_is_allowed(str(job.get("url") or ""))
+        and _job_source_details(job).get("instahyre_detail_fetch_status") != "fetched"
+        and not (
+            (retry_at := parse_relative(
+                _job_source_details(job).get("instahyre_detail_retry_at")
+            ))
+            and retry_at > now()
+        )
+    ]
+    if not short_indexes:
+        return jobs
+
+    cursor = int(runtime.get("detail_fetch_cursor", 0) or 0) % len(working_jobs)
+    rotated_indexes = list(range(cursor, len(working_jobs))) + list(range(cursor))
+    fresh_indexes = [
+        index for index in rotated_indexes
+        if index in short_indexes
+        and str(working_jobs[index].get("source_job_id") or "") not in persisted_ids
+    ]
+    backlog_indexes = [
+        index for index in rotated_indexes
+        if index in short_indexes
+        if str(working_jobs[index].get("source_job_id") or "") in persisted_ids
+    ]
+    fresh_budget = INSTAHYRE_MAX_DETAIL_FETCHES_PER_SCAN - (1 if backlog_indexes else 0)
+    selected_indexes = fresh_indexes[:max(0, fresh_budget)]
+    if backlog_indexes and len(selected_indexes) < INSTAHYRE_MAX_DETAIL_FETCHES_PER_SCAN:
+        selected_indexes.extend(backlog_indexes[:1])
+
+    persisted_updates: list[dict[str, Any]] = []
+    for index in selected_indexes:
+        job = working_jobs[index]
+        details = job.get("source_details")
+        details = dict(details) if isinstance(details, dict) else {}
+        retry_at = parse_relative(details.get("instahyre_detail_retry_at"))
+        if retry_at and retry_at > now():
+            continue
+
+        url = str(job.get("url") or "")
+        if not google_alerts_job_verifier._robots_allows(url):
+            details["instahyre_detail_retry_at"] = iso(
+                now() + dt.timedelta(seconds=INSTAHYRE_DETAIL_ROBOTS_BACKOFF_SECONDS)
+            )
+            job["source_details"] = details
+            if str(job.get("source_job_id") or "") in persisted_ids:
+                persisted_updates.append(job)
+            continue
+
+        runtime.pop("detail_last_http_status", None)
+        detail_description = _instahyre_job_description(url)
+        status_code = runtime.pop("detail_last_http_status", None)
+        if len(detail_description) > len(str(job.get("description") or "")):
+            job["description"] = detail_description
+            details = merge_description_skills(
+                {**details, "instahyre_detail_fetch_status": "fetched"},
+                detail_description,
+            )
+            details.pop("instahyre_detail_retry_at", None)
+        else:
+            if status_code == 403:
+                details["instahyre_detail_fetch_status"] = "blocked_http_403"
+                backoff = INSTAHYRE_DETAIL_FORBIDDEN_BACKOFF_SECONDS
+            else:
+                details["instahyre_detail_fetch_status"] = "empty_or_unavailable"
+                backoff = INSTAHYRE_DETAIL_FAILURE_BACKOFF_SECONDS
+            details["instahyre_detail_retry_at"] = iso(
+                now() + dt.timedelta(seconds=backoff)
+            )
+        job["source_details"] = details
+        if str(job.get("source_job_id") or "") in persisted_ids:
+            persisted_updates.append(job)
+
+    if persisted_updates:
+        upsert_jobs(persisted_updates, get_config())
+    runtime["detail_fetch_cursor"] = (selected_indexes[-1] + 1) % len(working_jobs)
+    return jobs
 
 
 def instahyre_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
@@ -5727,16 +5897,6 @@ def instahyre_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
                     BeautifulSoup(description, "html.parser")
                 )
                 description_format = "markdown" if description else "plain"
-            if not description:
-                keywords = item.get("keywords")
-                if isinstance(keywords, list):
-                    keyword_values = [
-                        str(value).strip()
-                        for value in keywords
-                        if isinstance(value, (str, int, float)) and str(value).strip()
-                    ]
-                    if keyword_values:
-                        description = "Keywords: " + ", ".join(keyword_values)
             skills = clean_skills(item.get("keywords"))
 
             jobs.append(normalize_job(
@@ -5764,40 +5924,7 @@ def instahyre_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
             break
         offset = next_offset
 
-    # Search results often contain only keywords or a short teaser. Fetch a
-    # bounded number of public detail pages per poll, rotating through the
-    # deficient descriptions so a large listing set is enriched over time.
-    short_description_indexes = [
-        index for index, job in enumerate(jobs)
-        if len(str(job.get("description") or "")) < INSTAHYRE_DETAIL_MIN_DESCRIPTION_CHARS
-        and _instahyre_job_url_is_allowed(str(job.get("url") or ""))
-    ]
-    if short_description_indexes:
-        runtime = source_state.setdefault("instahyre", {})
-        cursor = int(runtime.get("detail_fetch_cursor", 0) or 0) % len(jobs)
-        rotated_indexes = [
-            index for index in range(cursor, len(jobs))
-        ] + [index for index in range(0, cursor)]
-        selected_indexes = [
-            index for index in rotated_indexes
-            if index in set(short_description_indexes)
-        ][:INSTAHYRE_MAX_DETAIL_FETCHES_PER_SCAN]
-        for index in selected_indexes:
-            job = jobs[index]
-            detail_description = _instahyre_job_description(str(job["url"]))
-            if len(detail_description) > len(str(job.get("description") or "")):
-                job["description"] = detail_description
-                job["source_details"] = merge_description_skills(
-                    {"instahyre_detail_fetch_status": "fetched"}, detail_description,
-                )
-            else:
-                job["source_details"] = {
-                    "instahyre_detail_fetch_status": "empty_or_unavailable",
-                }
-        runtime["detail_fetch_cursor"] = (
-            (selected_indexes[-1] + 1) % len(jobs)
-            if selected_indexes else (cursor + 1) % len(jobs)
-        )
+    _hydrate_instahyre_listings(jobs)
 
     return jobs
 
@@ -6955,12 +7082,13 @@ def workday_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
                 if isinstance(primary_location, str) and primary_location.strip():
                     locations.append(primary_location.strip())
                 extra_locations = detail_info.get("additionalLocations")
-                if isinstance(extra_locations, list):
-                    locations.extend(
-                        value.strip() for value in extra_locations
-                        if isinstance(value, str) and value.strip()
-                    )
-                location = ", ".join(dict.fromkeys(locations))
+                # Keep the job's primary geography in the normalized location
+                # field. Workplace/additional-location labels are retained as
+                # source metadata so they cannot poison geographic matching.
+                location = ", ".join(dict.fromkeys(
+                    value for value in locations
+                    if valid_location_option(value)
+                ))
 
                 raw_description = detail_info.get("jobDescription")
                 description = (
@@ -8052,8 +8180,15 @@ def _hirebase_linkedin_fallback_needed(config: dict[str, Any]) -> bool:
         source for source in ("linkedin", "theirstack_api", "brightdata_linkedin")
         if enabled.get(source)
     ]
-    # Hirebase is a true backup: use it only after every enabled LinkedIn
-    # discovery path is cooling down, out of budget, unconfigured, or failing.
+    if not active_paths:
+        return False
+    # A LinkedIn 429 disables the primary path even while an aggregator API is
+    # healthy. Use Hirebase as a capped secondary feed during that cooldown so
+    # the working provider does not prevent the backup from contributing.
+    if enabled.get("linkedin") and _hirebase_provider_unavailable("linkedin"):
+        return True
+    # Outside a first-party LinkedIn cooldown, retain the stricter backup rule:
+    # use Hirebase only after every enabled LinkedIn path is unavailable.
     return bool(active_paths) and all(
         _hirebase_provider_unavailable(source) for source in active_paths
     )
@@ -8584,7 +8719,23 @@ def _brightdata_request(method: str, endpoint: str, **kwargs):
 
 
 def _brightdata_query_inputs(config: dict[str, Any], limit: int) -> tuple[list[dict[str, str]], int]:
-    roles = config.get("target_roles", [])
+    # Use the app's broader LinkedIn search phrases rather than expanding every
+    # individual target role. This keeps the provider's rotating query set small
+    # enough to revisit each configured location promptly while preserving the
+    # same role coverage as the primary LinkedIn search lane.
+    roles = config.get("linkedin_queries")
+    target_roles = config.get("target_roles", [])
+    if not isinstance(roles, list) or not any(isinstance(role, str) and role.strip() for role in roles):
+        roles = target_roles
+    elif isinstance(target_roles, list):
+        query_text = " ".join(role.casefold() for role in roles if isinstance(role, str))
+        uncovered_roles = [
+            role.strip() for role in target_roles
+            if isinstance(role, str) and role.strip()
+            and role.strip().casefold() not in query_text
+        ]
+        if uncovered_roles:
+            roles = [*roles, " OR ".join(uncovered_roles)]
     locations = config.get("locations", [])
     country_codes = {
         "india": "IN", "canada": "CA", "united states": "US", "usa": "US",
@@ -8746,7 +8897,13 @@ def brightdata_linkedin_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
             last_at = dt.datetime.fromisoformat(str(last[0]).replace("Z", "+00:00"))
             if last_at.tzinfo is None:
                 last_at = last_at.replace(tzinfo=UTC)
-            if (current - last_at.astimezone(UTC)).total_seconds() < BRIGHTDATA_MIN_TRIGGER_INTERVAL_SECONDS:
+            configured_interval = config.get("poll_seconds", {}).get("brightdata_linkedin", 120)
+            try:
+                configured_interval = int(configured_interval)
+            except (TypeError, ValueError):
+                configured_interval = BRIGHTDATA_MIN_TRIGGER_INTERVAL_SECONDS
+            minimum_interval = max(BRIGHTDATA_MIN_TRIGGER_INTERVAL_SECONDS, configured_interval)
+            if (current - last_at.astimezone(UTC)).total_seconds() < minimum_interval:
                 return []
         except ValueError:
             return []
@@ -8915,8 +9072,14 @@ def public_job_board_collect(source: str, config: dict[str, Any]) -> list[dict[s
 def himalayas_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
     jobs = []
     with requests.Session() as session:
+        def get(url, **kwargs):
+            response = _tracked_source_get("himalayas", url, session=session, **kwargs)
+            if response.status_code == 429:
+                _set_source_rate_limit("himalayas", response)
+            return response
+
         for page in range(1, 4):
-            postings = himalayas_feed.search_india_page(session, page)
+            postings = himalayas_feed.search_india_page(session, page, get=get)
             if not postings:
                 break
             for posting in postings:
@@ -8929,8 +9092,42 @@ def himalayas_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
                     "Remote, India", posting.application_url, posted_at,
                     "minute" if posted_at else "unknown", posting.description,
                     description_format="markdown",
-                    source_details={"expires_at": posting.expires_at, "board": "himalayas"},
+                    source_details={
+                        "expires_at": posting.expires_at,
+                        "board": "himalayas",
+                        "listing_url": posting.guid,
+                    },
                 ))
+    return jobs
+
+
+def remoteok_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
+    """Read the attributed Remote OK public JSON feed with bounded response size."""
+    jobs = []
+    with requests.Session() as session:
+        def get(url, *, headers, timeout, stream, **kwargs):
+            response = _tracked_source_get(
+                "remoteok", url, headers=headers, timeout=timeout,
+                stream=stream, session=session,
+            )
+            if response.status_code == 429:
+                _set_source_rate_limit("remoteok", response)
+            return response
+
+        postings = remoteok_feed.fetch_jobs(session, get=get)
+    for posting in postings:
+        region = str(posting.source_details.get("source_region") or "")
+        eligible_location = public_job_boards.india_remote_location(
+            posting.title, posting.description, region,
+        )
+        if not eligible_location:
+            continue
+        jobs.append(normalize_job(
+            "remoteok", f"remoteok:{posting.job_id}", posting.company,
+            posting.title, eligible_location, posting.url, posting.posted_at,
+            posting.posted_precision, posting.description,
+            description_format="html", source_details=posting.source_details,
+        ))
     return jobs
 
 
@@ -8970,7 +9167,11 @@ COLLECTORS = {
     "hirebase": hirebase_collect,
     "theirstack_api": theirstack_api_collect,
     "brightdata_linkedin": brightdata_linkedin_collect,
+    "himalayas": himalayas_collect,
+    "remoteok": remoteok_collect,
 }
+for _public_source in public_job_boards.LABELS:
+    COLLECTORS[_public_source] = lambda config, source=_public_source: public_job_board_collect(source, config)
 SOURCE_NAMES = (*tuple(COLLECTORS), "theirstack")
 
 
@@ -12815,7 +13016,7 @@ def brightdata_linkedin_status():
             "daily_hard_cap": BRIGHTDATA_MAX_DAILY_RECORDS,
             "max_records_per_snapshot": BRIGHTDATA_MAX_REQUEST_RECORDS,
             "free_monthly_allowance": 5000,
-            "reserved_for_other_account_use": 1000,
+            "reserved_for_other_account_use": 0,
             "locally_counted_period_records": monthly_used,
             "locally_counted_today_records": daily_used,
             "remaining_local_monthly_records": max(0, BRIGHTDATA_MAX_MONTHLY_RECORDS - monthly_used),
@@ -12826,7 +13027,7 @@ def brightdata_linkedin_status():
             "running_snapshots": int(usage[5] or 0),
             "pending_jobs": int(pending[0] or 0) if pending else 0,
         },
-        "note": "Dev-only backup search. Triggered snapshots are limited to one per hour and six records each; Bright Data account usage outside this service is not included in the local ledger.",
+        "note": "LinkedIn backup search. New snapshots follow the configured poll interval (minimum 120 seconds), with up to six returned records per snapshot. Bright Data account usage outside this service is not included in the local ledger.",
     }
 
 

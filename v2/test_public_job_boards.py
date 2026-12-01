@@ -36,7 +36,7 @@ class PublicJobBoardTests(unittest.TestCase):
         ]
         for title, description, region, expected in cases:
             with self.subTest(title=title, description=description):
-                self.assertEqual(public_job_boards._india_remote_location(title, description, region), expected)
+                self.assertEqual(public_job_boards.india_remote_location(title, description, region), expected)
 
     def test_india_remote_feeds_use_source_links_and_format_descriptions(self):
         wwr_url = "https://weworkremotely.com/remote-jobs/oportun-manager"

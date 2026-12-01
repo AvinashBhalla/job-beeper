@@ -1,3 +1,12 @@
+## LATEST WORKING NOTE — 2026-12-01: public job feeds (local changes, not deployed)
+
+- The working tree adds Remote OK JSON, reconnects Himalayas API, and configures Jobicy API in the normal collection, deduplication, matching, and alert pipeline. Original listing links and required attribution are retained. The WWR parser remains available but disabled pending written confirmation that JobBeeper may use its data in a job-search service. HiringCafe and InternDoor were not added.
+- `config_version` is 26. Dev and production enable Remote OK (15 minutes), Himalayas (60 minutes), and Jobicy (60 minutes); generic defaults keep all new feeds disabled. WWR is disabled in every environment. Production still runs the prior image/config; these working-tree changes have not been pushed or deployed.
+- These are complementary feeds, not instant mirrors of the portals. Himalayas says its API responses are cached for an hour or more; Jobicy publishes new API results three hours after source publication. Feed refresh can therefore be substantially later than the employer's original post. The local focused feed tests passed in an earlier run; the full V2 suite did not pass and remains an open release check. See [portal feed research](JOB_PORTAL_FEED_RESEARCH_2026-12-01.md).
+- Do not enable direct scraping for Wellfound, Arc, FlexJobs, Cutshort, Hirist, Foundit, or Welcome to the Jungle without a permitted API/feed or written authorization. Peerlist has no verified public job feed/API in this review. For those portals, use a licensed job-data provider or request partner access.
+
+---
+
 ## CURRENT SOURCE OF TRUTH — 20 November 2026, P0 production acceptance
 
 **Latest direct production audit:** [Production acceptance report](PRODUCTION_ACCEPTANCE_2026-11-20.md). Release dda6d57 is confirmed running; 10 active schedules are linked 10/10; SQLite quick_check=ok; duplicate source IDs=0; local daily backup checksums 11/11 pass. Known degradation: Workday 24/24 HTTP 429 with 63 consecutive host failures and 60-minute cooldown; LinkedIn 6/17 HTTP 429; Keka 1 HTTP 429 and 2 failed pages; Naukri 287/287 expected stale-feed failures while publisher remains intentionally paused. Member site/API origin is not yet proven to use this VM's database; per-user notification settings/ledger currently have zero rows. Do not claim full member E2E acceptance until the sanitized member API-origin capture is reviewed.

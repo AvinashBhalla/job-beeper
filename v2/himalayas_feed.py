@@ -6,6 +6,7 @@ import json
 import re
 import time
 from dataclasses import dataclass
+from typing import Callable
 
 import requests
 from bs4 import BeautifulSoup
@@ -83,8 +84,15 @@ def parse_job(item: object, *, now: float) -> IndiaJob | None:
     )
 
 
-def _get_json(session: requests.Session, url: str, *, params: dict | None = None) -> dict:
-    with session.get(url, params=params, timeout=(4, 10), stream=True, allow_redirects=False) as response:
+def _get_json(
+    session: requests.Session,
+    url: str,
+    *,
+    params: dict | None = None,
+    get: Callable[..., requests.Response] | None = None,
+) -> dict:
+    request_get = get or session.get
+    with request_get(url, params=params, timeout=(4, 10), stream=True, allow_redirects=False) as response:
         response.raise_for_status()
         if response.status_code != 200:
             raise ValueError("Unexpected Himalayas API status.")
@@ -99,13 +107,18 @@ def _get_json(session: requests.Session, url: str, *, params: dict | None = None
     return payload
 
 
-def search_india_page(session: requests.Session, page: int = 1) -> list[IndiaJob]:
+def search_india_page(
+    session: requests.Session,
+    page: int = 1,
+    *,
+    get: Callable[..., requests.Response] | None = None,
+) -> list[IndiaJob]:
     """Fetch one page. A filtered page is never evidence of closure."""
     if type(page) is not int or page < 1:
         raise ValueError("Himalayas page must be a positive integer.")
     payload = _get_json(session, f"{API}/search", params={
         "country": "IN", "exclude_worldwide": "true", "sort": "recent", "page": page,
-    })
+    }, get=get)
     items = payload.get("jobs")
     if not isinstance(items, list):
         raise ValueError("Himalayas search response is missing its jobs list.")
@@ -113,7 +126,12 @@ def search_india_page(session: requests.Session, page: int = 1) -> list[IndiaJob
     return [job for item in items if (job := parse_job(item, now=now)) is not None]
 
 
-def check_job(session: requests.Session, guid: str) -> IndiaJob | None:
+def check_job(
+    session: requests.Session,
+    guid: str,
+    *,
+    get: Callable[..., requests.Response] | None = None,
+) -> IndiaJob | None:
     """Return a verified open candidate, or None for closed or ineligible jobs.
 
     A missing listing (404), a rate limit, and other API failures propagate.
@@ -122,7 +140,7 @@ def check_job(session: requests.Session, guid: str) -> IndiaJob | None:
     if path is None:
         raise ValueError("Invalid Himalayas listing URL.")
     try:
-        payload = _get_json(session, f"{API}{path}")
+        payload = _get_json(session, f"{API}{path}", get=get)
     except requests.HTTPError as error:
         if error.response is not None and error.response.status_code == 410:
             return None

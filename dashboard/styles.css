@@ -1037,6 +1037,10 @@ a:hover {
   gap: var(--space-8);
 }
 
+.dashboard-filter-hidden {
+  display: none !important;
+}
+
 .feed-view-classification-row {
   display: flex;
   align-items: center;

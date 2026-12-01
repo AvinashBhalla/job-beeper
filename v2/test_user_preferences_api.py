@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from v2 import auth, radar, user_preferences, user_notifications
+from v2 import auth, radar, user_preferences, user_notifications, profile_taxonomy, resume_parser
 
 
 class UserScopedJobFeedTests(unittest.TestCase):
@@ -22,6 +22,11 @@ class UserScopedJobFeedTests(unittest.TestCase):
         self.db_patch.start()
         self.config_patch.start()
         radar.init_db()
+        # Mirror application startup so API tests exercise the shared enabled
+        # taxonomy used to constrain resume-parser suggestions.
+        profile_taxonomy.init_schema(
+            self.db_path, radar._JOB_ROLE_CATEGORIES, resume_parser.SKILLS
+        )
         user_preferences.init_preferences_schema(self.db_path)
         from v2 import telegram_linking
         telegram_linking.init_schema(self.db_path)
@@ -145,7 +150,10 @@ class UserScopedJobFeedTests(unittest.TestCase):
             json={
                 "target_roles": ["Python Developer"],
                 "locations": [],
+                "work_modes": ["Remote"],
                 "remote_only": True,
+                "remote_worldwide": True,
+                "match_threshold": 0,
             },
             headers={"X-CSRF-Token": csrf},
         )
@@ -207,7 +215,7 @@ class UserScopedJobFeedTests(unittest.TestCase):
             ),
             set(),
         )
-        self.assertEqual(self.client.get("/api/jobs?status=all").status_code, 403)
+        self.assertEqual(self.client.get("/api/jobs?status=all").status_code, 200)
         self.assertEqual(self.client.get("/api/jobs?status=not-a-status").status_code, 422)
 
     def test_job_feed_exposes_experience_evidence_provenance(self):
@@ -478,7 +486,7 @@ class UserScopedJobFeedTests(unittest.TestCase):
             headers={"X-CSRF-Token": csrf},
         )
         self.assertEqual(parsed.status_code, 200, parsed.text)
-        self.assertIn("Python Developer", parsed.json()["suggestions"]["target_roles"])
+        self.assertIn("Engineering", parsed.json()["suggestions"]["target_roles"])
         after = user_preferences.get_user_preferences(self.db_path, self.user_a["id"])
         self.assertEqual(before["version"], after["version"])
         self.assertEqual(before["target_roles"], after["target_roles"])
@@ -506,7 +514,7 @@ class UserScopedJobFeedTests(unittest.TestCase):
 
     def test_each_user_receives_independent_job_evaluations(self):
         self.assertEqual(self._login("a@example.com", "user-a-password-long").status_code, 200)
-        feed_a = self.client.get("/api/jobs?minutes=10080&limit=20")
+        feed_a = self.client.get("/api/jobs?minutes=10080&limit=20&status=matched")
         self.assertEqual(feed_a.status_code, 200)
         by_title_a = {job["title"]: job for job in feed_a.json()["jobs"]}
         self.assertEqual(set(by_title_a), {"Python Developer"})
@@ -516,12 +524,12 @@ class UserScopedJobFeedTests(unittest.TestCase):
         self.assertIsNone(by_title_a["Python Developer"]["notification_last_error"])
         # Filter the user's matches in SQL before LIMIT; otherwise the newer
         # non-match can consume the one-row cap and hide this older match.
-        capped = self.client.get("/api/jobs?minutes=10080&limit=1")
+        capped = self.client.get("/api/jobs?minutes=10080&limit=1&status=matched")
         self.assertEqual(capped.status_code, 200)
         self.assertEqual([job["title"] for job in capped.json()["jobs"]], ["Python Developer"])
 
         self.assertEqual(self._login("b@example.com", "user-b-password-long").status_code, 200)
-        feed_b = self.client.get("/api/jobs?minutes=10080&limit=20")
+        feed_b = self.client.get("/api/jobs?minutes=10080&limit=20&status=matched")
         self.assertEqual(feed_b.status_code, 200)
         by_title_b = {job["title"]: job for job in feed_b.json()["jobs"]}
         self.assertEqual(set(by_title_b), {"QA Engineer"})
@@ -532,18 +540,18 @@ class UserScopedJobFeedTests(unittest.TestCase):
         csrf = self.client.cookies.get("job_beeper_csrf")
         saved = self.client.put(
             "/api/preferences",
-            json={"target_roles": ["QA Engineer"], "locations": ["Pune"]},
+            json={"target_roles": ["QA Engineer"], "locations": ["Pune"], "work_modes": ["Hybrid"]},
             headers={"X-CSRF-Token": csrf},
         )
         self.assertEqual(saved.status_code, 200)
-        updated = self.client.get("/api/jobs?minutes=10080&limit=20")
+        updated = self.client.get("/api/jobs?minutes=10080&limit=20&status=matched")
         by_title = {job["title"]: job for job in updated.json()["jobs"]}
         self.assertEqual(set(by_title), {"QA Engineer"})
         self.assertTrue(by_title["QA Engineer"]["likely_match"])
 
         # The second user's independent profile/evaluations remain unchanged.
         self.assertEqual(self._login("b@example.com", "user-b-password-long").status_code, 200)
-        second = self.client.get("/api/jobs?minutes=10080&limit=20")
+        second = self.client.get("/api/jobs?minutes=10080&limit=20&status=matched")
         second_by_title = {job["title"]: job for job in second.json()["jobs"]}
         self.assertEqual(set(second_by_title), {"QA Engineer"})
         self.assertTrue(second_by_title["QA Engineer"]["likely_match"])
@@ -564,7 +572,9 @@ class UserScopedJobFeedTests(unittest.TestCase):
         admin = auth.create_first_admin(
             self.db_path, "late-admin@example.com", "late-admin-password-long"
         )
-        user_preferences.migrate_first_admin_preferences(self.db_path, radar.get_config())
+        user_preferences.migrate_first_admin_preferences(
+            self.db_path, {**radar.get_config(), "work_modes": ["Hybrid"]}
+        )
         self.assertEqual(
             self._login("late-admin@example.com", "late-admin-password-long").status_code,
             200,

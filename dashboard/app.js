@@ -712,6 +712,13 @@
     if (linkedInSources.has(source) || (['hirebase', 'theirstack', 'theirstack_api'].includes(source) && provider === 'linkedin')) {
       return 'LinkedIn';
     }
+    const publicSourceLabels = {
+      remoteok: 'Remote OK',
+      himalayas: 'Himalayas',
+      weworkremotely: 'We Work Remotely',
+      jobicy: 'Jobicy',
+    };
+    if (publicSourceLabels[source]) return publicSourceLabels[source];
     return String(job?.source || 'Direct').replace(/_/g, ' ');
   }
 
@@ -1677,6 +1684,24 @@
       });
 
       const signalsHtml = signalsList.slice(0, 4).join('');
+      const sourceAttribution = {
+        remoteok: { label: 'Remote OK', host: /^(?:www\.)?remoteok\.com$/i, path: /^\/remote-jobs\//i },
+        himalayas: { label: 'Himalayas', host: /^himalayas\.app$/i, path: /^\/companies\//i },
+        weworkremotely: { label: 'We Work Remotely', host: /^weworkremotely\.com$/i, path: /^\/remote-jobs\//i },
+        jobicy: { label: 'Jobicy', host: /^jobicy\.com$/i, path: /^\/jobs\//i },
+      }[String(job.source || '').toLowerCase()];
+      let sourceLabelHtml = esc(displayJobSource(job));
+      if (sourceAttribution) {
+        const candidate = String(job.source_details?.listing_url || job.url || '');
+        try {
+          const attributionUrl = new URL(candidate);
+          if (attributionUrl.protocol === 'https:'
+              && sourceAttribution.host.test(attributionUrl.hostname)
+              && sourceAttribution.path.test(attributionUrl.pathname)) {
+            sourceLabelHtml = `<a href="${esc(attributionUrl.href)}" target="_blank" rel="noopener">${esc(sourceAttribution.label)}</a>`;
+          }
+        } catch (_) { /* Fall back to the plain source label for malformed URLs. */ }
+      }
 
       return `
         <article class="opportunity-row ${isSelected ? 'is-selected' : ''} ${job.alertable ? 'is-alertable' : ''}" data-job-id="${esc(job.id)}" tabindex="0" role="article" aria-label="${esc(job.title)} at ${esc(job.company)}">
@@ -1691,7 +1716,7 @@
           <div class="opportunity-main-col">
             <div class="opportunity-headline-row">
               <span class="opportunity-title">${esc(job.title)}</span>
-              <span class="opportunity-source-text">${esc(displayJobSource(job))}${job.canonical_opportunity_id ? ' · Multi-Source' : ''}</span>
+              <span class="opportunity-source-text">${sourceLabelHtml}${job.canonical_opportunity_id ? ' · Multi-Source' : ''}</span>
             </div>
             <div class="opportunity-company-row">
               <span class="opportunity-company">${esc(job.company)}</span>
@@ -2443,6 +2468,7 @@
     ycombinator: 'Y Combinator', icims: 'iCIMS',
     freshteam: 'Freshteam', cutshort: 'Cutshort', platsbanken: 'Platsbanken',
     weworkremotely: 'We Work Remotely', jobicy: 'Jobicy',
+    remoteok: 'Remote OK', himalayas: 'Himalayas',
     hrsmart: 'HRsmart', ukg: 'UKG Pro / UltiPro', phenom: 'Phenom People', zoho: 'Zoho Recruit',
     taleo: 'Oracle Taleo', successfactors: 'SAP SuccessFactors', peoplestrong: 'PeopleStrong',
     eightfold: 'Eightfold AI', jibe: 'Jibe (iCIMS)',
@@ -2656,6 +2682,10 @@
         hirebase: 'Hirebase (budgeted index)',
         theirstack: 'TheirStack (webhook)',
         theirstack_api: 'TheirStack API (budgeted polling)',
+        remoteok: 'Remote OK',
+        himalayas: 'Himalayas',
+        weworkremotely: 'We Work Remotely',
+        jobicy: 'Jobicy',
       };
       const sourceName = sourceLabels[src.source] || src.source;
       let statusBadge = `<span class="signal-pill signal-success">${SVG_ICONS.check} ACTIVE</span>`;
