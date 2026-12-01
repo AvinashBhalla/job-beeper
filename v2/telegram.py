@@ -4,14 +4,23 @@ import datetime as dt
 import json
 import logging
 import os
+import re
 import sqlite3
-import time
 from zoneinfo import ZoneInfo
 from typing import Any
 
 import requests
 
 from v2.radar import DB_PATH, UTC, db_lock, iso, now
+from v2.instahyre_details import ALERT_EXPERIENCE_READY_SQL
+from v2.job_requirements import (
+    ALERT_EXPERIENCE_COLUMNS,
+    clean_skills,
+    experience_mismatch,
+    listed_skills,
+)
+from v2.source_labels import display_source_name
+from v2.sqlite_store import connect as connect_sqlite
 
 log = logging.getLogger("job-radar.telegram")
 
@@ -76,7 +85,7 @@ def format_notification(item: dict[str, Any]) -> str:
     title = item.get("title") or "Untitled role"
     company = item.get("company") or "Unknown company"
     location = item.get("location") or "Unknown location"
-    source = item.get("source") or "unknown"
+    source = display_source_name(item.get("source"))
     url = item.get("url") or ""
 
     posted = item.get("source_posted_at")
@@ -94,14 +103,42 @@ def format_notification(item: dict[str, Any]) -> str:
         posted_precision = "unknown"
     experience_min = item.get("experience_min_years")
     experience_max = item.get("experience_max_years")
+    experience_provenance = str(item.get("experience_provenance") or "").strip().casefold()
 
-    experience = "Not stated"
+    experience = "Not captured" if item.get("has_description") == 0 else "Not stated"
     if experience_min is not None:
         experience = f"{float(experience_min):g}"
-        if experience_max is not None:
-            experience += f"-{float(experience_max):g}"
-        else:
+        if experience_max is None:
             experience += "+"
+        elif experience_max != experience_min:
+            experience += f"-{float(experience_max):g}"
+        experience += " years"
+    elif experience_max is not None:
+        experience = f"Up to {float(experience_max):g} years"
+
+    try:
+        details = json.loads(item.get("source_details_json") or "{}")
+    except (TypeError, ValueError):
+        details = {}
+    details = details if isinstance(details, dict) else {}
+    source_skills = clean_skills(details.get("key_skills"))
+    key_skills = source_skills or listed_skills(item.get("description") or "")
+    skills = ", ".join(key_skills[:8])
+    listing_experience = details.get("listing_experience")
+    if (
+        experience_min is not None or experience_max is not None
+    ) and experience_provenance == "description":
+        experience += " (JD)"
+    if isinstance(listing_experience, str) and listing_experience.strip():
+        header_experience = re.sub(r"\s*[-–—]\s*", "-", listing_experience.strip().casefold())
+        if experience_min is None and experience_max is None:
+            experience = f"{listing_experience[:40]} (listing header)"
+        else:
+            normalized_experience = re.sub(
+                r"\s*[-–—]\s*", "-", experience.casefold().removesuffix(" (jd)")
+            )
+            if header_experience != normalized_experience:
+                experience += f" · Listing header: {listing_experience[:40]}"
 
     try:
         reasons = json.loads(item.get("match_reasons_json") or "[]")
@@ -109,8 +146,12 @@ def format_notification(item: dict[str, Any]) -> str:
         reasons = []
 
     reason_lines = []
-    for reason in reasons[:5]:
-        reason_lines.append(f"✓ {reason}")
+    if isinstance(reasons, list):
+        reason_lines = [
+            f"✓ {reason[:180]}" for reason in reasons
+            if isinstance(reason, str)
+            and (experience_min is None and experience_max is None or "experience not stated" not in reason)
+        ][:5]
 
     lines = [
         f"🚨 {score}% MATCH",
@@ -121,14 +162,13 @@ def format_notification(item: dict[str, Any]) -> str:
         f"🕐 Posted: {_format_timestamp(posted, posted_precision)}",
         f"🔎 Discovered: {_format_timestamp(discovered)}",
         f"🧾 Experience: {experience}",
+        f"{'Key skills' if source_skills or not skills else 'Skills mentioned in the JD'}: {skills or 'Not captured'}",
         f"Source: {source}",
+        "",
+        *(reason_lines or ["Match reasons: None recorded"]),
+        "",
+        f"Apply → {url or 'Link unavailable'}",
     ]
-
-    if reason_lines:
-        lines += ["", *reason_lines]
-
-    if url:
-        lines += ["", f"Apply → {url}"]
 
     return "\n".join(lines)
 
@@ -150,7 +190,7 @@ def send_message(token: str, chat_id: str, text: str) -> None:
             retry_after = response.json().get("parameters", {}).get("retry_after")
         except ValueError:
             pass
-        detail = f"Telegram rate limited"
+        detail = "Telegram rate limited"
         if retry_after is not None:
             detail += f" for {retry_after}s"
         raise TelegramDeliveryError(detail, retryable=True)
@@ -187,7 +227,7 @@ def _next_retry(attempt_count: int) -> str:
 def _claim_one(conn: sqlite3.Connection) -> dict[str, Any] | None:
     conn.row_factory = sqlite3.Row
     timestamp = iso(now())
-    row = conn.execute("""
+    row = conn.execute(f"""
         SELECT
             nl.canonical_opportunity_id,
             nl.candidate_job_id,
@@ -201,15 +241,17 @@ def _claim_one(conn: sqlite3.Connection) -> dict[str, Any] | None:
             j.source_posted_at,
             j.posted_precision,
             j.discovered_at,
+            j.source_details_json,
+            j.description, j.description != '' AS has_description,
             e.score,
             e.reasons_json AS match_reasons_json,
-            e.experience_min_years,
-            e.experience_max_years
+            {ALERT_EXPERIENCE_COLUMNS}
         FROM notification_ledger nl
         JOIN jobs j ON j.id = nl.candidate_job_id
         JOIN job_evaluations e ON e.job_id = nl.candidate_job_id
         WHERE e.match=1
           AND e.alertable=1
+          AND {ALERT_EXPERIENCE_READY_SQL}
           AND (
                 nl.status='queued'
                 OR (
@@ -253,7 +295,7 @@ def _claim_one(conn: sqlite3.Connection) -> dict[str, Any] | None:
 
 def recover_stale_claims(max_age_minutes: int = 10) -> int:
     cutoff = iso(now() - dt.timedelta(minutes=max_age_minutes))
-    with db_lock, sqlite3.connect(DB_PATH) as conn:
+    with db_lock, connect_sqlite(DB_PATH) as conn:
         cursor = conn.execute("""
             UPDATE notification_ledger
             SET status='queued',
@@ -269,7 +311,7 @@ def recover_stale_claims(max_age_minutes: int = 10) -> int:
         return cursor.rowcount
 
 
-def deliver_queued_notifications(limit: int = 10) -> int:
+def deliver_queued_notifications(limit: int = 10, preferences: dict | None = None) -> int:
     credentials = _credentials()
     if not credentials:
         return 0
@@ -278,13 +320,24 @@ def deliver_queued_notifications(limit: int = 10) -> int:
     token, chat_id = credentials
 
     for _ in range(max(1, min(limit, 50))):
-        with db_lock, sqlite3.connect(DB_PATH) as conn:
+        with db_lock, connect_sqlite(DB_PATH) as conn:
             conn.execute("BEGIN IMMEDIATE")
             item = _claim_one(conn)
             conn.commit()
 
         if not item:
             break
+
+        if preferences is not None:
+            mismatch = experience_mismatch(item["experience_min_years"], item["experience_max_years"], preferences)
+            if mismatch:
+                with db_lock, connect_sqlite(DB_PATH) as conn:
+                    conn.execute("""UPDATE notification_ledger
+                        SET status='suppressed',updated_at=?,last_error=?
+                        WHERE canonical_opportunity_id=? AND status='sending'""",
+                        (iso(now()), mismatch, item["canonical_opportunity_id"]))
+                    conn.commit()
+                continue
 
         message = format_notification(item)
 
@@ -293,7 +346,7 @@ def deliver_queued_notifications(limit: int = 10) -> int:
         except Exception as exc:
             retryable = isinstance(exc, TelegramDeliveryError) and exc.retryable
             error = str(exc)
-            with db_lock, sqlite3.connect(DB_PATH) as conn:
+            with db_lock, connect_sqlite(DB_PATH) as conn:
                 if retryable:
                     conn.execute("""
                         UPDATE notification_ledger
@@ -328,7 +381,7 @@ def deliver_queued_notifications(limit: int = 10) -> int:
             )
             continue
 
-        with db_lock, sqlite3.connect(DB_PATH) as conn:
+        with db_lock, connect_sqlite(DB_PATH) as conn:
             conn.execute("""
                 UPDATE notification_ledger
                 SET status='sent',

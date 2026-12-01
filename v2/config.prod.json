@@ -1,0 +1,206 @@
+{
+  "poll_seconds": {
+    "linkedin": 180,
+    "naukri": 300,
+    "instahyre": 600,
+    "greenhouse": 900,
+    "ashby": 1800,
+    "lever": 1800,
+    "workday": 120,
+    "smartrecruiters": 120,
+    "workable": 120,
+    "keka": 120,
+    "darwinbox": 120,
+    "hirebase": 300,
+    "theirstack_api": 3600,
+    "brightdata_linkedin": 120,
+    "remoteok": 900,
+    "himalayas": 3600,
+    "weworkremotely": 600,
+    "jobicy": 3600
+  },
+  "locations": [
+    "Bengaluru, Karnataka, India",
+    "Gurugram, Haryana, India",
+    "Delhi, India",
+    "Remote, India"
+  ],
+  "naukri_locations": [
+    "Bangalore",
+    "Gurgaon",
+    "Delhi"
+  ],
+  "linkedin_queries": [
+    "software engineer OR software developer",
+    "full stack developer OR full stack engineer OR frontend developer OR frontend engineer OR backend developer OR backend engineer",
+    "react developer OR react engineer OR python developer OR python engineer OR automation engineer",
+    "AI engineer OR LLM engineer OR AI developer"
+  ],
+  "naukri_queries": [
+    "software engineer",
+    "full stack developer",
+    "react developer",
+    "python developer",
+    "automation engineer",
+    "AI engineer"
+  ],
+  "target_roles": [
+    "software engineer",
+    "software developer",
+    "full stack developer",
+    "full stack engineer",
+    "frontend developer",
+    "frontend engineer",
+    "backend developer",
+    "backend engineer",
+    "react developer",
+    "react engineer",
+    "react native developer",
+    "python developer",
+    "node developer",
+    "node.js developer",
+    "next.js developer",
+    "automation engineer",
+    "ai engineer",
+    "ai developer",
+    "ai/ml engineer",
+    "llm engineer",
+    "llm developer",
+    "forward deployed engineer",
+    "forward-deployed engineer"
+  ],
+  "skills": [
+    "react",
+    "react native",
+    "next.js",
+    "node.js",
+    "python",
+    "fastapi",
+    "django",
+    "javascript",
+    "typescript",
+    "automation",
+    "n8n",
+    "api",
+    "llm",
+    "ai",
+    "openai",
+    "gemini",
+    "workflow",
+    "orchestration"
+  ],
+  "candidate_experience_years": 2.0,
+  "match_threshold": 55,
+  "title_exclude": [
+    "senior",
+    "sr.",
+    "sr",
+    "sr-",
+    "staff",
+    "principal",
+    "director",
+    "manager",
+    "lead",
+    "head",
+    "architect",
+    "intern",
+    "vp",
+    "vice president"
+  ],
+  "max_experience_years": 3.0,
+  "remote_only": false,
+  "min_experience_years": null,
+  "max_age_hours": 72,
+  "require_explicit_experience_for_alerts": false,
+  "excluded_role_terms": [],
+  "notifications_enabled": true,
+  "hiring_posts_enabled": true,
+  "source_enabled": {
+    "linkedin": true,
+    "naukri": true,
+    "instahyre": false,
+    "greenhouse": false,
+    "ashby": false,
+    "lever": false,
+    "workday": false,
+    "smartrecruiters": false,
+    "workable": false,
+    "keka": false,
+    "darwinbox": false,
+    "recruitee": false,
+    "hirebase": true,
+    "theirstack": false,
+    "theirstack_api": true,
+    "brightdata_linkedin": true,
+    "remoteok": true,
+    "himalayas": true,
+    "weworkremotely": false,
+    "jobicy": true
+  },
+  "config_version": 26,
+  "workday_boards": [],
+  "greenhouse_boards": [
+    {
+      "token": "coinbase",
+      "company": "Coinbase"
+    },
+    {
+      "token": "gravitonresearchcapital",
+      "company": "Graviton Research Capital"
+    },
+    {
+      "token": "zocdoc",
+      "company": "Zocdoc"
+    }
+  ],
+  "ashby_boards": [
+    {
+      "board": "openai",
+      "company": "OpenAI"
+    },
+    {
+      "board": "posthog",
+      "company": "PostHog"
+    }
+  ],
+  "lever_boards": [],
+  "smartrecruiters_boards": [],
+  "workable_boards": [],
+  "keka_boards": [],
+  "darwinbox_boards": [],
+  "recruitee_boards": [],
+  "teamtailor_boards": [],
+  "breezy_boards": [],
+  "bamboohr_boards": [],
+  "jobvite_boards": [],
+  "hireology_boards": [],
+  "rippling_boards": [],
+  "oraclecloud_boards": [],
+  "avature_boards": [],
+  "ycombinator_boards": [],
+  "icims_boards": [],
+  "freshteam_boards": [],
+  "cutshort_boards": [],
+  "hrsmart_boards": [],
+  "ukg_boards": [],
+  "phenom_boards": [],
+  "zoho_boards": [],
+  "taleo_boards": [],
+  "successfactors_boards": [],
+  "peoplestrong_boards": [],
+  "eightfold_boards": [],
+  "jibe_boards": [],
+  "platsbanken_boards": [],
+  "weworkremotely_boards": [
+    {
+      "careers_url": "https://weworkremotely.com/remote-jobs.rss",
+      "company": "We Work Remotely"
+    }
+  ],
+  "jobicy_boards": [
+    {
+      "careers_url": "https://jobicy.com/api/jobs",
+      "company": "Jobicy"
+    }
+  ]
+}

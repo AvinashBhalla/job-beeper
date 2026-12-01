@@ -1,0 +1,550 @@
+"""Conservative, deterministic resume parsing for onboarding suggestions.
+
+Resume text is untrusted input. This module extracts only a small allowlist of
+job-search preferences and never executes or follows instructions in the file.
+"""
+from __future__ import annotations
+
+import io
+import gzip
+import json
+import re
+import zipfile
+from functools import lru_cache
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+from docx import Document
+import phonenumbers
+from pypdf import PdfReader
+
+MAX_RESUME_BYTES = 5 * 1024 * 1024
+MAX_PDF_PAGES = 10
+MAX_EXTRACTED_CHARS = 100_000
+MAX_DOCX_UNCOMPRESSED_BYTES = 20 * 1024 * 1024
+MAX_DOCX_ENTRIES = 1_000
+SUPPORTED_EXTENSIONS = {".pdf", ".docx"}
+
+# Deliberately conservative vocabulary. Unknown terms are left for the user to add.
+SKILLS = (
+    "Python", "Django", "FastAPI", "Flask", "JavaScript", "TypeScript",
+    "React", "React Native", "Next.js", "Node.js", "Express", "Java",
+    "Spring Boot", "SQL", "PostgreSQL", "MySQL", "MongoDB", "Redis",
+    "Docker", "Kubernetes", "AWS", "Azure", "Google Cloud", "Firebase",
+    "Git", "Linux", "CI/CD", "Jenkins", "REST API", "GraphQL",
+    "HTML", "CSS", "Figma", "UI/UX", "Machine Learning", "PyTorch",
+    "TensorFlow", "Pandas", "NumPy", "OpenCV", "Selenium", "Playwright",
+    "C/C++", "C++", "R", "JUnit", "WordPress", "Material UI", "Travis CI",
+    "VS Code", "Visual Studio", "PyCharm", "IntelliJ IDEA", "Eclipse",
+    "Matplotlib", "Jest", "Cypress", "GitHub", "GitLab", "Bitbucket",
+    "Postman", "Jira", "Confluence", "Vite", "Webpack", "Bash", "PowerShell",
+    "C", "C#", ".NET", "Go", "Rust", "Kotlin", "Swift", "PHP", "Ruby",
+    "Scala", "Perl", "MATLAB", "Tableau", "Power BI", "Apache Spark",
+    "Airflow", "Hadoop", "LangChain", "Elasticsearch", "Kafka", "RabbitMQ",
+    "Terraform", "Ansible", "Helm", "Prometheus", "Grafana", "Azure DevOps",
+)
+ROLES = (
+    "Software Engineer", "Software Developer", "Full Stack Developer",
+    "Frontend Developer", "Backend Developer", "Python Developer",
+    "Java Developer", "React Developer", "React Native Developer",
+    "Mobile App Developer", "DevOps Engineer", "QA Engineer",
+    "Automation Engineer", "Data Analyst", "Data Scientist",
+    "Machine Learning Engineer", "UI/UX Designer", "Product Designer",
+    "Product Manager", "Business Analyst",
+)
+LOCATIONS = (
+    "Bengaluru", "Bangalore", "Hyderabad", "Pune", "Mumbai", "Delhi",
+    "New Delhi", "Gurugram", "Gurgaon", "Noida", "Chennai", "Kolkata",
+    "Ahmedabad", "Jaipur", "Chandigarh", "Ambala", "Kochi", "Indore",
+)
+
+_MONTHS = {
+    name.casefold(): index
+    for index, names in enumerate((
+        ("jan", "january"), ("feb", "february"), ("mar", "march"),
+        ("apr", "april"), ("may",), ("jun", "june"), ("jul", "july"),
+        ("aug", "august"), ("sep", "sept", "september"),
+        ("oct", "october"), ("nov", "november"), ("dec", "december"),
+    ), start=1)
+    for name in names
+}
+_DATE_TOKEN = r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?|\d{1,2})\.?\s+\d{4}|\d{1,2}[/-]\d{4}|\d{4}-\d{1,2}|\d{4}"
+_DATE_RANGE = re.compile(
+    rf"(?P<start>{_DATE_TOKEN})\s*(?:[-–—−]|to|through)\s*"
+    rf"(?P<end>{_DATE_TOKEN}|present|current|now)", re.I,
+)
+_SECTION_HEADINGS = {
+    "education", "projects", "skills", "technical skills", "certifications",
+    "awards", "publications", "volunteering", "interests", "summary",
+    "professional summary", "profile", "objective", "languages",
+}
+
+
+@lru_cache(maxsize=1)
+def _city_names() -> frozenset[str]:
+    """Load the bundled city gazetteer once, only when location parsing needs it."""
+    path = Path(__file__).parent / "data" / "geonames_cities5000.json.gz"
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as stream:
+            next(stream, None)  # metadata row
+            return frozenset(
+                str(name).casefold()
+                for line in stream
+                for row in (json.loads(line),)
+                if isinstance(row, list) and len(row) > 2
+                for name in row[1:3]
+                if name
+            )
+    except (OSError, ValueError, json.JSONDecodeError):
+        return frozenset()
+
+
+@lru_cache(maxsize=1)
+def _country_names() -> dict[str, str]:
+    path = Path(__file__).parent / "data" / "geonames_cities5000.json.gz"
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as stream:
+            metadata = json.loads(next(stream))
+        result: dict[str, str] = {}
+        for country in metadata.get("countries", {}).values():
+            if not country:
+                continue
+            canonical = str(country[0]).strip()
+            for alias in country[1] if len(country) > 1 else [canonical]:
+                result[str(alias).casefold()] = canonical
+        return result
+    except (OSError, ValueError, json.JSONDecodeError, StopIteration):
+        return {}
+
+
+def _parse_month_year(value: str, *, is_end: bool = False) -> tuple[int, int] | None:
+    value = value.replace(".", "").strip()
+    if re.fullmatch(r"\d{4}", value):
+            return int(value), 12 if is_end else 1
+    if re.fullmatch(r"\d{4}-\d{1,2}", value):
+        year, month = map(int, value.split("-"))
+        return (year, month) if 1 <= month <= 12 else None
+    if re.fullmatch(r"\d{1,2}[/-]\d{4}", value):
+        month, year = map(int, re.split(r"[/-]", value))
+        return (year, month) if 1 <= month <= 12 else None
+    match = re.fullmatch(r"([A-Za-z]+|\d{1,2})\s+(\d{4})", value)
+    if not match:
+        return None
+    month_text, year_text = match.groups()
+    month = int(month_text) if month_text.isdigit() else _MONTHS.get(month_text.casefold())
+    if not month or month > 12:
+        return None
+    return int(year_text), month
+
+
+def _extract_experience_section(text: str) -> list[str]:
+    lines = [re.sub(r"\s+", " ", line).strip(" \t•*-–—") for line in text.splitlines()]
+    start = None
+    for index, line in enumerate(lines):
+        normalized = re.sub(r"[^a-z ]", "", line.casefold()).strip()
+        if normalized in {"experience", "work experience", "professional experience", "employment history", "work history"}:
+            start = index + 1
+            break
+    if start is None:
+        return []
+    result = []
+    for line in lines[start:]:
+        normalized = re.sub(r"[^a-z ]", "", line.casefold()).strip()
+        if normalized in _SECTION_HEADINGS:
+            break
+        if line:
+            result.append(line)
+    return result
+
+
+def _location_from_line(line: str) -> str | None:
+    """Recognize a resume location only when its city is in the bundled gazetteer."""
+    city_names = _city_names()
+    country_names = _country_names()
+    normalized = re.sub(r"\s+", " ", line.replace("\ufffd", ",")).strip()
+
+    # Country-qualified places, including "City, State, Country" and "City, Country".
+    country_match = re.search(r"(?:,\s*|\s+)([A-Z][A-Za-z .'-]{1,40})\s*$", normalized)
+    if country_match:
+        possible_country = country_match.group(1).strip().casefold()
+        canonical_country = country_names.get(possible_country)
+        if canonical_country:
+            prefix = normalized[:country_match.start()].rstrip(" ,")
+            state_match = re.search(r",\s*([A-Z]{2,3})\s*$", prefix)
+            if state_match:
+                prefix = prefix[:state_match.start()].rstrip(" ,")
+            city = _longest_city_suffix(prefix, city_names)
+            if city:
+                return f"{city}, {canonical_country}"
+            if re.search(r"\bremote\b", prefix, re.I):
+                return canonical_country
+
+    region_match = re.search(r",\s*([A-Z]{2,3})(?:,\s*(?:US|USA|United States))?\s*$", normalized)
+    if region_match:
+        prefix = normalized[:region_match.start()].rstrip(" ,")
+        city = _longest_city_suffix(prefix, city_names)
+        if city:
+            return f"{city}, {region_match.group(1)}"
+    return None
+
+
+def _longest_city_suffix(text: str, city_names: frozenset[str]) -> str | None:
+    words = re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿ.'’-]+", text)
+    for count in range(min(5, len(words)), 0, -1):
+        candidate = " ".join(words[-count:]).strip(" .'-").casefold()
+        if candidate in city_names:
+            return " ".join(words[-count:]).strip(" .'-")
+    return None
+
+
+def _extract_positions(text: str, today: date | None = None) -> tuple[list[dict[str, str]], float | None]:
+    today = today or date.today()
+    lines = _extract_experience_section(text)
+    positions: list[dict[str, str]] = []
+    intervals: list[tuple[int, int]] = []
+    for index, line in enumerate(lines):
+        match = _DATE_RANGE.search(line)
+        if not match:
+            continue
+        title = line[:match.start()].strip(" ,|•-–—")
+        title = re.sub(r"\b([A-Z])\s+([a-z]{3,})\b", r"\1\2", title)
+        title = re.sub(r"\s+", " ", title).strip()
+        if not title and index:
+            title = lines[index - 1].strip(" ,|•-–—")
+        start = _parse_month_year(match.group("start"))
+        end_value = match.group("end")
+        end = (today.year, today.month) if end_value.casefold() in {"present", "current", "now"} else _parse_month_year(end_value, is_end=True)
+        if not title or not start or not end:
+            continue
+        start_index = start[0] * 12 + start[1] - 1
+        end_index = end[0] * 12 + end[1] - 1
+        if start_index > end_index or start[0] < 1950 or end[0] > today.year + 1:
+            continue
+        intervals.append((start_index, end_index))
+
+        company = ""
+        location = None
+        for next_line in lines[index + 1:index + 3]:
+            if _DATE_RANGE.search(next_line):
+                break
+            location = _location_from_line(next_line)
+            if location:
+                company = next_line[:next_line.lower().rfind(location.split(",")[0].lower())].strip(" ,-|")
+                break
+            if next_line.startswith(("•", "-")):
+                continue
+            if not company and not re.match(r"^[•*-]", next_line):
+                company = next_line
+        positions.append({
+            "title": title[:160], "company": company[:160], "location": location or "",
+            "start_date": match.group("start"), "end_date": end_value,
+        })
+
+    merged_intervals: list[list[int]] = []
+    for start, end in sorted(intervals):
+        if not merged_intervals or start > merged_intervals[-1][1] + 1:
+            merged_intervals.append([start, end])
+        else:
+            merged_intervals[-1][1] = max(merged_intervals[-1][1], end)
+    if intervals:
+        total_months = sum(end - start + 1 for start, end in merged_intervals)
+        estimate = round(total_months / 12, 1)
+    else:
+        estimate = None
+    return positions, estimate
+
+
+class ResumeParseError(ValueError):
+    """Safe, user-displayable resume validation or extraction error."""
+
+
+def _extract_text(filename: str, content: bytes) -> str:
+    suffix = Path(filename or "").suffix.lower()
+    if suffix not in SUPPORTED_EXTENSIONS:
+        raise ResumeParseError("Upload a PDF or DOCX resume.")
+    if not content or len(content) > MAX_RESUME_BYTES:
+        raise ResumeParseError("Resume must be non-empty and no larger than 5 MB.")
+
+    try:
+        if suffix == ".pdf":
+            if not content.startswith(b"%PDF-"):
+                raise ResumeParseError("The uploaded file is not a valid PDF.")
+            reader = PdfReader(io.BytesIO(content), strict=True)
+            if reader.is_encrypted:
+                raise ResumeParseError("Password-protected PDFs are not supported.")
+            if len(reader.pages) > MAX_PDF_PAGES:
+                raise ResumeParseError("PDF resumes must contain 10 pages or fewer.")
+            text = "\n".join((page.extract_text() or "") for page in reader.pages)
+        else:
+            if not content.startswith(b"PK") or not zipfile.is_zipfile(io.BytesIO(content)):
+                raise ResumeParseError("The uploaded file is not a valid DOCX document.")
+            with zipfile.ZipFile(io.BytesIO(content)) as archive:
+                entries = archive.infolist()
+                if len(entries) > MAX_DOCX_ENTRIES or sum(item.file_size for item in entries) > MAX_DOCX_UNCOMPRESSED_BYTES:
+                    raise ResumeParseError("This DOCX file expands beyond the supported document limits.")
+                if any(item.file_size > 0 and item.compress_size == 0 for item in entries):
+                    raise ResumeParseError("This DOCX file contains an invalid compressed entry.")
+                if any(item.compress_size and item.file_size / item.compress_size > 200 for item in entries):
+                    raise ResumeParseError("This DOCX file has an unsafe compression ratio.")
+            document = Document(io.BytesIO(content))
+            parts = [paragraph.text for paragraph in document.paragraphs]
+            for table in document.tables:
+                for row in table.rows:
+                    parts.extend(cell.text for cell in row.cells)
+            text = "\n".join(parts)
+    except ResumeParseError:
+        raise
+    except Exception:
+        raise ResumeParseError("We could not read this resume. Try a text-based PDF or DOCX file.") from None
+
+    text = text.replace("\x00", " ").replace("\ufffd", " - ")
+    text = re.sub(r"[ \t]+", " ", text)
+    text = text[:MAX_EXTRACTED_CHARS]
+    if not text.strip():
+        raise ResumeParseError("No readable text was found. Try a text-based PDF or DOCX resume.")
+    return text
+
+
+def _find_terms(text: str, terms: tuple[str, ...]) -> list[str]:
+    found: list[str] = []
+    for term in terms:
+        if re.search(rf"(?<![A-Za-z0-9+#]){re.escape(term)}(?![A-Za-z0-9+#])", text, re.I):
+            found.append(term)
+    return found
+
+
+_SKILL_ALIASES = {
+    "Google Cloud": ("Google Cloud", "Google Cloud Platform", "GCP"),
+    "Material UI": ("Material UI", "Material-UI", "MUI"),
+    "Travis CI": ("Travis CI", "TravisCI"),
+    "VS Code": ("VS Code", "VSCode", "Visual Studio Code"),
+    "IntelliJ IDEA": ("IntelliJ IDEA", "IntelliJ"),
+    "PostgreSQL": ("PostgreSQL", "Postgres"),
+    "Pandas": ("Pandas", "pandas"),
+    "NumPy": ("NumPy", "Numpy", "numpy"),
+    "C/C++": ("C/C++", "C / C++"),
+}
+
+
+def _technical_skill_excerpt(text: str) -> str:
+    """Return the compact skills section so single-letter languages need context."""
+    lines = text.splitlines()
+    start = next((index for index, line in enumerate(lines)
+                  if re.fullmatch(r"\s*(?:technical\s+)?skills\s*:?[\s]*", line, re.I)), None)
+    if start is None:
+        return ""
+    excerpt = []
+    for line in lines[start:start + 30]:
+        if excerpt and re.fullmatch(
+            r"\s*(?:experience|work experience|education|projects|certifications|awards|publications)\s*:?[\s]*",
+            line, re.I,
+        ):
+            break
+        excerpt.append(line)
+    return "\n".join(excerpt)
+
+
+def _find_skills(text: str, extra_skills: tuple[str, ...] | list[str] = ()) -> list[str]:
+    """Find canonical skills, including common spelling variants from skill sections."""
+    found: list[str] = []
+    combined_c_cpp = bool(re.search(r"(?<![A-Za-z0-9+#])C\s*/\s*C\+\+(?![A-Za-z0-9+#])", text, re.I))
+    technical_skills = _technical_skill_excerpt(text)
+    for skill in SKILLS:
+        if combined_c_cpp and skill in {"C", "C++"}:
+            continue
+        candidates = _SKILL_ALIASES.get(skill, (skill,))
+        search_text = technical_skills if skill in {"C", "R"} else text
+        if any(
+            re.search(rf"(?<![A-Za-z0-9+#]){re.escape(candidate)}(?![A-Za-z0-9+#])", search_text, re.I)
+            for candidate in candidates
+        ):
+            if skill not in found:
+                found.append(skill)
+    for skill in extra_skills:
+        canonical = " ".join(str(skill or "").split()).strip()
+        if canonical and re.search(
+            rf"(?<![A-Za-z0-9+#]){re.escape(canonical)}(?![A-Za-z0-9+#])", text, re.I
+        ) and canonical.casefold() not in {value.casefold() for value in found}:
+            found.append(canonical)
+    return found
+
+
+_RESUME_ROLE_RULES = (
+    ("Full Stack", r"\bfull.?stack\b"),
+    ("Backend", r"\bback.?end\b|\bserver.?side\b"),
+    ("Frontend", r"\bfront.?end\b|\bui engineer\b|\bweb ui\b"),
+    ("Mobile", r"\bmobile\b|\bandroid\b|\bios\b"),
+    ("DevOps & SRE", r"\bdevops\b|\bsre\b|site reliability|platform|cloud|infrastructure"),
+    ("QA & Testing", r"\bqa\b|quality assurance|test engineer|testing|automation test"),
+    ("Data & AI", r"\bdata\b|artificial intelligence|machine learning|deep learning|\bml\b|\bai\b|analytics|\bnlp\b|computer vision"),
+    ("Security", r"security|cybersecurity|infosec"),
+    ("Product", r"product manager|product owner|product management"),
+    ("Design", r"design|\bux\b|ui/ux|user experience"),
+    ("Sales", r"sales|account executive|business development|presales|pre sales"),
+    ("Marketing", r"marketing|communications|growth marketing"),
+    ("Customer Success", r"customer success|customer experience|client success"),
+    ("Business & Finance", r"finance|accounting|business analyst|financial|risk analyst"),
+    ("HR & Recruiting", r"recruit|talent acquisition|human resources|\bhr\b"),
+    ("Operations", r"operations|program manager|project manager|supply chain"),
+    ("Support", r"support|help desk|service desk|technical assistance"),
+    ("Research", r"research|scientist"),
+    ("Engineering", r"engineer|developer|programmer|software|web"),
+)
+
+
+def _classify_resume_role(value: str) -> str:
+    text = re.sub(r"[^a-z0-9+#./ -]+", " ", str(value or "").casefold())
+    for category, pattern in _RESUME_ROLE_RULES:
+        if re.search(pattern, text):
+            return category
+    return "Other"
+
+
+def _classify_resume_roles(value: str, taxonomy_roles: tuple[str, ...] | list[str] = ()) -> list[str]:
+    """Return only role category labels supported by the shared catalog."""
+    text = re.sub(r"[^a-z0-9+#./ -]+", " ", str(value or "").casefold())
+    builtins = {category for category, _pattern in _RESUME_ROLE_RULES}
+    available = {str(role).strip().casefold(): str(role).strip() for role in taxonomy_roles if str(role).strip()}
+    if not available:
+        available = {category.casefold(): category for category in builtins}
+    found: list[str] = []
+    for category, pattern in _RESUME_ROLE_RULES:
+        canonical = available.get(category.casefold())
+        if canonical and re.search(pattern, text) and canonical.casefold() not in {item.casefold() for item in found}:
+            found.append(canonical)
+    for key, canonical in available.items():
+        if key in builtins or key == "other":
+            continue
+        phrase = re.sub(r"[^a-z0-9+#./ -]+", " ", key)
+        phrase = re.sub(r"\s+", " ", phrase).strip()
+        if phrase and re.search(r"(?<![\w])" + re.escape(phrase).replace(r"\ ", r"\s+") + r"(?![\w])", text):
+            if canonical.casefold() not in {item.casefold() for item in found}:
+                found.append(canonical)
+    return found
+
+
+def _extract_position_titles(text: str) -> list[str]:
+    """Extract job titles from dated experience lines without reading locations."""
+    lines = _extract_experience_section(text)
+    titles: list[str] = []
+    for index, line in enumerate(lines):
+        match = _DATE_RANGE.search(line)
+        if not match:
+            continue
+        title = line[:match.start()].strip(" ,|•-–—")
+        title = re.sub(r"\b([A-Z])\s+([a-z]{3,})\b", r"\1\2", title)
+        title = re.sub(r"\s+", " ", title).strip()
+        if not title and index:
+            title = lines[index - 1].strip(" ,|•-–—")
+        if title and title.casefold() not in {item.casefold() for item in titles}:
+            titles.append(title[:160])
+    return titles
+
+
+def _readable_name(value: str) -> str:
+    """Make parsed all-caps or lower-case names readable without changing edits."""
+    def proper_case_word(match: re.Match[str]) -> str:
+        word = match.group(0)
+        return word[:1].upper() + word[1:].lower()
+
+    return re.sub(r"[^\W\d_]+(?:['’-][^\W\d_]+)*", proper_case_word, value, flags=re.UNICODE)
+
+
+def _experience_years(text: str) -> float | None:
+    patterns = (
+        r"(?:total|overall|professional)\s+(?:work\s+)?experience\s*[:\-]?\s*(\d{1,2}(?:\.\d)?)\s*\+?\s*years?",
+        r"(\d{1,2}(?:\.\d)?)\s*\+?\s*years?\s+(?:of\s+)?(?:total|overall|professional)\s+(?:work\s+)?experience",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, text, re.I)
+        if match:
+            value = float(match.group(1))
+            if 0 <= value <= 30:
+                return value
+    return None
+
+
+def _contact_details(text: str) -> tuple[str, str]:
+    """Suggest contact details only from the resume header, never from job history."""
+    header = [line.strip() for line in text.splitlines()[:15] if line.strip()]
+    phone = ""
+    for line in header:
+        for match in phonenumbers.PhoneNumberMatcher(line, None):
+            number = match.number
+            if phonenumbers.is_possible_number(number) and phonenumbers.is_valid_number(number):
+                phone = phonenumbers.format_number(number, phonenumbers.PhoneNumberFormat.INTERNATIONAL)
+                break
+        if phone:
+            break
+
+    # Keep support for local/national formats that do not include a country code.
+    phone_pattern = re.compile(
+        r"(?<![\w])(?:\+\d{1,3}[\s().-]*)?(?:\(?\d{2,4}\)?[\s().-]*)?\d{3,4}[\s().-]*\d{4}(?![\w])"
+    )
+    if not phone:
+        for line in header:
+            for match in phone_pattern.finditer(line):
+                value = match.group().strip(" .-()")
+                if 10 <= len(re.sub(r"\D", "", value)) <= 15:
+                    phone = value
+                    break
+            if phone:
+                break
+
+    name = ""
+    excluded = re.compile(
+        r"\b(resume|curriculum|vitae|profile|contact|experience|education|skills|"
+        r"engineer|developer|analyst|manager|scientist|designer|student|university)\b", re.I
+    )
+    for line in header[:6]:
+        candidate = re.split(r"\s*[|•·]\s*", line, maxsplit=1)[0].strip()
+        words = candidate.split()
+        if (2 <= len(words) <= 4 and len(candidate) <= 80
+            and not excluded.search(candidate)
+            and all(re.fullmatch(r"[^\W\d_]+(?:['’-][^\W\d_]+)*", word, re.U) for word in words)
+            ):
+            name = _readable_name(candidate)
+            break
+    return name, phone
+
+
+def parse_resume(
+    filename: str,
+    content: bytes,
+    *,
+    extra_skills: tuple[str, ...] | list[str] = (),
+    extra_roles: tuple[str, ...] | list[str] = (),
+) -> dict[str, Any]:
+    """Return editable suggestions; caller must obtain user confirmation to save."""
+    text = _extract_text(filename, content)
+    name, phone = _contact_details(text)
+    position_titles = _extract_position_titles(text)
+    roles = _find_terms(text, ROLES)
+    # When dated work titles are available, classify those instead of unrelated
+    # role words in skills, projects, or education. Fall back to recognized
+    # resume role terms when no dated title could be extracted.
+    role_evidence = position_titles or roles
+    target_roles = list(dict.fromkeys(
+        category
+        for evidence in role_evidence
+        for category in _classify_resume_roles(evidence, extra_roles)
+    ))
+    skills = _find_skills(text, extra_skills)
+    suggestions = {
+        "name": name,
+        "phone": phone,
+        "target_roles": target_roles[:10],
+        "skills": skills[:30],
+        "locations": [],
+        "candidate_experience_years": None,
+        "remote_only": False,
+        "work_modes": [],
+        "profile_details": {},
+    }
+    return {
+        "suggestions": suggestions,
+        "found_fields": [key for key, value in suggestions.items() if value not in ([], None, False, {}, "")],
+        "missing_required_fields": [key for key in ("target_roles", "locations") if not suggestions[key]],
+        "requires_confirmation": True,
+    }
