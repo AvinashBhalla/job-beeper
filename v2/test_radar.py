@@ -3863,11 +3863,17 @@ class InstahyreCollectorTests(unittest.TestCase):
             "https://www.instahyre.com/job-445690-product/",
         )
         self.assertEqual(jobs[0]["description"], "")
-        self.assertEqual(jobs[0]["source_details"], {"key_skills": ["Product", "Software", "Technology"]})
+        self.assertEqual(jobs[0]["source_details"], {
+            "key_skills": ["Product", "Software", "Technology"],
+            "instahyre_detail_fetch_status": "empty_or_unavailable",
+        })
         legacy = {**jobs[0], "source_details": {}, "description": "Keywords: Product, Software, Technology"}
         radar._serialize_job_description(legacy)
         self.assertEqual(legacy["description"], "")
-        self.assertEqual(legacy["source_details"], jobs[0]["source_details"])
+        self.assertEqual(
+            legacy["source_details"]["key_skills"],
+            jobs[0]["source_details"]["key_skills"],
+        )
 
     def test_detail_experience_and_skills_survive_search_only_rescan(self):
         description, details = radar.instahyre_details.parse_listing(self.DETAIL_HTML, "446772")

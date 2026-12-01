@@ -32,3 +32,5 @@ class FeedSourceReleaseConfigTests(unittest.TestCase):
                 expected = filename != "config.json"
                 for source in REQUIRED_PRODUCTION_SOURCES:
                     self.assertEqual(bool(enabled[source]), expected)
+                if filename == "config.json":
+                    self.assertFalse(enabled["brightdata_linkedin"])

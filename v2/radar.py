@@ -5757,16 +5757,6 @@ def instahyre_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
                     BeautifulSoup(description, "html.parser")
                 )
                 description_format = "markdown" if description else "plain"
-            if not description:
-                keywords = item.get("keywords")
-                if isinstance(keywords, list):
-                    keyword_values = [
-                        str(value).strip()
-                        for value in keywords
-                        if isinstance(value, (str, int, float)) and str(value).strip()
-                    ]
-                    if keyword_values:
-                        description = "Keywords: " + ", ".join(keyword_values)
             skills = clean_skills(item.get("keywords"))
 
             jobs.append(normalize_job(
@@ -5815,13 +5805,17 @@ def instahyre_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
         for index in selected_indexes:
             job = jobs[index]
             detail_description = _instahyre_job_description(str(job["url"]))
+            existing_details = job.get("source_details")
+            existing_details = dict(existing_details) if isinstance(existing_details, dict) else {}
             if len(detail_description) > len(str(job.get("description") or "")):
                 job["description"] = detail_description
                 job["source_details"] = merge_description_skills(
-                    {"instahyre_detail_fetch_status": "fetched"}, detail_description,
+                    {**existing_details, "instahyre_detail_fetch_status": "fetched"},
+                    detail_description,
                 )
             else:
                 job["source_details"] = {
+                    **existing_details,
                     "instahyre_detail_fetch_status": "empty_or_unavailable",
                 }
         runtime["detail_fetch_cursor"] = (

@@ -131,7 +131,7 @@
     "hirebase": false,
     "theirstack": false,
     "theirstack_api": false,
-    "brightdata_linkedin": true,
+    "brightdata_linkedin": false,
     "remoteok": false,
     "himalayas": false,
     "weworkremotely": false,

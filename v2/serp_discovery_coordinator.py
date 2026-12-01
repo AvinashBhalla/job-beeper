@@ -191,11 +191,11 @@ def run_once(
             conn.rollback()
             return {"outcome": "throttled", "requests_attempted": 0}
         spend = float(control["monthly_spend_usd"] or 0)
-        if control["budget_month"] != month:
-            spend = 0.0
-        elif not math.isfinite(spend) or spend < 0:
+        if not math.isfinite(spend) or spend < 0:
             conn.rollback()
             return {"outcome": "budget_invalid", "requests_attempted": 0}
+        if control["budget_month"] != month:
+            spend = 0.0
         providers, next_cursor = serp.select_provider_batch(
             int(control["provider_cursor"] or 0), providers_per_cycle
         )
