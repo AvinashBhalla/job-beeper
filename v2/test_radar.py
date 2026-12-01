@@ -123,7 +123,7 @@ class MatcherTests(unittest.TestCase):
         ):
             radar.init_db()
             member = auth.create_user(radar.DB_PATH, "refresh@example.com", "test-password-123")
-            prefs = {**user_preferences.PREFERENCE_DEFAULTS, **BASE_CONFIG}
+            prefs = {**user_preferences.PREFERENCE_DEFAULTS, **BASE_CONFIG, "work_modes": ["Hybrid"]}
             job = normalize_job("lever", "example", "Example", "Software Engineer", "Bangalore",
                                 "https://example.com/job", None, "unknown")
             upsert_jobs([job], BASE_CONFIG)
@@ -3214,7 +3214,7 @@ class MatcherTests(unittest.TestCase):
                 jobs[1]["discovered_at"] = radar.iso(radar.now() - radar.dt.timedelta(hours=100))
                 self.assertEqual(upsert_jobs(jobs, BASE_CONFIG), 2)
 
-                result = radar.jobs(minutes=10080, max_age_hours=None, status="matched", limit=10, user=member)
+                result = radar.jobs(minutes=10080, max_age_hours=None, status="all", limit=10, user=member)
                 self.assertEqual(result["pagination"]["total"], 2)
                 self.assertEqual(result["jobs"][0]["source_job_id"], "empty-pref-new")
                 self.assertEqual(result["jobs"][0]["match_score"], 0)
@@ -3863,10 +3863,9 @@ class InstahyreCollectorTests(unittest.TestCase):
             "https://www.instahyre.com/job-445690-product/",
         )
         self.assertEqual(jobs[0]["description"], "")
-        self.assertEqual(jobs[0]["source_details"], {
-            "key_skills": ["Product", "Software", "Technology"],
-            "instahyre_detail_fetch_status": "empty_or_unavailable",
-        })
+        self.assertEqual(jobs[0]["source_details"]["key_skills"], ["Product", "Software", "Technology"])
+        self.assertEqual(jobs[0]["source_details"]["instahyre_detail_fetch_status"], "empty_or_unavailable")
+        self.assertTrue(jobs[0]["source_details"]["instahyre_detail_retry_at"])
         legacy = {**jobs[0], "source_details": {}, "description": "Keywords: Product, Software, Technology"}
         radar._serialize_job_description(legacy)
         self.assertEqual(legacy["description"], "")
@@ -6194,7 +6193,8 @@ class WorkdayCollectorTests(unittest.TestCase):
         self.assertEqual(software_job["source_job_id"], "workday-nvidia-NVIDIAExternalCareerSite-JR12345")
         self.assertEqual(software_job["url"], board_url + first_page[0]["externalPath"])
         self.assertNotIn("attacker.example", software_job["url"])
-        self.assertEqual(software_job["location"], "California, United States, Remote, United States")
+        self.assertEqual(software_job["location"], "California, United States")
+        self.assertEqual(software_job["source_details"]["additional_locations"], ["Remote, United States"])
         self.assertIn("Python and React", software_job["description"])
         self.assertIsNone(software_job["source_posted_at"])
         self.assertEqual(software_job["posted_precision"], "unknown")

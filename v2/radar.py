@@ -41,6 +41,7 @@ from v2.job_requirements import (
     clean_skills,
     description_to_markdown,
     experience_mismatch,
+    extract_explicit_work_location,
     listed_skills,
     location_matches_filter,
     location_option_label,
@@ -5542,8 +5543,11 @@ def naukri_collect() -> list[dict[str, Any]]:
 
 INSTAHYRE_PAGE_SIZE = 35
 INSTAHYRE_MAX_PAGES_PER_SCAN = 4
-INSTAHYRE_MAX_DETAIL_FETCHES_PER_SCAN = 8
+INSTAHYRE_MAX_DETAIL_FETCHES_PER_SCAN = 4
 INSTAHYRE_DETAIL_MIN_DESCRIPTION_CHARS = 800
+INSTAHYRE_DETAIL_FAILURE_BACKOFF_SECONDS = 15 * 60
+INSTAHYRE_DETAIL_ROBOTS_BACKOFF_SECONDS = 24 * 60 * 60
+INSTAHYRE_DETAIL_FORBIDDEN_BACKOFF_SECONDS = 3 * 60 * 60
 
 
 def _instahyre_search_location(config: dict[str, Any]) -> str:
@@ -5640,6 +5644,8 @@ def _instahyre_job_description(url: str) -> str:
     """Fetch a public Instahyre detail page, accepting only its job URLs."""
     if not _instahyre_job_url_is_allowed(url):
         return ""
+    runtime = source_state.setdefault("instahyre", {})
+    runtime.pop("detail_last_http_status", None)
     try:
         response = _tracked_source_get(
             "instahyre",
@@ -5648,6 +5654,7 @@ def _instahyre_job_description(url: str) -> str:
             timeout=20,
             allow_redirects=False,
         )
+        runtime["detail_last_http_status"] = int(response.status_code)
         if 300 <= int(response.status_code) < 400:
             redirected_url = urljoin(url, str(response.headers.get("Location") or ""))
             if not _instahyre_job_url_is_allowed(redirected_url):
@@ -5660,14 +5667,147 @@ def _instahyre_job_description(url: str) -> str:
                 timeout=20,
                 allow_redirects=False,
             )
+            runtime["detail_last_http_status"] = int(response.status_code)
         response.raise_for_status()
         description = _instahyre_extract_page_description(response.text)
         _record_source_page("instahyre", bool(description))
         return description
     except Exception as exc:
+        response = getattr(exc, "response", None)
+        status_code = getattr(response, "status_code", None)
+        if status_code is not None:
+            runtime["detail_last_http_status"] = int(status_code)
         _record_source_page("instahyre", False)
         log.info("Instahyre detail fetch failed (%s)", type(exc).__name__)
         return ""
+
+
+def _instahyre_detail_backlog() -> list[dict[str, Any]]:
+    """Load a small ordered set of persisted Instahyre listings needing detail enrichment."""
+    if not Path(DB_PATH).exists():
+        return []
+    try:
+        with connect_sqlite(DB_PATH) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """SELECT * FROM jobs
+                   WHERE source='instahyre'
+                     AND length(COALESCE(description, '')) < ?
+                   ORDER BY discovered_at ASC, id ASC
+                   LIMIT 100""",
+                (INSTAHYRE_DETAIL_MIN_DESCRIPTION_CHARS,),
+            ).fetchall()
+    except sqlite3.Error:
+        log.info("Instahyre detail backlog could not be read", exc_info=True)
+        return []
+
+    backlog: list[dict[str, Any]] = []
+    for row in rows:
+        job = dict(row)
+        job["source_job_id"] = str(job.get("source_job_id") or "")
+        job["source_details"] = _job_source_details(job)
+        backlog.append(job)
+    return backlog
+
+
+def _hydrate_instahyre_listings(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Enrich a bounded set of short Instahyre listings, reserving one slot for backlog."""
+    if not jobs:
+        return jobs
+
+    runtime = source_state.setdefault("instahyre", {})
+    persisted_backlog = _instahyre_detail_backlog()
+    supplied_ids = {str(job.get("source_job_id") or "") for job in jobs}
+    working_jobs = list(jobs)
+    working_jobs.extend(
+        job for job in persisted_backlog
+        if str(job.get("source_job_id") or "") not in supplied_ids
+    )
+    if not working_jobs:
+        return jobs
+
+    persisted_ids = {
+        str(job.get("source_job_id") or "") for job in persisted_backlog
+    }
+    short_indexes = [
+        index for index, job in enumerate(working_jobs)
+        if len(str(job.get("description") or "")) < INSTAHYRE_DETAIL_MIN_DESCRIPTION_CHARS
+        and _instahyre_job_url_is_allowed(str(job.get("url") or ""))
+        and _job_source_details(job).get("instahyre_detail_fetch_status") != "fetched"
+        and not (
+            (retry_at := parse_relative(
+                _job_source_details(job).get("instahyre_detail_retry_at")
+            ))
+            and retry_at > now()
+        )
+    ]
+    if not short_indexes:
+        return jobs
+
+    cursor = int(runtime.get("detail_fetch_cursor", 0) or 0) % len(working_jobs)
+    rotated_indexes = list(range(cursor, len(working_jobs))) + list(range(cursor))
+    fresh_indexes = [
+        index for index in rotated_indexes
+        if index in short_indexes
+        and str(working_jobs[index].get("source_job_id") or "") not in persisted_ids
+    ]
+    backlog_indexes = [
+        index for index in rotated_indexes
+        if index in short_indexes
+        if str(working_jobs[index].get("source_job_id") or "") in persisted_ids
+    ]
+    fresh_budget = INSTAHYRE_MAX_DETAIL_FETCHES_PER_SCAN - (1 if backlog_indexes else 0)
+    selected_indexes = fresh_indexes[:max(0, fresh_budget)]
+    if backlog_indexes and len(selected_indexes) < INSTAHYRE_MAX_DETAIL_FETCHES_PER_SCAN:
+        selected_indexes.extend(backlog_indexes[:1])
+
+    persisted_updates: list[dict[str, Any]] = []
+    for index in selected_indexes:
+        job = working_jobs[index]
+        details = job.get("source_details")
+        details = dict(details) if isinstance(details, dict) else {}
+        retry_at = parse_relative(details.get("instahyre_detail_retry_at"))
+        if retry_at and retry_at > now():
+            continue
+
+        url = str(job.get("url") or "")
+        if not google_alerts_job_verifier._robots_allows(url):
+            details["instahyre_detail_retry_at"] = iso(
+                now() + dt.timedelta(seconds=INSTAHYRE_DETAIL_ROBOTS_BACKOFF_SECONDS)
+            )
+            job["source_details"] = details
+            if str(job.get("source_job_id") or "") in persisted_ids:
+                persisted_updates.append(job)
+            continue
+
+        runtime.pop("detail_last_http_status", None)
+        detail_description = _instahyre_job_description(url)
+        status_code = runtime.pop("detail_last_http_status", None)
+        if len(detail_description) > len(str(job.get("description") or "")):
+            job["description"] = detail_description
+            details = merge_description_skills(
+                {**details, "instahyre_detail_fetch_status": "fetched"},
+                detail_description,
+            )
+            details.pop("instahyre_detail_retry_at", None)
+        else:
+            if status_code == 403:
+                details["instahyre_detail_fetch_status"] = "blocked_http_403"
+                backoff = INSTAHYRE_DETAIL_FORBIDDEN_BACKOFF_SECONDS
+            else:
+                details["instahyre_detail_fetch_status"] = "empty_or_unavailable"
+                backoff = INSTAHYRE_DETAIL_FAILURE_BACKOFF_SECONDS
+            details["instahyre_detail_retry_at"] = iso(
+                now() + dt.timedelta(seconds=backoff)
+            )
+        job["source_details"] = details
+        if str(job.get("source_job_id") or "") in persisted_ids:
+            persisted_updates.append(job)
+
+    if persisted_updates:
+        upsert_jobs(persisted_updates, get_config())
+    runtime["detail_fetch_cursor"] = (selected_indexes[-1] + 1) % len(working_jobs)
+    return jobs
 
 
 def instahyre_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
@@ -5784,44 +5924,7 @@ def instahyre_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
             break
         offset = next_offset
 
-    # Search results often contain only keywords or a short teaser. Fetch a
-    # bounded number of public detail pages per poll, rotating through the
-    # deficient descriptions so a large listing set is enriched over time.
-    short_description_indexes = [
-        index for index, job in enumerate(jobs)
-        if len(str(job.get("description") or "")) < INSTAHYRE_DETAIL_MIN_DESCRIPTION_CHARS
-        and _instahyre_job_url_is_allowed(str(job.get("url") or ""))
-    ]
-    if short_description_indexes:
-        runtime = source_state.setdefault("instahyre", {})
-        cursor = int(runtime.get("detail_fetch_cursor", 0) or 0) % len(jobs)
-        rotated_indexes = [
-            index for index in range(cursor, len(jobs))
-        ] + [index for index in range(0, cursor)]
-        selected_indexes = [
-            index for index in rotated_indexes
-            if index in set(short_description_indexes)
-        ][:INSTAHYRE_MAX_DETAIL_FETCHES_PER_SCAN]
-        for index in selected_indexes:
-            job = jobs[index]
-            detail_description = _instahyre_job_description(str(job["url"]))
-            existing_details = job.get("source_details")
-            existing_details = dict(existing_details) if isinstance(existing_details, dict) else {}
-            if len(detail_description) > len(str(job.get("description") or "")):
-                job["description"] = detail_description
-                job["source_details"] = merge_description_skills(
-                    {**existing_details, "instahyre_detail_fetch_status": "fetched"},
-                    detail_description,
-                )
-            else:
-                job["source_details"] = {
-                    **existing_details,
-                    "instahyre_detail_fetch_status": "empty_or_unavailable",
-                }
-        runtime["detail_fetch_cursor"] = (
-            (selected_indexes[-1] + 1) % len(jobs)
-            if selected_indexes else (cursor + 1) % len(jobs)
-        )
+    _hydrate_instahyre_listings(jobs)
 
     return jobs
 
@@ -6979,12 +7082,13 @@ def workday_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
                 if isinstance(primary_location, str) and primary_location.strip():
                     locations.append(primary_location.strip())
                 extra_locations = detail_info.get("additionalLocations")
-                if isinstance(extra_locations, list):
-                    locations.extend(
-                        value.strip() for value in extra_locations
-                        if isinstance(value, str) and value.strip()
-                    )
-                location = ", ".join(dict.fromkeys(locations))
+                # Keep the job's primary geography in the normalized location
+                # field. Workplace/additional-location labels are retained as
+                # source metadata so they cannot poison geographic matching.
+                location = ", ".join(dict.fromkeys(
+                    value for value in locations
+                    if valid_location_option(value)
+                ))
 
                 raw_description = detail_info.get("jobDescription")
                 description = (
