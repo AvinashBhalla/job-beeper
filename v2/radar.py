@@ -166,10 +166,10 @@ HIREBASE_PROVIDER_DAILY_JOBS = 20
 THEIRSTACK_API_MAX_MONTHLY_CREDITS = 200  # Keep 150 of the 350-credit free balance for other workspace use.
 THEIRSTACK_API_MAX_DAILY_CREDITS = 8
 THEIRSTACK_API_MAX_REQUEST_CREDITS = 8
-BRIGHTDATA_MAX_MONTHLY_RECORDS = 4000  # Keep 1,000 of the 5,000 free records unallocated.
-BRIGHTDATA_MAX_DAILY_RECORDS = 150
+BRIGHTDATA_MAX_MONTHLY_RECORDS = 134000  # Hard ceiling sized for 31 days at the configured 2-minute cadence.
+BRIGHTDATA_MAX_DAILY_RECORDS = 4320  # 720 two-minute cycles/day × six results per snapshot.
 BRIGHTDATA_MAX_REQUEST_RECORDS = 6
-BRIGHTDATA_MIN_TRIGGER_INTERVAL_SECONDS = 3600
+BRIGHTDATA_MIN_TRIGGER_INTERVAL_SECONDS = 120
 PUBLIC_ATS_RATE_LIMIT_SOURCES = frozenset({"workday", "smartrecruiters", "workable", "keka", "darwinbox", "hirebase", "theirstack_api", "brightdata_linkedin"})
 INITIAL_SNAPSHOT_BASELINE_SOURCES = frozenset({"lever", "workday", "hirebase", "theirstack_api", "brightdata_linkedin"})
 
@@ -471,7 +471,7 @@ def _merge_config(defaults: dict[str, Any], current: dict[str, Any]) -> dict[str
             300, int(defaults.get("poll_seconds", {}).get("hirebase", 300) or 300)
         )
     # Version 23 checks Bright Data's LinkedIn fallback every two minutes.
-    # Provider usage is still bounded by its existing daily/monthly hard caps.
+    # Snapshot cadence and the provider record budget are enforced separately.
     if current_version < 23 <= default_version:
         merged.setdefault("poll_seconds", {})["brightdata_linkedin"] = max(
             120, int(defaults.get("poll_seconds", {}).get("brightdata_linkedin", 120) or 120)
@@ -8769,7 +8769,13 @@ def brightdata_linkedin_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
             last_at = dt.datetime.fromisoformat(str(last[0]).replace("Z", "+00:00"))
             if last_at.tzinfo is None:
                 last_at = last_at.replace(tzinfo=UTC)
-            if (current - last_at.astimezone(UTC)).total_seconds() < BRIGHTDATA_MIN_TRIGGER_INTERVAL_SECONDS:
+            configured_interval = config.get("poll_seconds", {}).get("brightdata_linkedin", 120)
+            try:
+                configured_interval = int(configured_interval)
+            except (TypeError, ValueError):
+                configured_interval = BRIGHTDATA_MIN_TRIGGER_INTERVAL_SECONDS
+            minimum_interval = max(BRIGHTDATA_MIN_TRIGGER_INTERVAL_SECONDS, configured_interval)
+            if (current - last_at.astimezone(UTC)).total_seconds() < minimum_interval:
                 return []
         except ValueError:
             return []
@@ -12838,7 +12844,7 @@ def brightdata_linkedin_status():
             "daily_hard_cap": BRIGHTDATA_MAX_DAILY_RECORDS,
             "max_records_per_snapshot": BRIGHTDATA_MAX_REQUEST_RECORDS,
             "free_monthly_allowance": 5000,
-            "reserved_for_other_account_use": 1000,
+            "reserved_for_other_account_use": 0,
             "locally_counted_period_records": monthly_used,
             "locally_counted_today_records": daily_used,
             "remaining_local_monthly_records": max(0, BRIGHTDATA_MAX_MONTHLY_RECORDS - monthly_used),
@@ -12849,7 +12855,7 @@ def brightdata_linkedin_status():
             "running_snapshots": int(usage[5] or 0),
             "pending_jobs": int(pending[0] or 0) if pending else 0,
         },
-        "note": "Dev-only backup search. Triggered snapshots are limited to one per hour and six records each; Bright Data account usage outside this service is not included in the local ledger.",
+        "note": "LinkedIn backup search. New snapshots follow the configured poll interval (minimum 120 seconds), with up to six returned records per snapshot. Bright Data account usage outside this service is not included in the local ledger.",
     }
 
 
