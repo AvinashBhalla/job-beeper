@@ -5176,8 +5176,9 @@
     return new Promise((resolve, reject) => {
       const script = document.createElement('script');
       script.src = src;
-      script.async = true;
-      Object.entries(attributes).forEach(([key, value]) => script.setAttribute(key, value));
+      const { async = true, ...scriptAttributes } = attributes;
+      script.async = Boolean(async);
+      Object.entries(scriptAttributes).forEach(([key, value]) => script.setAttribute(key, value));
       script.onload = resolve;
       script.onerror = () => reject(new Error('Clerk sign-in could not be loaded.'));
       document.head.append(script);
@@ -5192,10 +5193,15 @@
       if (!config.enabled || !config.publishable_key || !config.frontend_api) return;
       clerkEnabled = true;
       const domain = String(config.frontend_api).replace(/[^a-zA-Z0-9.:-]/g, '');
-      await loadScript(`https://${domain}/npm/@clerk/ui@1/dist/ui.browser.js`);
-      await loadScript(`https://${domain}/npm/@clerk/clerk-js@6/dist/clerk.browser.js`, {
-        'data-clerk-publishable-key': config.publishable_key,
-      });
+      // Both bundles can download together. async=false preserves insertion-order
+      // execution so ClerkUI is defined before clerk-js initializes.
+      await Promise.all([
+        loadScript(`https://${domain}/npm/@clerk/ui@1/dist/ui.browser.js`, { async: false }),
+        loadScript(`https://${domain}/npm/@clerk/clerk-js@6/dist/clerk.browser.js`, {
+          async: false,
+          'data-clerk-publishable-key': config.publishable_key,
+        }),
+      ]);
       if (!window.Clerk?.load) throw new Error('Clerk sign-in is unavailable.');
       await window.Clerk.load({ ui: { ClerkUI: window.__internal_ClerkUICtor } });
       authClient.setTokenProvider(async () => window.Clerk.session?.getToken() || null);
