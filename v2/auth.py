@@ -329,7 +329,10 @@ def get_clerk_user(
     if not isinstance(subject, str) or not subject.strip() or len(subject) > 255:
         raise ValueError("Clerk identity is invalid.")
 
-    with DB_LOCK, _connect(Path(db_path)) as conn:
+    # This is a read-only check. SQLite WAL supports readers alongside the
+    # collectors' writes, so do not queue authentication behind the process-wide
+    # writer mutex while a large ingestion transaction is running.
+    with _connect(Path(db_path)) as conn:
         row = conn.execute(
             """SELECT u.id,u.email,u.role,u.status,ci.email_at_link
                FROM clerk_identities ci JOIN users u ON u.id=ci.user_id
@@ -465,7 +468,9 @@ def create_session(
 def get_session_user(db_path: Path, session_token: str) -> dict[str, Any] | None:
     if not isinstance(session_token, str) or not session_token:
         return None
-    with DB_LOCK, _connect(Path(db_path)) as conn:
+    # Session validation is read-only; let WAL provide reader/writer
+    # concurrency so collector writes cannot stall every authenticated API.
+    with _connect(Path(db_path)) as conn:
         row = conn.execute(
             """SELECT u.id, u.email, u.role, u.status
                FROM sessions s JOIN users u ON u.id=s.user_id

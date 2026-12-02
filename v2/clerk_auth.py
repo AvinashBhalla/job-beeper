@@ -35,7 +35,15 @@ def frontend_api() -> str:
 
 @lru_cache(maxsize=4)
 def _jwks_client(domain: str) -> PyJWKClient:
-    return PyJWKClient(f"https://{domain}/.well-known/jwks.json", cache_jwk_set=True)
+    # Keep ordinary session checks local and bound the first request after a
+    # cache refresh. An unavailable Clerk JWKS endpoint must not hold up the
+    # dashboard's auth bootstrap for the library's 30-second default timeout.
+    return PyJWKClient(
+        f"https://{domain}/.well-known/jwks.json",
+        cache_jwk_set=True,
+        lifespan=3600,
+        timeout=5,
+    )
 
 
 def _authorized_parties() -> set[str]:
