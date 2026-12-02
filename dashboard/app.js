@@ -5187,9 +5187,14 @@
 
   async function initializeClerk() {
     try {
-      const response = await authClient.request('/auth/clerk/config', { cache: 'no-store' });
-      if (!response.ok) return;
-      const config = await response.json();
+      let config = window.JobBeeperClerkConfigPromise
+        ? await window.JobBeeperClerkConfigPromise
+        : null;
+      if (!config) {
+        const response = await authClient.request('/auth/clerk/config', { cache: 'no-store' });
+        if (!response.ok) return;
+        config = await response.json();
+      }
       if (!config.enabled || !config.publishable_key || !config.frontend_api) return;
       clerkEnabled = true;
       const domain = String(config.frontend_api).replace(/[^a-zA-Z0-9.:-]/g, '');

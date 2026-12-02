@@ -3,6 +3,14 @@
   const api = factory();
   if (typeof module === 'object' && module.exports) module.exports = api;
   if (root) root.JobBeeperAuth = api;
+  if (root && typeof root.fetch === 'function' && root.location?.origin) {
+    // Start the public Clerk config request as soon as auth.js is parsed so it
+    // can overlap with onboarding.js and the larger dashboard app.js download.
+    root.JobBeeperClerkConfigPromise = root.fetch(
+      new URL('/api/auth/clerk/config', root.location.origin),
+      { cache: 'no-store', credentials: 'same-origin' },
+    ).then(response => response.ok ? response.json() : null).catch(() => null);
+  }
 })(typeof window !== 'undefined' ? window : (typeof globalThis !== 'undefined' ? globalThis : this), function () {
   'use strict';
 
