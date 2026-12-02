@@ -5,8 +5,6 @@
    WCAG AAA Contrast · Zero Gradients · Controlled Tonal Depth · Refined Geometry
    ========================================================================== */
 
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
-
 /* Author display rules must never override the semantic HTML hidden state. */
 [hidden] {
   display: none !important;
@@ -43,6 +41,8 @@
   /* Semantic Color System */
   --accent-primary: #3b82f6;
   --accent-hover: #60a5fa;
+  --accent-button: #1d4ed8;
+  --accent-button-hover: #1e40af;
   --accent-subtle: rgba(59, 130, 246, 0.12);
   --accent-border: rgba(59, 130, 246, 0.3);
 
@@ -92,6 +92,8 @@
   /* Semantic Color System */
   --accent-primary: #356fe8;
   --accent-hover: #2557c7;
+  --accent-button: #1d4ed8;
+  --accent-button-hover: #1e40af;
   --accent-subtle: rgba(53, 111, 232, 0.09);
   --accent-border: rgba(53, 111, 232, 0.25);
 
@@ -1748,12 +1750,12 @@ a:hover {
 }
 
 .btn-pill-primary {
-  background: var(--accent-primary);
-  border-color: var(--accent-primary);
+  background: var(--accent-button);
+  border-color: var(--accent-button);
   color: #fff;
 }
 
-.btn-pill-primary:hover { background: var(--accent-hover); }
+.btn-pill-primary:hover { background: var(--accent-button-hover); border-color: var(--accent-button-hover); }
 .btn-pill-secondary:hover { background: var(--bg-hover); }
 .btn-pill:disabled { opacity: .5; cursor: not-allowed; }
 
@@ -1763,7 +1765,7 @@ a:hover {
   justify-content: center;
   gap: var(--space-6);
   padding: 6px var(--space-14);
-  background-color: var(--accent-primary);
+  background-color: var(--accent-button);
   color: #ffffff !important;
   border-radius: var(--radius-sm);
   font-size: 12px;
@@ -1773,7 +1775,7 @@ a:hover {
 }
 
 .btn-action-primary:hover {
-  background-color: var(--accent-hover);
+  background-color: var(--accent-button-hover);
   color: #ffffff !important;
   text-decoration: none;
   box-shadow: 0 2px 8px rgba(59, 130, 246, 0.35);
@@ -2562,13 +2564,13 @@ html[data-theme="dark"] #clerkSignInMount { color-scheme: dark; }
 }
 #clerkSignInMount .cl-formButtonPrimary {
   color: #fff !important;
-  background-color: var(--accent-primary) !important;
-  border-color: var(--accent-primary) !important;
+  background-color: var(--accent-button) !important;
+  border-color: var(--accent-button) !important;
 }
 #clerkSignInMount .cl-formButtonPrimary * { color: #fff !important; }
 #clerkSignInMount .cl-formButtonPrimary:hover:not(:disabled) {
-  background-color: var(--accent-hover) !important;
-  border-color: var(--accent-hover) !important;
+  background-color: var(--accent-button-hover) !important;
+  border-color: var(--accent-button-hover) !important;
 }
 #clerkSignInMount .cl-footerActionLink { color: var(--accent-primary) !important; }
 #clerkSignInMount :is(button, a):focus-visible {
