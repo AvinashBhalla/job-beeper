@@ -1006,7 +1006,7 @@
   // =========================================================================
   // 6. Tag Input Component Implementation
   // =========================================================================
-  function initTagInput(containerId, inputId, initialTags = [], { catalogOnly = false } = {}) {
+  function initTagInput(containerId, inputId, initialTags = [], { catalogOnly = false, roleTitleHelp = false } = {}) {
     const container = $(containerId);
     const input = $(inputId);
     if (!container || !input) return null;
@@ -5428,7 +5428,7 @@
     void populateRoleCategoryFilterOptions();
 
     document.querySelectorAll('.user-only-setting').forEach(el => { el.hidden = state.isAdmin; });
-    initTagInput('rolesTagContainer', 'rolesInput', [], { catalogOnly: true });
+    initTagInput('rolesTagContainer', 'rolesInput', [], { catalogOnly: true, roleTitleHelp: !state.isAdmin });
     initTagInput('locationsTagContainer', 'locationsInput', [], { catalogOnly: true });
     initTagInput('skillsTagContainer', 'skillsInput', [], { catalogOnly: true });
     for (const [containerId, inputId] of Object.values(PROFILE_MODE_LOCATION_INPUTS)) {
