@@ -899,7 +899,7 @@ class MatcherTests(unittest.TestCase):
                 )
                 self.assertEqual(upsert_jobs([first]), 1)
                 self.assertEqual(upsert_jobs([second]), 1)
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     rows = conn.execute("""
                         SELECT source, canonical_opportunity_id
                         FROM jobs
@@ -929,14 +929,14 @@ class MatcherTests(unittest.TestCase):
                 )
                 self.assertEqual(upsert_jobs([job]), 1)
 
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     conn.execute("DELETE FROM job_evaluations")
                     conn.commit()
 
                 count = radar.backfill_job_evaluations(BASE_CONFIG)
                 self.assertEqual(count, 1)
 
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     row = conn.execute("""
                         SELECT match, score, alertable
                         FROM job_evaluations
@@ -962,7 +962,7 @@ class MatcherTests(unittest.TestCase):
                     "unknown", "same listing metadata",
                 )
                 self.assertEqual(upsert_jobs([job]), 1)
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     row = conn.execute("SELECT status FROM notification_ledger").fetchone()
                 self.assertEqual(row[0], "pending")
             finally:
@@ -1013,7 +1013,7 @@ class MatcherTests(unittest.TestCase):
 
                 radar.refresh_notification_decisions(BASE_CONFIG)
 
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     row = conn.execute("""
                         SELECT e.match, e.alertable,
                                e.experience_min_years, e.experience_max_years
@@ -1159,7 +1159,7 @@ class MatcherTests(unittest.TestCase):
 
                 self.assertEqual(radar.upsert_jobs([second], BASE_CONFIG), 0)
 
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     row = conn.execute(
                         "SELECT discovered_at, discovery_latency_seconds FROM jobs WHERE id=1"
                     ).fetchone()
@@ -1214,7 +1214,7 @@ class MatcherTests(unittest.TestCase):
                     second["discovery_latency_seconds"] = 300
                     self.assertEqual(upsert_jobs([second], BASE_CONFIG), 0)
 
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     row = conn.execute(
                         "SELECT source_posted_at, posted_precision FROM jobs WHERE id=1"
                     ).fetchone()
@@ -1240,7 +1240,7 @@ class MatcherTests(unittest.TestCase):
                 invalid_posted_at = radar.iso(
                     radar.parse_relative(job["discovered_at"]) + timedelta(minutes=5)
                 )
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     conn.execute(
                         "UPDATE jobs SET source_posted_at=?, posted_precision='minute', "
                         "discovery_latency_seconds=0 WHERE id=1",
@@ -1249,7 +1249,7 @@ class MatcherTests(unittest.TestCase):
                     conn.commit()
 
                 radar.init_db()
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     row = conn.execute(
                         "SELECT source_posted_at, posted_precision, discovery_latency_seconds "
                         "FROM jobs WHERE id=1"
@@ -1343,7 +1343,7 @@ class MatcherTests(unittest.TestCase):
                     None, "unknown", "Build Python services. Experience 1-2 years.",
                 )
                 self.assertEqual(upsert_jobs([job], BASE_CONFIG), 1)
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     global_evaluation = conn.execute(
                         "SELECT match, score, reasons_json, experience_min_years, "
                         "experience_max_years, alertable FROM job_evaluations WHERE job_id=1"
@@ -1443,7 +1443,7 @@ class MatcherTests(unittest.TestCase):
                 )
                 self.assertEqual(upsert_jobs([job], BASE_CONFIG), 1)
                 self.assertEqual(radar.refresh_notification_decisions(BASE_CONFIG), 1)
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     row = conn.execute(
                         "SELECT status, decision_reason_json FROM notification_ledger"
                     ).fetchone()
@@ -1465,7 +1465,7 @@ class MatcherTests(unittest.TestCase):
                 )
                 self.assertEqual(upsert_jobs([job], BASE_CONFIG), 1)
                 self.assertEqual(radar.refresh_notification_decisions(BASE_CONFIG), 1)
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     row = conn.execute(
                         "SELECT status, candidate_job_id FROM notification_ledger"
                     ).fetchone()
@@ -1489,7 +1489,7 @@ class MatcherTests(unittest.TestCase):
                 self.assertEqual(upsert_jobs([job], BASE_CONFIG), 1)
                 self.assertEqual(radar.refresh_notification_decisions(BASE_CONFIG), 1)
 
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     persisted = conn.execute("""
                         SELECT e.match, e.score, e.alertable, nl.status,
                                nl.decision_reason_json
@@ -1543,7 +1543,7 @@ class MatcherTests(unittest.TestCase):
                     1,
                 )
 
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     row = conn.execute("""
                         SELECT status, candidate_job_id
                         FROM notification_ledger
@@ -1565,7 +1565,7 @@ class MatcherTests(unittest.TestCase):
                     1,
                 )
 
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     row = conn.execute("""
                         SELECT status, candidate_job_id
                         FROM notification_ledger
@@ -1602,7 +1602,7 @@ class MatcherTests(unittest.TestCase):
                     1,
                 )
 
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     row = conn.execute("""
                         SELECT status, canonical_opportunity_id
                         FROM notification_ledger
@@ -1624,7 +1624,7 @@ class MatcherTests(unittest.TestCase):
                 )
                 self.assertEqual(upsert_jobs([new_job], BASE_CONFIG), 1)
 
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     row = conn.execute("""
                         SELECT canonical_opportunity_id
                         FROM jobs
@@ -1636,7 +1636,7 @@ class MatcherTests(unittest.TestCase):
                 changed = radar.refresh_notification_decisions(BASE_CONFIG)
                 self.assertEqual(changed, 1)
 
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     row = conn.execute("""
                         SELECT status, candidate_job_id
                         FROM notification_ledger
@@ -1661,7 +1661,7 @@ class MatcherTests(unittest.TestCase):
                 )
                 self.assertEqual(upsert_jobs([job], BASE_CONFIG), 1)
                 self.assertEqual(radar.refresh_notification_decisions(BASE_CONFIG), 1)
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     row = conn.execute(
                         "SELECT status, candidate_job_id FROM notification_ledger"
                     ).fetchone()
@@ -1683,7 +1683,7 @@ class MatcherTests(unittest.TestCase):
                 )
                 self.assertEqual(upsert_jobs([job], BASE_CONFIG), 1)
 
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     row = conn.execute(
                         "SELECT alertable FROM job_evaluations WHERE job_id=1"
                     ).fetchone()
@@ -1698,7 +1698,7 @@ class MatcherTests(unittest.TestCase):
                 # persisted evaluation.
                 self.assertEqual(radar.refresh_job_evaluations(relaxed), 0)
 
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     row = conn.execute(
                         "SELECT alertable FROM job_evaluations WHERE job_id=1"
                     ).fetchone()
@@ -1718,7 +1718,7 @@ class MatcherTests(unittest.TestCase):
                     "unknown", "Build Python services. 2 years experience.",
                 )
                 self.assertEqual(upsert_jobs([job], BASE_CONFIG), 1)
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     old = "2026-10-01T00:00:00+00:00"
                     conn.execute(
                         "UPDATE jobs SET source_posted_at=?, posted_precision=? WHERE id=1",
@@ -1726,7 +1726,7 @@ class MatcherTests(unittest.TestCase):
                     )
                     conn.commit()
                 self.assertEqual(radar.refresh_notification_decisions(BASE_CONFIG), 1)
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     row = conn.execute(
                         "SELECT status FROM notification_ledger"
                     ).fetchone()
@@ -1746,11 +1746,11 @@ class MatcherTests(unittest.TestCase):
                     "unknown", "same listing metadata",
                 )
                 self.assertEqual(upsert_jobs([job]), 1)
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     conn.execute("DELETE FROM notification_ledger")
                     conn.commit()
                 radar.backfill_notification_ledger()
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     row = conn.execute("SELECT status FROM notification_ledger").fetchone()
                 self.assertEqual(row[0], "suppressed")
             finally:
@@ -1773,7 +1773,7 @@ class MatcherTests(unittest.TestCase):
                     "unknown", "same listing metadata",
                 )
                 self.assertEqual(upsert_jobs([first, second]), 2)
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     ids = [row[0] for row in conn.execute(
                         "SELECT canonical_opportunity_id FROM jobs ORDER BY id"
                     ).fetchall()]
@@ -2209,7 +2209,7 @@ class MatcherTests(unittest.TestCase):
                 self.assertNotIn("Authorization", kwargs["headers"])
                 self.assertEqual(kwargs["headers"]["Accept"], "application/json")
                 self.assertEqual(kwargs["timeout"], 20)
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     state = conn.execute(
                         "SELECT feed_updated_at, jobs_count FROM source_feed_state WHERE source='naukri'"
                     ).fetchone()
@@ -2390,7 +2390,7 @@ class MatcherTests(unittest.TestCase):
                     self.assertEqual(
                         radar.refresh_notification_decisions(BASE_CONFIG), 1
                     )
-                    with sqlite3.connect(radar.DB_PATH) as conn:
+                    with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                         status, reasons = conn.execute(
                             "SELECT status, decision_reason_json FROM notification_ledger"
                         ).fetchone()
@@ -2415,7 +2415,7 @@ class MatcherTests(unittest.TestCase):
                     None, "unknown", "Build Python services. 2 years experience.",
                 )
                 self.assertEqual(upsert_jobs([job], BASE_CONFIG), 1)
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     conn.execute(
                         "UPDATE jobs SET source_posted_at='not-a-timestamp'"
                     )
@@ -2424,7 +2424,7 @@ class MatcherTests(unittest.TestCase):
                 self.assertEqual(
                     radar.refresh_notification_decisions(BASE_CONFIG), 1
                 )
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     status, reasons = conn.execute(
                         "SELECT status, decision_reason_json FROM notification_ledger"
                     ).fetchone()
@@ -2813,7 +2813,7 @@ class MatcherTests(unittest.TestCase):
                 old_time = radar.iso(radar.now() - timedelta(minutes=20))
                 recent_time = radar.iso(radar.now() - timedelta(minutes=5))
                 legacy_reason = json.dumps(["explicit experience required for alerts"])
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     old_id = conn.execute(
                         "SELECT canonical_opportunity_id FROM jobs WHERE source_job_id='li-policy-old'"
                     ).fetchone()[0]
@@ -2846,7 +2846,7 @@ class MatcherTests(unittest.TestCase):
                     radar.suppress_preexisting_unknown_experience_pending_notifications(),
                     1,
                 )
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     rows = dict(conn.execute(
                         "SELECT canonical_opportunity_id, status FROM notification_ledger"
                     ).fetchall())
@@ -3660,7 +3660,7 @@ class MatcherTests(unittest.TestCase):
                 self.assertEqual(upsert_jobs([job], config), 1)
                 self.assertEqual(radar.refresh_notification_decisions(config), 1)
 
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     conn.row_factory = sqlite3.Row
                     persisted = conn.execute(
                         """
@@ -3742,7 +3742,7 @@ class DedupeCandidatesSourceCoverageTests(unittest.TestCase):
             original_db = radar.DB_PATH
             try:
                 radar.DB_PATH = Path(tmp) / "jobs.db"
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     conn.execute("""
                         CREATE TABLE jobs (
                             id INTEGER PRIMARY KEY,
@@ -3922,7 +3922,7 @@ class SourceRequestMetricsTests(unittest.TestCase):
                     patch.object(radar, "source_state", runtime_state),
                 ):
                     radar.run_source("workday", {})
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     row = conn.execute(
                         "SELECT outcome,collector_duration_ms,request_duration_ms_total,"
                         "request_latency_buckets_json FROM source_runs WHERE source='workday'"
@@ -3939,7 +3939,7 @@ class SourceRequestMetricsTests(unittest.TestCase):
             original_db = radar.DB_PATH
             try:
                 radar.DB_PATH = Path(tmp) / "jobs.sqlite3"
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     conn.execute("""
                         CREATE TABLE source_runs (
                             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -3953,7 +3953,7 @@ class SourceRequestMetricsTests(unittest.TestCase):
                     """)
                 with patch.object(radar, "DEFAULT_CONFIG_PATH", Path(radar.__file__).with_name("config.json")):
                     radar.init_db()
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     columns = {row[1] for row in conn.execute("PRAGMA table_info(source_runs)")}
                 self.assertTrue({
                     "request_duration_ms_min", "request_duration_ms_max",
@@ -3989,7 +3989,7 @@ class SourceRequestMetricsTests(unittest.TestCase):
                     patch("v2.telegram.credentials_available", return_value=False),
                 ):
                     radar.run_source("greenhouse", {})
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     row = conn.execute(
                         "SELECT outcome, boards_attempted, boards_succeeded, boards_failed, "
                         "collector_duration_ms, shadow_duration_ms, upsert_duration_ms, "
@@ -4427,7 +4427,7 @@ class NaukriRelayFreshnessTests(unittest.TestCase):
         self.assertIsNone(jobs[0]["discovery_latency_seconds"])
 
         radar.upsert_jobs(jobs, BASE_CONFIG)
-        with sqlite3.connect(radar.DB_PATH) as conn:
+        with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
             row = conn.execute(
                 "SELECT discovered_at, first_seen_at, last_seen_at FROM jobs "
                 "WHERE source='naukri' AND source_job_id='naukri-1'"
@@ -4473,7 +4473,7 @@ class NaukriRelayFreshnessTests(unittest.TestCase):
             "last_seen_at": radar.iso(first_seen + radar.dt.timedelta(minutes=1)),
         }
         radar.upsert_jobs([older_observation], BASE_CONFIG)
-        with sqlite3.connect(radar.DB_PATH) as conn:
+        with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
             saved = conn.execute(
                 "SELECT discovered_at, last_seen_at FROM jobs "
                 "WHERE source='naukri' AND source_job_id='naukri-monotonic'"
@@ -4484,7 +4484,7 @@ class NaukriRelayFreshnessTests(unittest.TestCase):
     def test_rejects_stale_snapshot_and_keeps_last_good_feed_metadata(self):
         first = self._payload(age_seconds=60)
         self._collect(first)
-        with sqlite3.connect(radar.DB_PATH) as conn:
+        with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
             before = conn.execute(
                 "SELECT feed_updated_at, payload_sha256, jobs_count FROM source_feed_state WHERE source='naukri'"
             ).fetchone()
@@ -4493,7 +4493,7 @@ class NaukriRelayFreshnessTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "snapshot is stale"):
             self._collect(stale)
 
-        with sqlite3.connect(radar.DB_PATH) as conn:
+        with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
             after = conn.execute(
                 "SELECT feed_updated_at, payload_sha256, jobs_count FROM source_feed_state WHERE source='naukri'"
             ).fetchone()
@@ -4542,7 +4542,7 @@ class NaukriRelayFreshnessTests(unittest.TestCase):
         }
         self._collect(same_jobs_new_relay_run)
 
-        with sqlite3.connect(radar.DB_PATH) as conn:
+        with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
             state = conn.execute(
                 "SELECT jobs_count, snapshot_unchanged, feed_age_seconds "
                 "FROM source_feed_state WHERE source='naukri'"
@@ -4581,7 +4581,7 @@ class NaukriRelayFreshnessTests(unittest.TestCase):
             self.assertEqual(radar.upsert_jobs([job], BASE_CONFIG), 1)
             extract.assert_called_once()
 
-        with sqlite3.connect(radar.DB_PATH) as conn:
+        with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
             stored_version = conn.execute(
                 "SELECT experience_extraction_version FROM jobs "
                 "WHERE source='naukri' AND source_job_id='naukri-experience-cache'"
@@ -4616,7 +4616,7 @@ class NaukriRelayFreshnessTests(unittest.TestCase):
         # A parser-version bump forces one fresh extraction even when source
         # text is unchanged; future parser upgrades can therefore be rolled
         # out without relying on description edits to refresh stored values.
-        with sqlite3.connect(radar.DB_PATH) as conn:
+        with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
             conn.execute(
                 "UPDATE jobs SET experience_extraction_version=0 "
                 "WHERE source='naukri' AND source_job_id='naukri-experience-cache'"
@@ -4628,7 +4628,7 @@ class NaukriRelayFreshnessTests(unittest.TestCase):
         ) as extract:
             radar.upsert_jobs([unchanged], BASE_CONFIG)
             extract.assert_called_once()
-        with sqlite3.connect(radar.DB_PATH) as conn:
+        with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
             stored_version = conn.execute(
                 "SELECT experience_extraction_version FROM jobs "
                 "WHERE source='naukri' AND source_job_id='naukri-experience-cache'"
@@ -4661,7 +4661,7 @@ class NaukriRelayFreshnessTests(unittest.TestCase):
             radar.upsert_jobs([verified_result], BASE_CONFIG)
             extract.assert_called_once()
 
-        with sqlite3.connect(radar.DB_PATH) as conn:
+        with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
             stored = conn.execute(
                 "SELECT experience_min_years, experience_max_years, experience_provenance, experience_confidence "
                 "FROM jobs WHERE source='naukri' AND source_job_id='naukri-experience-cache'"
@@ -4695,7 +4695,7 @@ class NaukriRelayFreshnessTests(unittest.TestCase):
         job["discovered_at"] = radar.iso(first_seen)
         radar.upsert_jobs([job], BASE_CONFIG)
 
-        with sqlite3.connect(radar.DB_PATH) as conn:
+        with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
             conn.execute("""
                 CREATE TRIGGER reject_replay_description_write BEFORE UPDATE OF description ON jobs
                 BEGIN
@@ -4708,7 +4708,7 @@ class NaukriRelayFreshnessTests(unittest.TestCase):
             radar.upsert_jobs([repeated], BASE_CONFIG)
             evaluate.assert_not_called()
 
-        with sqlite3.connect(radar.DB_PATH) as conn:
+        with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
             last_seen = conn.execute(
                 "SELECT last_seen_at FROM jobs WHERE source='naukri' AND source_job_id='naukri-2'"
             ).fetchone()[0]
@@ -4727,7 +4727,7 @@ class SourceStatusPersistenceTests(unittest.TestCase):
             original_db = radar.DB_PATH
             try:
                 radar.DB_PATH = Path(tmp) / "jobs.db"
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     conn.execute("""
                         CREATE TABLE source_runs (
                             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -4893,7 +4893,7 @@ class SourceLatencySummaryTests(unittest.TestCase):
             original_db = radar.DB_PATH
             try:
                 radar.DB_PATH = Path(tmp) / "jobs.db"
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     conn.execute("""
                         CREATE TABLE jobs (
                             source TEXT NOT NULL,
@@ -4924,7 +4924,7 @@ class SourceLatencySummaryTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "jobs.db"
             detected_at = radar.now() - radar.dt.timedelta(minutes=2)
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 conn.execute("""
                     CREATE TABLE source_runs (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -4960,7 +4960,7 @@ class SourceLatencySummaryTests(unittest.TestCase):
             try:
                 radar.DB_PATH = db_path
                 radar.init_db()
-                with sqlite3.connect(db_path) as conn:
+                with closing(sqlite3.connect(db_path)) as conn, conn:
                     columns = {
                         row[1] for row in conn.execute("PRAGMA table_info(source_runs)")
                     }
@@ -4995,7 +4995,7 @@ class SourceLatencySummaryTests(unittest.TestCase):
     def test_run_source_records_429_caught_inside_collector_as_partial_success(self):
         with TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "jobs.db"
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 conn.execute("""
                     CREATE TABLE source_runs (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -5092,7 +5092,7 @@ class SourceLatencySummaryTests(unittest.TestCase):
                     patch("v2.telegram.credentials_available", return_value=False),
                 ):
                     radar.run_source("linkedin", {})
-                    with sqlite3.connect(db_path) as conn:
+                    with closing(sqlite3.connect(db_path)) as conn, conn:
                         row = conn.execute(
                             """
                             SELECT jobs_seen, new_jobs, outcome, http_status,
@@ -5127,7 +5127,7 @@ class SourceLatencySummaryTests(unittest.TestCase):
     def test_run_source_persists_sanitized_429_and_preserves_cooldown(self):
         with TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "jobs.db"
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 conn.execute("""
                     CREATE TABLE source_runs (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -5200,7 +5200,7 @@ class SourceLatencySummaryTests(unittest.TestCase):
                     patch.object(radar, "_linkedin_cooldown_remaining", return_value=599.0),
                 ):
                     radar.run_source("linkedin", {})
-                    with sqlite3.connect(db_path) as conn:
+                    with closing(sqlite3.connect(db_path)) as conn, conn:
                         row = conn.execute(
                             """
                             SELECT error, run_id, outcome, duration_seconds, error_type,
@@ -5287,7 +5287,7 @@ class LinkedInCooldownPersistenceTests(unittest.TestCase):
         detected_at = radar.now() - radar.dt.timedelta(minutes=3)
         self._record_429(detected_at, 600, retry_after_seconds=900)
 
-        with sqlite3.connect(radar.DB_PATH) as conn:
+        with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
             row = conn.execute(
                 "SELECT http_status, cooldown_seconds, retry_after_seconds, "
                 "rate_limit_detected_at FROM source_runs WHERE source='linkedin'"
@@ -5377,7 +5377,7 @@ class SourceRegistryApiCoverageTests(unittest.TestCase):
             original_db = radar.DB_PATH
             try:
                 radar.DB_PATH = Path(tmp) / "jobs.db"
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     conn.execute("""
                         CREATE TABLE source_runs (
                             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -5441,7 +5441,7 @@ class SourceRegistryApiCoverageTests(unittest.TestCase):
             original_db = radar.DB_PATH
             try:
                 radar.DB_PATH = Path(tmp) / "jobs.db"
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     conn.execute("""
                         CREATE TABLE jobs (
                             source TEXT NOT NULL,
@@ -5466,7 +5466,7 @@ class SourceRegistryApiCoverageTests(unittest.TestCase):
             original_db = radar.DB_PATH
             try:
                 radar.DB_PATH = Path(tmp) / "jobs.db"
-                with sqlite3.connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     conn.execute("""
                         CREATE TABLE jobs (
                             id INTEGER PRIMARY KEY,
@@ -5626,7 +5626,7 @@ class InitialSourceBaselineMarkerTests(unittest.TestCase):
         return job
 
     def _flag(self, source, source_id):
-        with sqlite3.connect(radar.DB_PATH) as conn:
+        with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
             row = conn.execute(
                 "SELECT source_initial_baseline FROM jobs WHERE source=? AND source_job_id=?",
                 (source, source_id),
@@ -5711,7 +5711,7 @@ class InitialSourceBaselineMarkerTests(unittest.TestCase):
         # Greenhouse row for the same canonical opportunity stays untouched.
         self.assertEqual(self._flag("lever", "same-opportunity"), 1)
         self.assertEqual(self._flag("greenhouse", "existing-1"), 0)
-        with sqlite3.connect(radar.DB_PATH) as conn:
+        with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
             canonical_ids = conn.execute(
                 "SELECT COUNT(DISTINCT canonical_opportunity_id) FROM jobs"
             ).fetchone()[0]
@@ -5730,7 +5730,7 @@ class InitialSourceBaselineMarkerTests(unittest.TestCase):
     def test_legacy_jobs_table_migration_adds_baseline_column_default_zero(self):
         with TemporaryDirectory() as tmp:
             database = Path(tmp) / "legacy.sqlite3"
-            with sqlite3.connect(database) as conn:
+            with closing(sqlite3.connect(database)) as conn, conn:
                 conn.execute("""
                     CREATE TABLE jobs (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -5759,7 +5759,7 @@ class InitialSourceBaselineMarkerTests(unittest.TestCase):
             try:
                 radar.DB_PATH = database
                 radar.init_db()
-                with sqlite3.connect(database) as conn:
+                with closing(sqlite3.connect(database)) as conn, conn:
                     columns = {
                         row[1] for row in conn.execute("PRAGMA table_info(jobs)")
                     }
@@ -6013,7 +6013,7 @@ class LeverInitialSnapshotBaselineTests(unittest.TestCase):
         )
 
     def _ledger_rows(self):
-        with sqlite3.connect(radar.DB_PATH) as conn:
+        with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
             return conn.execute(
                 "SELECT nl.canonical_opportunity_id, nl.status, nl.baseline_suppressed, "
                 "j.source, j.source_job_id "
@@ -6094,7 +6094,7 @@ class LeverInitialSnapshotBaselineTests(unittest.TestCase):
         lever_job["discovered_at"] = radar.iso(new_started)
         radar.upsert_jobs([lever_job], self.config)
 
-        with sqlite3.connect(radar.DB_PATH) as conn:
+        with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
             rows = conn.execute(
                 "SELECT COUNT(DISTINCT canonical_opportunity_id), "
                 "MIN(first_seen_at), MAX(first_seen_at) FROM jobs"
@@ -6108,7 +6108,7 @@ class LeverInitialSnapshotBaselineTests(unittest.TestCase):
             radar.suppress_initial_source_snapshot_alerts("lever", new_started),
             0,
         )
-        with sqlite3.connect(radar.DB_PATH) as conn:
+        with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
             flag = conn.execute(
                 "SELECT baseline_suppressed FROM notification_ledger"
             ).fetchone()[0]
@@ -6124,7 +6124,7 @@ class LeverInitialSnapshotBaselineTests(unittest.TestCase):
     def test_legacy_notification_ledger_migration_adds_baseline_flag(self):
         with TemporaryDirectory() as tmp:
             db = Path(tmp) / "legacy.db"
-            with sqlite3.connect(db) as conn:
+            with closing(sqlite3.connect(db)) as conn, conn:
                 conn.execute("""
                     CREATE TABLE notification_ledger (
                         canonical_opportunity_id INTEGER PRIMARY KEY,
@@ -6149,7 +6149,7 @@ class LeverInitialSnapshotBaselineTests(unittest.TestCase):
             try:
                 radar.DB_PATH = db
                 radar.init_db()
-                with sqlite3.connect(db) as conn:
+                with closing(sqlite3.connect(db)) as conn, conn:
                     columns = {row[1] for row in conn.execute("PRAGMA table_info(notification_ledger)")}
                     value = conn.execute(
                         "SELECT status, baseline_suppressed FROM notification_ledger "
@@ -6413,13 +6413,13 @@ class WorkdayCollectorTests(unittest.TestCase):
             radar.source_state["workday"]["pending_board_states"]["nvidia:NVIDIAExternalCareerSite"]["truncated_reason"],
             "empty_page_before_reported_total_cap_requires_review",
         )
-        with sqlite3.connect(radar.DB_PATH) as conn:
+        with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
             self.assertEqual(
                 conn.execute("SELECT COUNT(*) FROM workday_board_poll_state").fetchone()[0],
                 0,
             )  # Pending cursor is not persisted before the job upsert transaction.
         radar._workday_commit_pending_board_states()
-        with sqlite3.connect(radar.DB_PATH) as conn:
+        with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
             row = conn.execute(
                 "SELECT next_inventory_offset,inventory_complete,truncated_reason FROM workday_board_poll_state WHERE board_key=?",
                 ("nvidia:NVIDIAExternalCareerSite",),
@@ -6467,7 +6467,7 @@ class WorkdayCollectorTests(unittest.TestCase):
         pending = radar.source_state["workday"]["pending_board_states"][board_key]
         self.assertEqual(pending["next_inventory_offset"], 60)
         radar._workday_commit_pending_board_states()
-        with sqlite3.connect(radar.DB_PATH) as conn:
+        with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
             row = conn.execute(
                 "SELECT next_inventory_offset FROM workday_board_poll_state WHERE board_key=?",
                 (board_key,),
@@ -6702,7 +6702,7 @@ class WorkdayCollectorTests(unittest.TestCase):
         self.assertIsNotNone(board["next_inventory_due_at"])
 
     def test_workday_old_inventory_table_migrates_facet_queue_columns(self):
-        with sqlite3.connect(radar.DB_PATH) as conn:
+        with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
             conn.execute("DROP TABLE workday_board_poll_state")
             conn.execute("""CREATE TABLE workday_board_poll_state (
                 board_key TEXT PRIMARY KEY,
@@ -6721,7 +6721,7 @@ class WorkdayCollectorTests(unittest.TestCase):
         self.assertEqual(state["facet_queue"], [])
         self.assertEqual(state["active_facets"], {})
         self.assertFalse(state["facet_partition_started"])
-        with sqlite3.connect(radar.DB_PATH) as conn:
+        with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
             columns = {row[1] for row in conn.execute("PRAGMA table_info(workday_board_poll_state)")}
         self.assertTrue({"facet_queue_json", "active_facets_json", "active_facet_depth", "active_facet_query", "facet_partition_started"}.issubset(columns))
 
@@ -6852,7 +6852,7 @@ class WorkdayCollectorTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             database = Path(tmp) / "jobs.db"
             detected_at = radar.iso(radar.now() - timedelta(seconds=60))
-            with sqlite3.connect(database) as conn:
+            with closing(sqlite3.connect(database)) as conn, conn:
                 conn.execute("""CREATE TABLE source_runs (
                     id INTEGER PRIMARY KEY, source TEXT, http_status INTEGER,
                     rate_limit_detected_at TEXT, finished_at TEXT,

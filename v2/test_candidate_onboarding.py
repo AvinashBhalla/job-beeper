@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 import tempfile
 import time
 import unittest
@@ -61,7 +62,7 @@ class CandidateOnboardingApiTests(unittest.TestCase):
         }
 
     def _mark_resume_processed(self, user_id, processed_at=None):
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute(
                 "UPDATE candidate_profiles SET resume_processed_at=? WHERE user_id=?",
                 (time.time() if processed_at is None else processed_at, user_id),
@@ -280,7 +281,7 @@ class CandidateOnboardingApiTests(unittest.TestCase):
         self.assertEqual(state["profile"]["name"], "Updated Candidate")
         self.assertEqual(state["profile"]["phone"], "+12025550100")
         self.assertEqual(state["profile"]["certifications"], ["Cloud Certificate"])
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             profile_json = conn.execute(
                 "SELECT profile_json FROM candidate_profiles WHERE user_id=?", (user_id,)
             ).fetchone()[0]

@@ -4385,6 +4385,16 @@ def _linkedin_job_description(url: str, *, title: str = "", company: str = "") -
         soup = BeautifulSoup(response.text, "html.parser")
         candidates: list[str] = []
         detail_body_candidates: list[str] = []
+        # LinkedIn's structured experience range is often rendered in the
+        # unified job header, outside the description body. Read only those
+        # labeled insight containers so incidental years elsewhere on the page
+        # cannot be mistaken for the employer's experience requirement.
+        experience_insights = soup.select(
+            "div.job-details-jobs-unified-top-card__job-insight"
+        )
+        labeled_experience = extract_linkedin_labeled_experience(
+            " ".join(node.get_text(" ", strip=True) for node in experience_insights)
+        )
 
         # Prefer JSON-LD JobPosting descriptions when available. This is
         # independent of LinkedIn's frequently changing CSS classes.
@@ -4450,11 +4460,19 @@ def _linkedin_job_description(url: str, *, title: str = "", company: str = "") -
 
         unique = list(dict.fromkeys(text for text in candidates if text))
         if unique:
+            # Meta descriptions and OpenGraph summaries can mention the word
+            # "experience" without containing the job requirements. Prefer
+            # complete posting bodies (including JSON-LD JobPosting content)
+            # before considering any page-level summary fallback.
+            full_details = list(dict.fromkeys(
+                text for text in detail_body_candidates if text
+            ))
+            source_pool = full_details or unique
             with_experience = [
-                text for text in unique
+                text for text in source_pool
                 if re.search(r"\bexperience\b", text, re.I)
             ]
-            pool = with_experience or unique
+            pool = with_experience or source_pool
             selected = max(pool, key=len)[:MAX_JOB_DESCRIPTION_CHARS]
             # LinkedIn sometimes renders its Experience field outside the
             # description element. Preserve that structured field explicitly
@@ -4560,6 +4578,8 @@ def enrich_linkedin_job(job: dict[str, Any]) -> dict[str, Any]:
     )
     source_details["linkedin_detail_extraction_version"] = 2
     source_details.pop("linkedin_detail_retry_at", None)
+    source_details.pop("description_is_excerpt", None)
+    source_details.pop("linkedin_listing_preview", None)
     source_details = merge_description_skills(source_details, job["description"])
     job["source_details"] = source_details
 

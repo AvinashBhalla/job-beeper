@@ -12,7 +12,6 @@ import math
 import os
 import re
 from typing import Any
-from v2.skills_extractor import description_to_text
 from urllib.parse import urlsplit
 
 import requests
@@ -295,7 +294,17 @@ def normalize_provider_job(item: dict[str, Any]) -> dict[str, Any] | None:
                 labels.append(label)
     location_text = "; ".join(labels) or str(item.get("location_raw") or item.get("location_type") or "Unspecified").strip()
 
-    description = description_to_text(item.get("description"))
+    description = item.get("description")
+    if not isinstance(description, str):
+        description = ""
+    description_format = (
+        "html"
+        if re.search(r"(?is)<(?:p|div|ul|ol|li|br|h[1-6]|section|article|strong|b)\b", description)
+        else "plain"
+    )
+    skills = item.get("skills", item.get("key_skills", []))
+    key_skills = skills if isinstance(skills, list) else []
+    minimum_experience = item.get("minimum_experience")
     provider = str(item.get("job_board") or "unknown").strip().lower()
     posted_at, precision = parse_posted_at(item.get("date_posted"))
     source_details = {

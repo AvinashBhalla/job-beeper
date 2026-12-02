@@ -1,6 +1,7 @@
 import json
 import os
 import sqlite3
+from contextlib import closing
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -103,7 +104,7 @@ class GeminiValidationTests(unittest.TestCase):
                     self.assertEqual(first["called"], 1)
                     self.assertEqual(second["cached"], 1)
                     self.assertEqual(job, before)
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 row = conn.execute("SELECT status, result_json FROM gemini_shadow_cache").fetchone()
             self.assertEqual(row[0], "ok")
             self.assertEqual(json.loads(row[1])["experience_max_years"], 6.0)
@@ -139,7 +140,7 @@ class GeminiValidationTests(unittest.TestCase):
                     )
             routed.assert_called_once()
             self.assertEqual(stats["called"], 1)
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 row = conn.execute(
                     "SELECT status, model FROM gemini_shadow_cache WHERE input_hash=?",
                     (gemini._input_hash(job),),
@@ -156,7 +157,7 @@ class GeminiValidationTests(unittest.TestCase):
                 "description": self.description,
             }
             with patch.dict(os.environ, {"GEMINI_MODEL": "gemini-test", "GEMINI_MATCHER_ENABLED": "true"}):
-                with sqlite3.connect(db_path) as conn:
+                with closing(sqlite3.connect(db_path)) as conn, conn:
                     gemini._ensure_cache(conn)
                     conn.execute(
                         """INSERT INTO gemini_shadow_cache
@@ -190,7 +191,7 @@ class GeminiValidationTests(unittest.TestCase):
                         "title": "Software Engineer", "company": "Example",
                         "description": self.description,
                     }
-                    with sqlite3.connect(db_path) as conn:
+                    with closing(sqlite3.connect(db_path)) as conn, conn:
                         gemini._ensure_cache(conn)
                         conn.execute(
                             """INSERT INTO gemini_shadow_cache
@@ -222,7 +223,7 @@ class GeminiValidationTests(unittest.TestCase):
                 "canonical_match_confidence": None,
             }
             with patch.dict(os.environ, {"GEMINI_MODEL": "gemini-test", "GEMINI_MATCHER_ENABLED": "true"}):
-                with sqlite3.connect(db_path) as conn:
+                with closing(sqlite3.connect(db_path)) as conn, conn:
                     conn.execute("""CREATE TABLE jobs (
                         id INTEGER PRIMARY KEY, source TEXT, source_job_id TEXT, company TEXT,
                         title TEXT, location TEXT, url TEXT, source_posted_at TEXT,
@@ -266,7 +267,7 @@ class GeminiValidationTests(unittest.TestCase):
                 "experience_evidence": ["not a quote"],
                 "confidence": "invalid",
             }
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 gemini._ensure_cache(conn)
                 conn.execute(
                     """INSERT INTO gemini_shadow_cache
@@ -299,7 +300,7 @@ class GeminiValidationTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "jobs.db"
             validated = gemini._validate_result(self.payload, self.description)
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 gemini._ensure_cache(conn)
                 conn.execute(
                     """INSERT INTO gemini_shadow_cache
@@ -419,7 +420,7 @@ class GeminiValidationTests(unittest.TestCase):
             self.assertEqual(stats["called"], 1)
             self.assertEqual(stats["errors"], 0)
             self.assertEqual(stats["skipped"], 1)
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 rows = conn.execute(
                     "SELECT status FROM gemini_shadow_cache ORDER BY source_job_id"
                 ).fetchall()

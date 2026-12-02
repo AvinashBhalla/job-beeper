@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from pathlib import Path
@@ -77,7 +78,7 @@ class TelegramLinkingTests(unittest.TestCase):
 
     def test_database_stores_only_token_hash(self):
         token, _ = telegram_linking.create_link_token(self.db_path, self.user_a["id"], now=100)
-        with sqlite3.connect(self.db_path) as connection:
+        with closing(sqlite3.connect(self.db_path)) as connection, connection:
             stored = connection.execute("SELECT token_hash FROM telegram_link_tokens").fetchone()[0]
         self.assertNotEqual(stored, token)
         self.assertEqual(len(stored), 64)

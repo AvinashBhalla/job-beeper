@@ -6,6 +6,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -81,13 +82,13 @@ class GlobalDiscoveryTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def state(self):
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.row_factory = sqlite3.Row
             row = conn.execute("SELECT * FROM global_ats_discovery_state WHERE id=1").fetchone()
             return dict(row)
 
     def run_rows(self):
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             return conn.execute(
                 "SELECT method,provider,crawl_id,http_status,outcome,response_records,candidate_count,"
                 "inserted_count,skipped_count,truncated,error_type FROM global_ats_discovery_runs ORDER BY id"
@@ -159,7 +160,7 @@ class GlobalDiscoveryTests(unittest.TestCase):
         ])
 
     def test_http_503_sets_a_global_24_hour_cooldown(self):
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute(
                 """UPDATE global_ats_discovery_state
                    SET cdx_crawl_id=?,cdx_catalogue_fetched_at=?,cdx_next_provider='workday'
@@ -181,7 +182,7 @@ class GlobalDiscoveryTests(unittest.TestCase):
         self.assertEqual(len(requester.calls), 1)
 
     def test_provider_http_error_does_not_block_the_rotation(self):
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute(
                 """UPDATE global_ats_discovery_state
                    SET cdx_crawl_id=?,cdx_catalogue_fetched_at=? WHERE id=1""",
@@ -196,7 +197,7 @@ class GlobalDiscoveryTests(unittest.TestCase):
         self.assertEqual((second["outcome"], second["provider"]), ("no_candidates", "keka"))
 
     def test_429_also_uses_the_conservative_global_cooldown(self):
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute(
                 """UPDATE global_ats_discovery_state
                    SET cdx_crawl_id=?,cdx_catalogue_fetched_at=? WHERE id=1""",
@@ -210,7 +211,7 @@ class GlobalDiscoveryTests(unittest.TestCase):
         self.assertEqual(result["http_status"], 429)
 
     def test_record_cap_is_marked_truncated_and_candidates_are_deduplicated(self):
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute(
                 """UPDATE global_ats_discovery_state
                    SET cdx_crawl_id=?,cdx_catalogue_fetched_at=? WHERE id=1""",
@@ -275,9 +276,10 @@ Sitemap: https://example.com/sitemap.xml
         self.assertEqual({item["discovery_method"] for item in imported}, {"sitemap", "career_link"})
         self.assertEqual({item["source_captured_at"] for item in imported}, {None})
         self.assertEqual(len(requester.calls), 3)
-        budget = sqlite3.connect(self.db).execute(
-            "SELECT last_outcome,request_count,candidate_count FROM global_ats_discovery_host_budget WHERE host_key='example.com'"
-        ).fetchone()
+        with closing(sqlite3.connect(self.db)) as conn:
+            budget = conn.execute(
+                "SELECT last_outcome,request_count,candidate_count FROM global_ats_discovery_host_budget WHERE host_key='example.com'"
+            ).fetchone()
         self.assertEqual(budget, ("candidates_imported", 3, 2))
 
         throttled = discovery.discover_public_sitemaps(

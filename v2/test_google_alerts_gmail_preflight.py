@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,7 +15,7 @@ class GmailPreflightTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.db = Path(self.temp.name) / "jobs.db"
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute(
                 "CREATE TABLE users (id INTEGER PRIMARY KEY, role TEXT NOT NULL, status TEXT NOT NULL)"
             )
@@ -45,7 +46,7 @@ class GmailPreflightTests(unittest.TestCase):
         self.assertTrue(any("active administrator" in line for line in lines))
 
     def test_preflight_rejects_non_admin_or_disabled_owner(self):
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("UPDATE users SET role='user' WHERE id=7")
         with patch.dict("os.environ", self.env, clear=True):
             with self.assertRaisesRegex(preflight.PreflightError, "active_admin"):

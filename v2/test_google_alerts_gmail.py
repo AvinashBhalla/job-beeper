@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import sqlite3
+from contextlib import closing
 import tempfile
 import time
 import unittest
@@ -65,7 +66,7 @@ class GmailIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.db = Path(self.tmp.name) / "gmail.sqlite3"
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.executescript("""
                 CREATE TABLE users(id INTEGER PRIMARY KEY);
                 CREATE TABLE canonical_opportunities(id INTEGER PRIMARY KEY);
@@ -122,7 +123,7 @@ class GmailIntegrationTests(unittest.TestCase):
             self.db, 7, self.config, accepted=True,
             disclosure_version=gmail.DATA_USE_DISCLOSURE_VERSION,
         )
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             self.assertEqual(
                 conn.execute(
                     "SELECT COUNT(*) FROM google_alerts_gmail_data_use_consents"
@@ -131,7 +132,7 @@ class GmailIntegrationTests(unittest.TestCase):
             )
         self.assertTrue(gmail.consume_data_use_consent(self.db, 7, self.config))
         self.assertFalse(gmail.consume_data_use_consent(self.db, 7, self.config))
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             row = conn.execute(
                 "SELECT disclosure_version,accepted_at,expires_at,consumed_at "
                 "FROM google_alerts_gmail_data_use_consents"
@@ -145,7 +146,7 @@ class GmailIntegrationTests(unittest.TestCase):
             self.db, 7, self.config, accepted=True,
             disclosure_version=gmail.DATA_USE_DISCLOSURE_VERSION,
         )
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute(
                 "UPDATE google_alerts_gmail_data_use_consents "
                 "SET expires_at=0 WHERE consumed_at IS NULL"
@@ -158,7 +159,7 @@ class GmailIntegrationTests(unittest.TestCase):
             self.db, 7, self.config, accepted=True,
             disclosure_version=gmail.DATA_USE_DISCLOSURE_VERSION,
         )
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             records = conn.execute(
                 "SELECT consumed_at,expired_at FROM google_alerts_gmail_data_use_consents "
                 "ORDER BY id"
@@ -270,7 +271,7 @@ class GmailIntegrationTests(unittest.TestCase):
             self.db, 7, "Owner@example.test", "refresh-secret",
             gmail.GMAIL_SCOPE, self.config,
         )
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             cipher = conn.execute(
                 "SELECT encrypted_refresh_token FROM google_alerts_gmail_credentials"
             ).fetchone()[0]
@@ -505,7 +506,7 @@ class GmailIntegrationTests(unittest.TestCase):
         self.assertEqual(result["sync_mode"], "polling")
         self.assertEqual(result["stage"], "complete")
         self.assertEqual(client.watch_calls, 0)
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             state = conn.execute(
                 "SELECT history_id,initial_history_id,watch_expiration_ms,backfill_state "
                 "FROM google_alerts_gmail_sync_state"
@@ -515,7 +516,7 @@ class GmailIntegrationTests(unittest.TestCase):
     def test_polling_baseline_and_expired_cursor_recovery_do_not_require_watch_expiry(self):
         gmail.save_sync_baseline(self.db, 7, "Label_123", "700")
         gmail.restart_full_backfill(self.db, 7, "Label_123", {"history_id": "800"})
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             state = conn.execute(
                 "SELECT history_id,initial_history_id,watch_expiration_ms,backfill_state "
                 "FROM google_alerts_gmail_sync_state"
@@ -566,7 +567,7 @@ class GmailIntegrationTests(unittest.TestCase):
         self.assertTrue(second["complete"])
         catchup_first = gmail.stage_history_catchup(self.db, client)
         self.assertFalse(catchup_first["complete"])
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             checkpoint = conn.execute(
                 "SELECT history_id,history_page_token,backfill_state "
                 "FROM google_alerts_gmail_sync_state"
@@ -578,7 +579,7 @@ class GmailIntegrationTests(unittest.TestCase):
             ("Label_123", "500", None),
             ("Label_123", "500", "history-p2"),
         ])
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             rows = conn.execute(
                 "SELECT gmail_message_id,history_backfill FROM google_alerts_gmail_messages ORDER BY gmail_message_id"
             ).fetchall()
@@ -596,7 +597,7 @@ class GmailIntegrationTests(unittest.TestCase):
             self.db, 7, "Label_123",
             {"history_id": "700", "expiration_ms": 1999999999999},
         )
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute(
                 "UPDATE google_alerts_gmail_sync_state SET backfill_state='complete'"
             )
@@ -628,7 +629,7 @@ class GmailIntegrationTests(unittest.TestCase):
         client = IncrementalClient()
         first = gmail.stage_incremental_history(self.db, client)
         self.assertFalse(first["complete"])
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             checkpoint = conn.execute(
                 "SELECT history_id,history_page_token,history_start_id "
                 "FROM google_alerts_gmail_sync_state"
@@ -642,7 +643,7 @@ class GmailIntegrationTests(unittest.TestCase):
             ("Label_123", "700", None),
             ("Label_123", "700", "next-live"),
         ])
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             cursor = conn.execute(
                 "SELECT history_id,history_page_token,history_start_id "
                 "FROM google_alerts_gmail_sync_state"
@@ -664,7 +665,7 @@ class GmailIntegrationTests(unittest.TestCase):
             self.db, 7, "Label_123",
             {"history_id": "800", "expiration_ms": 1999999999999},
         )
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             row = conn.execute(
                 "SELECT history_id,initial_history_id,backfill_state "
                 "FROM google_alerts_gmail_sync_state"
@@ -797,7 +798,7 @@ class GmailIntegrationTests(unittest.TestCase):
         api_client.assert_called_once_with("access-token")
         api_client.return_value.stop_watch.assert_called_once_with()
         session.post.assert_called_once()
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             self.assertEqual(
                 conn.execute("SELECT COUNT(*) FROM google_alerts_gmail_credentials").fetchone()[0],
                 0,

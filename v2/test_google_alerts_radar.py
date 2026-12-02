@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 import unittest
 from unittest.mock import Mock, patch
 from pathlib import Path
@@ -182,7 +183,7 @@ class GoogleAlertsRadarIsolationTests(unittest.TestCase):
         session.post.return_value = Mock(status_code=200)
         google_alerts_gmail.disconnect(self.db, config, session=session)
 
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             private_count = conn.execute(
                 "SELECT COUNT(*) FROM jobs WHERE id=?",
                 (private_job_id,),
@@ -235,7 +236,7 @@ class GoogleAlertsRadarIsolationTests(unittest.TestCase):
             self.owner["id"], self._posting("private-1"), history_backfill=True
         )
 
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             public_count = conn.execute(
                 """SELECT COUNT(*) FROM jobs
                    WHERE url LIKE '%/public-1'"""

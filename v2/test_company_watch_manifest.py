@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from pathlib import Path
@@ -189,7 +190,7 @@ class CompanyWatchManifestTests(unittest.TestCase):
         self.assertEqual(first["network_requests"], 0)
         self.assertEqual(first["notifications_sent"], 0)
 
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM company_watch_manifest_rows").fetchone()[0], 100)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM ats_global_discovery_candidates").fetchone()[0], 19)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM employer_companies").fetchone()[0], 0)
@@ -204,7 +205,7 @@ class CompanyWatchManifestTests(unittest.TestCase):
         self.assertEqual(second["candidate_inserted"], 0)
         self.assertEqual(second["candidate_updated"], 18)
         self.assertEqual(second["candidate_preserved_terminal"], 1)
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM company_watch_manifest_rows").fetchone()[0], 100)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM ats_global_discovery_candidates").fetchone()[0], 19)
             self.assertEqual(
@@ -231,7 +232,7 @@ class CompanyWatchManifestTests(unittest.TestCase):
         )
         row = next(row for row in manifest["rows"] if row["candidate"])
         candidate = row["candidate"]
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute(
                 """INSERT INTO ats_global_discovery_candidates(
                        provider,board_key,board_url,candidate_host,discovery_method,
@@ -251,7 +252,7 @@ class CompanyWatchManifestTests(unittest.TestCase):
         result = radar.import_company_watch_manifest({})
         self.assertEqual(result["candidate_inserted"], 18)
         self.assertEqual(result["candidate_updated"], 1)
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             stored = conn.execute(
                 """SELECT discovery_method,source_reference,review_status
                    FROM ats_global_discovery_candidates
@@ -292,7 +293,7 @@ class CompanyWatchManifestTests(unittest.TestCase):
     def test_dry_run_does_not_write_manifest_or_candidates(self):
         result = radar.import_company_watch_manifest({"dry_run": True})
         self.assertTrue(result["dry_run"])
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM company_watch_manifest_rows").fetchone()[0], 0)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM ats_global_discovery_candidates").fetchone()[0], 0)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM company_watch_manifest_imports").fetchone()[0], 0)
@@ -306,7 +307,7 @@ class CompanyWatchManifestTests(unittest.TestCase):
             "source_captured_at": None,
         }]})
         self.assertEqual(imported["inserted"], 1)
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             candidate_id = conn.execute(
                 "SELECT id FROM ats_global_discovery_candidates WHERE provider='lever' AND board_key='mistral'"
             ).fetchone()[0]
@@ -315,7 +316,7 @@ class CompanyWatchManifestTests(unittest.TestCase):
         self.assertEqual(result, {
             "candidate_id": candidate_id, "review_status": "rejected", "activated": False,
         })
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             stored = conn.execute(
                 "SELECT review_status,linked_company_id,linked_board_registry_id FROM ats_global_discovery_candidates WHERE id=?",
                 (candidate_id,),
@@ -335,7 +336,7 @@ class CompanyWatchManifestTests(unittest.TestCase):
             "source_reference": "https://example.com/careers",
             "source_captured_at": None,
         }]})
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             candidate_id = conn.execute(
                 "SELECT id FROM ats_global_discovery_candidates WHERE provider='ashby' AND board_key='example'"
             ).fetchone()[0]

@@ -3,6 +3,7 @@ from __future__ import annotations
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -36,7 +37,7 @@ class HirebaseLedgerTests(unittest.TestCase):
         self.assertIsNone(radar._hirebase_reserve("linkedin", 1, self.usage))
 
     def test_monthly_cap_enforces_hirebase_free_tier_budget(self):
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute(
                 """INSERT INTO hirebase_usage_ledger
                    (provider,created_at,period_start,period_end,estimated_jobs,returned_jobs,
@@ -55,7 +56,7 @@ class HirebaseLedgerTests(unittest.TestCase):
         radar._hirebase_finish_reservation(
             reservation, jobs_returned=None, usage_headers=None, uncertain=True
         )
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             row = conn.execute(
                 "SELECT status,reserved_jobs,returned_jobs FROM hirebase_usage_ledger WHERE id=?",
                 (reservation,),
@@ -70,7 +71,7 @@ class HirebaseLedgerTests(unittest.TestCase):
             reservation, jobs_returned=3,
             usage_headers={"included_used": 3, "included_remaining": 497},
         )
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             row = conn.execute(
                 "SELECT status,reserved_jobs,returned_jobs,included_remaining,response_verified "
                 "FROM hirebase_usage_ledger WHERE id=?", (reservation,)
@@ -135,7 +136,7 @@ class HirebaseLedgerTests(unittest.TestCase):
         self.assertEqual(stored["next_page"], 4)
         self.assertEqual(stored["window_start"], "2026-11-09T08:00:00+00:00")
         self.assertNotEqual(stored["last_polled_at"], "2026-11-09T10:00:00+00:00")
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             row = conn.execute(
                 "SELECT provider,estimated_jobs,returned_jobs,status FROM hirebase_usage_ledger"
             ).fetchone()
@@ -195,7 +196,7 @@ class HirebaseLedgerTests(unittest.TestCase):
         self.assertTrue(accepted["source_enabled"]["hirebase"])
 
     def test_status_reports_only_the_current_hirebase_billing_period(self):
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute(
                 """INSERT INTO hirebase_usage_ledger
                    (provider,created_at,period_start,period_end,estimated_jobs,returned_jobs,
@@ -239,7 +240,7 @@ class GlobalDirectoryApiTests(unittest.TestCase):
         auth.create_user(self.db, "global-admin@example.com", "a sufficiently strong test password", role="admin")
         auth.create_user(self.db, "global-member@example.com", "another sufficiently strong password", role="user")
         self.client = TestClient(radar.app, base_url="https://testserver")
-        response = self.client.post("/api/auth/login", json={
+        response = self.client.post("/api/admin/auth/login", json={
             "email": "global-admin@example.com", "password": "a sufficiently strong test password",
         })
         self.assertEqual(response.status_code, 200)
@@ -290,7 +291,7 @@ class GlobalDirectoryApiTests(unittest.TestCase):
                 headers={"X-CSRF-Token": self.csrf},
             )
         self.assertEqual(repeated.status_code, 200, repeated.text)
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM employer_companies").fetchone()[0], 2)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM ats_board_registry").fetchone()[0], 2)
         summary = self.client.get("/api/discovery/coverage-summary")
@@ -307,7 +308,7 @@ class GlobalDirectoryApiTests(unittest.TestCase):
                 headers={"X-CSRF-Token": self.csrf},
             )
         self.assertEqual(changed_source.status_code, 409)
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM company_watch_manifest_rows").fetchone()[0], 0)
 
         dry_run = self.client.post(
@@ -325,7 +326,7 @@ class GlobalDirectoryApiTests(unittest.TestCase):
         self.assertEqual(dry_run.json()["classification_counts"], {
             "candidate_staged": 19, "manual_review": 81,
         })
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM company_watch_manifest_rows").fetchone()[0], 0)
 
         imported = self.client.post(
@@ -356,7 +357,7 @@ class GlobalDirectoryApiTests(unittest.TestCase):
         candidates = self.client.get("/api/discovery/global-candidates?limit=50").json()["candidates"]
         self.assertEqual(len(candidates), 19)
         self.assertTrue(all(row["manifest_company_name"] for row in candidates))
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM company_watch_manifest_rows").fetchone()[0], 100)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM ats_global_discovery_candidates").fetchone()[0], 19)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM employer_companies").fetchone()[0], 0)
@@ -371,7 +372,7 @@ class GlobalDirectoryApiTests(unittest.TestCase):
         self.assertEqual(repeated.status_code, 200, repeated.text)
         self.assertEqual(repeated.json()["candidate_inserted"], 0)
         self.assertEqual(repeated.json()["candidate_updated"], 19)
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM company_watch_manifest_rows").fetchone()[0], 100)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM ats_global_discovery_candidates").fetchone()[0], 19)
 
@@ -396,7 +397,7 @@ class GlobalDirectoryApiTests(unittest.TestCase):
 
     def _create_employer(self, name="NVIDIA", domain="nvidia.com"):
         timestamp = radar.iso(radar.now())
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             cursor = conn.execute(
                 """INSERT INTO employer_companies(
                        company_name,domain,website_url,careers_url,country,discovery_status,
@@ -430,7 +431,7 @@ class GlobalDirectoryApiTests(unittest.TestCase):
         self.assertEqual(by_provider["workday"]["source_captured_at"], "2026-10-14T12:34:56+00:00")
         self.assertTrue(all(row["review_status"] == "discovered" for row in rows))
         self.assertTrue(all(row["confidence"] == "low" for row in rows))
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM employer_companies").fetchone()[0], 0)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM ats_board_registry").fetchone()[0], 0)
 
@@ -443,7 +444,7 @@ class GlobalDirectoryApiTests(unittest.TestCase):
         self.assertEqual(first.status_code, 200, first.text)
         rows = self.client.get("/api/discovery/global-candidates").json()["candidates"]
         ids = {row["provider"]: row["id"] for row in rows}
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute("UPDATE ats_global_discovery_candidates SET review_status='rejected' WHERE id=?", (ids["workday"],))
             conn.commit()
         updated = self.client.post("/api/discovery/global-candidates/import", json={
@@ -530,7 +531,7 @@ class GlobalDirectoryApiTests(unittest.TestCase):
         company_id = self._create_employer()
         board_url = "https://nvidia.wd5.myworkdayjobs.com/NVIDIAExternalCareerSite"
         timestamp = radar.iso(radar.now())
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             cursor = conn.execute(
                 """INSERT INTO ats_board_registry(
                        company_id,provider,board_key,board_url,discovered_from,confidence,
@@ -554,14 +555,14 @@ class GlobalDirectoryApiTests(unittest.TestCase):
         self.assertEqual(linked.json()["board_review_status"], "verified")
         self.assertTrue(linked.json()["verified"])
         self.assertFalse(linked.json()["activated"])
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM ats_board_registry").fetchone()[0], 1)
 
     def test_global_candidate_reject_is_terminal_and_link_conflicts_do_not_reassign_board(self):
         first_company = self._create_employer("NVIDIA", "nvidia.com")
         second_company = self._create_employer("Other Employer", "other.example")
         timestamp = radar.iso(radar.now())
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute(
                 """INSERT INTO ats_board_registry(
                        company_id,provider,board_key,board_url,discovered_from,confidence,

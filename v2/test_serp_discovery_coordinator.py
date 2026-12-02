@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime as dt
 import math
 import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from pathlib import Path
@@ -24,7 +25,7 @@ class SerpDiscoveryCoordinatorTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def state(self):
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             return conn.execute(
                 "SELECT enabled,monthly_cap_usd,monthly_spend_usd,budget_month,provider_cursor,last_outcome FROM serp_discovery_control WHERE id=1"
             ).fetchone()
@@ -57,7 +58,7 @@ class SerpDiscoveryCoordinatorTests(unittest.TestCase):
     def test_run_once_fails_closed_on_non_finite_stored_cap_or_spend(self):
         calls = []
         coordinator.configure(self.db, enabled=False, monthly_cap_usd=None)
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute(
                 "UPDATE serp_discovery_control SET enabled=1,monthly_cap_usd=? WHERE id=1",
                 (float("inf"),),
@@ -72,7 +73,7 @@ class SerpDiscoveryCoordinatorTests(unittest.TestCase):
         self.assertEqual(result["outcome"], "budget_not_configured")
         self.assertEqual(calls, [])
 
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute(
                 "UPDATE serp_discovery_control SET monthly_cap_usd=6,monthly_spend_usd=? WHERE id=1",
                 (float("inf"),),
@@ -137,7 +138,7 @@ class SerpDiscoveryCoordinatorTests(unittest.TestCase):
         self.assertEqual(self.state()[2], 0.004)
         self.assertEqual(self.state()[4], 2)
 
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM serp_discovery_runs").fetchone()[0], 2)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM serp_discovery_runs WHERE outcome='success'").fetchone()[0], 2)
 
@@ -184,7 +185,7 @@ class SerpDiscoveryCoordinatorTests(unittest.TestCase):
 
     def test_new_month_resets_spend_before_budget_check(self):
         coordinator.configure(self.db, enabled=True, monthly_cap_usd=0.003)
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute(
                 "UPDATE serp_discovery_control SET monthly_spend_usd=0.003,budget_month='2026-10' WHERE id=1"
             )
@@ -214,7 +215,7 @@ class SerpDiscoveryCoordinatorTests(unittest.TestCase):
         self.assertEqual(result["outcome"], "partial_failure")
         self.assertEqual(result["runs"][0]["error_type"], "TimeoutError")
         self.assertEqual(self.state()[2], 0.002)
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             self.assertEqual(
                 conn.execute("SELECT outcome,error_type FROM serp_discovery_runs").fetchone(),
                 ("request_error", "TimeoutError"),

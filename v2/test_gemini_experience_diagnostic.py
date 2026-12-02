@@ -1,6 +1,7 @@
 import datetime as dt
 import json
 import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -52,7 +53,7 @@ class GeminiExperienceDiagnosticTests(unittest.TestCase):
             "preferred_skills": [],
             "confidence": 0.95,
         }
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             diagnostic._create_sandbox_schema(conn)
             self._insert_job(conn, self.job)
 
@@ -68,7 +69,7 @@ class GeminiExperienceDiagnosticTests(unittest.TestCase):
         payload = payload or self.payload
         validated = gemini._validate_result(payload, self.description)
         created_at = created_at or gemini._iso(gemini._utc_now())
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute(
                 """INSERT INTO gemini_shadow_cache
                    (input_hash, source, source_job_id, title, status, result_json,
@@ -120,7 +121,7 @@ class GeminiExperienceDiagnosticTests(unittest.TestCase):
 
         # The original DB is not written, even though the same persistence
         # function writes an evaluation row in the disposable sandbox DB.
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             count = conn.execute("SELECT COUNT(*) FROM job_evaluations").fetchone()[0]
         self.assertEqual(count, 0)
 
