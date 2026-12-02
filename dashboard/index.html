@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/dashboard/styles.css?v=onboarding-recovery-20261202">
+  <link rel="stylesheet" href="/dashboard/styles.css?v=filter-alignment-20261202">
   <link rel="stylesheet" href="/dashboard/onboarding.css?v=onboarding-recovery-20261202">
 </head>
 
@@ -281,15 +281,15 @@
                 </div>
 
                 <div class="feed-view-classification-row">
-                  <div class="feed-view-switch" role="group" aria-label="Choose jobs to browse">
-                    <button type="button" class="feed-view-btn active" data-feed-status="all" aria-pressed="true">All jobs</button>
-                    <button type="button" class="feed-view-btn" data-feed-status="matched" aria-pressed="false">Matched</button>
-                  </div>
-
-                  <div class="search-controls-row feed-classification-filters">
+                  <div class="feed-view-role-filters">
+                    <div class="feed-view-switch" role="group" aria-label="Choose jobs to browse">
+                      <button type="button" class="feed-view-btn active" data-feed-status="all" aria-pressed="true">All jobs</button>
+                      <button type="button" class="feed-view-btn" data-feed-status="matched" aria-pressed="false">Matched</button>
+                    </div>
                     <div id="roleCategoryFilterMount" class="dropdown-mount-cell"></div>
-                    <div id="experienceBandFilterMount" class="dropdown-mount-cell"></div>
                   </div>
+                  <div id="experienceBandFilterMount" class="dropdown-mount-cell"></div>
+                  <div id="locationFilterMount" class="dropdown-mount-cell"></div>
                 </div>
 
                 <div class="filter-secondary-row">
@@ -299,11 +299,6 @@
                       <span>Alertable Only</span>
                     </button>
                   </div>
-
-                  <div class="job-location-filters">
-                    <div id="locationFilterMount" class="dropdown-mount-cell"></div>
-                  </div>
-
                   <div class="active-filter-pills" id="activeFiltersBar">
                     <!-- Dynamic Filter Tags -->
                   </div>

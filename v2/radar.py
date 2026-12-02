@@ -306,6 +306,18 @@ async def prevent_api_response_caching(request: Request, call_next):
     if request.url.path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store"
         response.headers["Pragma"] = "no-cache"
+    elif request.url.path == "/" and response.status_code == 200:
+        # The root page is only the static dashboard shell; personalized data
+        # still comes from no-store APIs. Keep this shell briefly in the browser
+        # cache, varying by cookie because admins may be redirected to /admin.
+        response.headers["Cache-Control"] = "private, max-age=30"
+        response.headers.setdefault("Vary", "Cookie")
+    elif request.url.path in {"/dashboard", "/dashboard/", "/dashboard/index.html"}:
+        response.headers["Cache-Control"] = "private, max-age=30"
+    elif request.url.path.startswith("/dashboard/") and "v" in request.query_params:
+        # Dashboard assets use explicit version query strings; cache them between
+        # reloads while allowing each deployment to opt into a fresh URL.
+        response.headers["Cache-Control"] = "public, max-age=3600"
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
