@@ -5380,6 +5380,10 @@
     state.isAdmin = user?.role === 'admin';
     document.body.classList.add('auth-ready');
     document.body.classList.remove('user-ready');
+    // Start the shared feed as soon as authentication and onboarding are done.
+    // The remaining workspace setup is synchronous UI wiring; a failure there
+    // must not leave a newly onboarded member staring at the static zero-job placeholder.
+    void loadJobsFeed();
     const userWorkspace = $('userWorkspace');
     if (userWorkspace) userWorkspace.hidden = true;
     if ($('accountEmail')) $('accountEmail').textContent = user?.email || '—';
@@ -5415,7 +5419,6 @@
     }
 
     bindEventListeners();
-    void loadJobsFeed();
     handlePortalRoute();
     void loadConfig();
     appliedJobsReady = loadAppliedJobs().then(() => {
