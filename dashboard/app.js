@@ -12,10 +12,14 @@
   // =========================================================================
   const startupParams = new URLSearchParams(location.search);
   const requestedApi = startupParams.get('api');
-  setPortalRoute(location.hash.slice(1) || history.state?.route || 'jobs');
+  const hasClerkHandshake = startupParams.has('__clerk_db_jwt') || startupParams.has('__clerk_handshake');
+  const isAdminRoute = /^\/admin\/?$/.test(location.pathname);
+  setPortalRoute(location.hash.slice(1) || history.state?.route || 'jobs', hasClerkHandshake);
 
-  function setPortalRoute(route) {
-    history.replaceState({ route }, '', '/');
+  function setPortalRoute(route, preserveClerkHandshake = false) {
+    const visibleUrl = preserveClerkHandshake ? `${location.pathname}${location.search}`
+      : isAdminRoute ? '/admin' : '/';
+    history.replaceState({ route }, '', visibleUrl);
   }
   // API overrides are restricted to this dashboard's origin so login credentials
   // can never be sent to a URL supplied in a crafted query string.
@@ -24,6 +28,12 @@
 
   const LEGACY_APPLIED_STORAGE_KEY = 'job_beeper_applied_jobs_v1';
   const legacyAppliedStorageKey = () => state.currentUser && state.currentUser.id ? `${LEGACY_APPLIED_STORAGE_KEY}_user_${state.currentUser.id}` : LEGACY_APPLIED_STORAGE_KEY;
+  const LOCATION_FILTER_CACHE_KEY = 'job_beeper_location_options_v4';
+  const locationFilterCacheKey = () => state.currentUser && state.currentUser.id
+    ? `${LOCATION_FILTER_CACHE_KEY}_user_${state.currentUser.id}` : LOCATION_FILTER_CACHE_KEY;
+  let locationOptionsScope = '';
+  let locationOptionsPendingScope = '';
+  let locationOptionsLoadedAt = 0;
   const THEME_STORAGE_KEY = 'job_beeper_theme';
 
   const state = {
@@ -46,12 +56,16 @@
     activeSection: 'jobsSection',
     filters: {
       search: '',
+      status: 'all',
+      roleCategory: [],
+      experienceBand: '',
+      locations: [],
+      workModes: [],
       source: '',
       minScore: 0,
       maxAge: 72,
       sort: 'newest',
       alertableOnly: false,
-      remoteOnly: false,
     },
     isPolling: false,
     isStaticFallback: false,
@@ -60,6 +74,7 @@
   const tagInputs = {};
   const dropdowns = {};
   const activeDropdownInstances = [];
+  const linkedinDetailRequests = new Set();
   let jobsFeedRequest;
   let nextJobsPage;
   let jobsSearchTimer;
@@ -222,11 +237,13 @@
   });
 
   class CustomDropdown {
-    constructor({ container, id, ariaLabel, options, value, onChange, align = 'left', minWidth }) {
+    constructor({ container, id, ariaLabel, options, value, onChange, align = 'left', minWidth, multiple = false }) {
       this.container = typeof container === 'string' ? document.getElementById(container) : container;
       this.id = id;
       this.ariaLabel = ariaLabel;
       this.options = options || [];
+      this.multiple = multiple;
+      this.values = multiple && Array.isArray(value) ? [...value] : [];
       this.value = value !== undefined ? String(value) : (this.options[0]?.value ?? '');
       this.onChange = onChange;
       this.align = align;
@@ -243,15 +260,16 @@
       if (!this.container) return;
       const selectedOpt = this.options.find(o => String(o.value) === String(this.value)) || this.options[0] || { label: '', value: '' };
 
+      const displayLabel = this.multiple ? (this.values.length ? this.values.join(', ') : 'All role categories') : (selectedOpt.label || selectedOpt.value);
       this.container.innerHTML = `
         <div class="custom-dropdown-wrap" id="wrap_${this.id}">
           <button type="button" class="custom-dropdown-trigger" id="trigger_${this.id}" aria-haspopup="listbox" aria-expanded="false" aria-label="${esc(this.ariaLabel)}">
-            <span class="custom-dropdown-label">${esc(selectedOpt.label || selectedOpt.value)}</span>
+            <span class="custom-dropdown-label">${esc(displayLabel)}</span>
             <svg class="icon icon-sm chevron-icon" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"></polyline></svg>
           </button>
-          <div class="custom-dropdown-menu ${this.align === 'right' ? 'align-right' : ''}" id="menu_${this.id}" role="listbox" aria-label="${esc(this.ariaLabel)}" tabindex="-1">
+          <div class="custom-dropdown-menu ${this.align === 'right' ? 'align-right' : ''}" id="menu_${this.id}" role="listbox" ${this.multiple ? 'aria-multiselectable="true"' : ''} aria-label="${esc(this.ariaLabel)}" tabindex="-1">
             ${this.options.map((opt, idx) => {
-              const isSelected = String(opt.value) === String(this.value);
+              const isSelected = this.multiple ? this.values.includes(String(opt.value)) : String(opt.value) === String(this.value);
               return `
                 <div class="custom-dropdown-option ${isSelected ? 'selected' : ''}" data-value="${esc(opt.value)}" data-index="${idx}" role="option" aria-selected="${isSelected}" tabindex="-1">
                   <span class="option-label">${esc(opt.label || opt.value)}</span>
@@ -354,6 +372,13 @@
     }
 
     selectValue(val) {
+      if (this.multiple) {
+        const value = String(val);
+        this.values = this.values.includes(value) ? this.values.filter(item => item !== value) : [...this.values, value];
+        this.updateSelectedUI();
+        if (typeof this.onChange === 'function') this.onChange([...this.values]);
+        return;
+      }
       const prev = this.value;
       this.value = String(val);
       this.updateSelectedUI();
@@ -365,6 +390,12 @@
     }
 
     setValue(val, triggerCallback = false) {
+      if (this.multiple) {
+        this.values = Array.isArray(val) ? [...val] : [];
+        this.updateSelectedUI();
+        if (triggerCallback && typeof this.onChange === 'function') this.onChange([...this.values]);
+        return;
+      }
       this.value = String(val);
       this.updateSelectedUI();
       if (triggerCallback && typeof this.onChange === 'function') {
@@ -378,6 +409,15 @@
 
     setOptions(options, selectedValue) {
       const newOpts = options || [];
+      if (this.multiple) {
+        this.options = newOpts;
+        this.values = Array.isArray(selectedValue) ? [...selectedValue] : this.values.filter(value => newOpts.some(option => String(option.value) === value));
+        const wasOpen = this.isOpen;
+        this.render();
+        this.bindEvents();
+        if (wasOpen) this.open();
+        return;
+      }
       const isSame = this.options.length === newOpts.length &&
         this.options.every((opt, i) => String(opt.value) === String(newOpts[i]?.value) && String(opt.label) === String(newOpts[i]?.label));
 
@@ -404,23 +444,23 @@
       const selectedOpt = this.options.find(o => String(o.value) === String(this.value)) || this.options[0] || { label: '', value: '' };
       const labelEl = this.container.querySelector('.custom-dropdown-label');
       if (labelEl) {
-        labelEl.textContent = selectedOpt.label || selectedOpt.value;
+        labelEl.textContent = this.multiple ? (this.values.length ? this.values.join(', ') : 'All role categories') : (selectedOpt.label || selectedOpt.value);
       }
       this.optionEls.forEach(el => {
-        const isSel = String(el.dataset.value) === String(this.value);
+        const isSel = this.multiple ? this.values.includes(String(el.dataset.value)) : String(el.dataset.value) === String(this.value);
         el.classList.toggle('selected', isSel);
         el.setAttribute('aria-selected', String(isSel));
       });
     }
 
     focusFirstOrSelected() {
-      const selIdx = this.options.findIndex(o => String(o.value) === String(this.value));
+      const selIdx = this.options.findIndex(o => this.multiple ? this.values.includes(String(o.value)) : String(o.value) === String(this.value));
       this.focusedIndex = selIdx >= 0 ? selIdx : 0;
       this.focusIndex(this.focusedIndex);
     }
 
     focusLastOrSelected() {
-      const selIdx = this.options.findIndex(o => String(o.value) === String(this.value));
+      const selIdx = this.options.findIndex(o => this.multiple ? this.values.includes(String(o.value)) : String(o.value) === String(this.value));
       this.focusedIndex = selIdx >= 0 ? selIdx : this.options.length - 1;
       this.focusIndex(this.focusedIndex);
     }
@@ -441,6 +481,148 @@
       if (this.optionEls[idx]) {
         this.optionEls[idx].focus();
       }
+    }
+  }
+
+  class LocationWorkModeDropdown {
+    constructor({ container, id, ariaLabel, onChange }) {
+      this.container = typeof container === 'string' ? document.getElementById(container) : container;
+      this.id = id;
+      this.ariaLabel = ariaLabel;
+      this.locations = [];
+      this.selectedLocations = [];
+      this.selectedModes = [];
+      this.locationQuery = '';
+      this.isLoading = true;
+      this.workModes = [
+        { value: 'remote', label: 'Remote' },
+        { value: 'hybrid', label: 'Hybrid' },
+        { value: 'onsite', label: 'On-site' },
+      ];
+      this.onChange = onChange;
+      this.isOpen = false;
+      this.render();
+      activeDropdownInstances.push(this);
+    }
+
+    render() {
+      if (!this.container) return;
+      const wasOpen = this.isOpen;
+      const searchFocused = document.activeElement === this.searchEl;
+      const query = this.locationQuery.trim().toLocaleLowerCase();
+      const matchingLocations = this.isLoading ? []
+        : this.locations.filter(value => !query || value.toLocaleLowerCase().includes(query));
+      const visibleLocations = matchingLocations.slice(0, 100);
+      const selectionLabel = this.selectedLocations.length || this.selectedModes.length
+        ? `${this.selectedLocations.length ? `${this.selectedLocations.length} location${this.selectedLocations.length === 1 ? '' : 's'}` : 'All locations'}${this.selectedModes.length ? ` · ${this.selectedModes.map(mode => this.workModes.find(item => item.value === mode)?.label || mode).join(', ')}` : ''}`
+        : 'All Locations';
+      this.container.innerHTML = `
+        <div class="custom-dropdown-wrap location-workmode-dropdown" id="wrap_${this.id}">
+          <button type="button" class="custom-dropdown-trigger" id="trigger_${this.id}" aria-haspopup="listbox" aria-expanded="false" aria-label="${esc(this.ariaLabel)}">
+            <span class="custom-dropdown-label">${esc(selectionLabel)}</span>
+            <svg class="icon icon-sm chevron-icon" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"></polyline></svg>
+          </button>
+          <div class="custom-dropdown-menu location-workmode-menu" id="menu_${this.id}" role="listbox" aria-label="${esc(this.ariaLabel)}" tabindex="-1">
+            <input type="search" class="location-workmode-search" placeholder="Search locations" aria-label="Search locations" value="${esc(this.locationQuery)}">
+            <div class="location-workmode-columns">
+              <section class="location-workmode-column">
+                <div class="location-workmode-heading">Locations</div>
+                ${visibleLocations.length ? visibleLocations.map(value => this.optionMarkup('location', value, value)).join('') : `<span class="location-workmode-empty">${this.isLoading ? 'Loading locations…' : query ? 'No matching locations' : 'No locations available'}</span>`}
+                ${matchingLocations.length > visibleLocations.length ? '<span class="location-workmode-empty">Search to find more locations</span>' : ''}
+              </section>
+              <section class="location-workmode-column location-workmode-mode-column">
+                <div class="location-workmode-heading">Work mode</div>
+                ${this.workModes.map(item => this.optionMarkup('mode', item.value, item.label)).join('')}
+              </section>
+            </div>
+          </div>
+        </div>
+      `;
+      this.wrapEl = this.container.querySelector('.custom-dropdown-wrap');
+      this.triggerEl = this.container.querySelector('.custom-dropdown-trigger');
+      this.menuEl = this.container.querySelector('.custom-dropdown-menu');
+      this.searchEl = this.container.querySelector('.location-workmode-search');
+      this.bindEvents();
+      if (wasOpen) this.open();
+      if (searchFocused) this.searchEl?.focus();
+    }
+
+    optionMarkup(kind, value, label) {
+      const selected = kind === 'location'
+        ? this.selectedLocations.includes(value)
+        : this.selectedModes.includes(value);
+      return `<button type="button" class="location-workmode-option ${selected ? 'selected' : ''}" data-filter-kind="${kind}" data-filter-value="${esc(value)}" role="option" aria-selected="${selected}">
+        <span class="location-workmode-checkbox" aria-hidden="true"></span><span>${esc(label)}</span>
+      </button>`;
+    }
+
+    bindEvents() {
+      this.triggerEl?.addEventListener('click', event => {
+        event.stopPropagation();
+        this.toggle();
+      });
+      this.menuEl?.addEventListener('click', event => {
+        const option = event.target.closest('.location-workmode-option');
+        if (!option) return;
+        event.stopPropagation();
+        const kind = option.dataset.filterKind;
+        const value = option.dataset.filterValue;
+        const target = kind === 'location' ? this.selectedLocations : this.selectedModes;
+        const index = target.indexOf(value);
+        if (index >= 0) target.splice(index, 1);
+        else target.push(value);
+        this.render();
+        this.open();
+        this.onChange?.(this.selectedLocations.slice(), this.selectedModes.slice());
+      });
+      this.searchEl?.addEventListener('input', event => {
+        this.locationQuery = event.target.value;
+        this.render();
+        this.open();
+        this.searchEl?.focus();
+        this.searchEl?.setSelectionRange(this.locationQuery.length, this.locationQuery.length);
+      });
+    }
+
+    open() {
+      closeAllDropdowns(this);
+      this.isOpen = true;
+      this.triggerEl?.classList.add('is-open');
+      this.triggerEl?.setAttribute('aria-expanded', 'true');
+      this.menuEl?.classList.add('is-open');
+      const rect = this.menuEl?.getBoundingClientRect();
+      if (rect && rect.bottom > window.innerHeight - 10) this.menuEl.classList.add('open-upward');
+    }
+
+    close() {
+      this.isOpen = false;
+      this.triggerEl?.classList.remove('is-open');
+      this.triggerEl?.setAttribute('aria-expanded', 'false');
+      this.menuEl?.classList.remove('is-open', 'open-upward');
+    }
+
+    toggle() {
+      if (this.isOpen) this.close();
+      else this.open();
+    }
+
+    setLocations(values) {
+      this.isLoading = false;
+      const allowed = new Set(values || []);
+      this.locations = [...allowed].sort((a, b) => a.localeCompare(b));
+      this.selectedLocations = this.selectedLocations.filter(value => allowed.has(value));
+      this.render();
+    }
+
+    setLoading(value) {
+      this.isLoading = Boolean(value);
+      this.render();
+    }
+
+    setValues(locations, modes) {
+      this.selectedLocations = [...new Set(locations || [])];
+      this.selectedModes = [...new Set(modes || [])].filter(value => this.workModes.some(item => item.value === value));
+      this.render();
     }
   }
 
@@ -483,6 +665,7 @@
       source_job_id: raw.source_job_id || raw.id,
       company: raw.company || 'Unknown Company',
       title: raw.title || 'Untitled Role',
+      role_category: raw.role_category || '',
       location: (raw.location || raw.jd_location || '').split(',')
         .map(part => part.trim()).filter(Boolean).join(', ') || 'Location not specified',
       url: raw.url || '#',
@@ -526,6 +709,29 @@
     if (!timestamp) return 9999;
     const diff = Date.now() - new Date(timestamp).getTime();
     return Math.max(0, diff / 3600000);
+  }
+
+  function staleJobNotice(job) {
+    const details = job?.source_details && typeof job.source_details === 'object'
+      ? job.source_details
+      : {};
+    const status = [details.status, details.listing_status, details.job_status, details.state]
+      .filter(Boolean).join(' ').toLowerCase();
+    if (/closed|expired|filled|removed|no longer accepting/.test(status)) {
+      return 'The source reports that this posting may be closed or expired. Verify before applying.';
+    }
+
+    const expiryValue = details.expires_at || details.expiry_date || details.expiration_date || details.expires;
+    const expiryTime = expiryValue ? new Date(expiryValue).getTime() : NaN;
+    if (Number.isFinite(expiryTime) && expiryTime <= Date.now()) {
+      return 'The listed expiry date has passed. Verify the posting before applying.';
+    }
+
+    const postedAt = jobTimestamp(job);
+    if (postedAt && ageHours(postedAt) >= 24 * 30) {
+      return 'This posting is over 30 days old and may have closed or expired. Verify before applying.';
+    }
+    return '';
   }
 
   function fmtAge(timestamp) {
@@ -763,29 +969,128 @@
   // =========================================================================
   // 6. Tag Input Component Implementation
   // =========================================================================
-  function initTagInput(containerId, inputId, initialTags = []) {
+  function initTagInput(containerId, inputId, initialTags = [], { catalogOnly = false, roleTitleHelp = false } = {}) {
     const container = $(containerId);
     const input = $(inputId);
     if (!container || !input) return null;
 
     let tags = [...initialTags];
+    let roleTitleAnchor = null;
+    let roleTitleActive = '';
+    let suppressRoleTitleFocus = false;
+    const roleTitleCache = new Map();
+    const roleTitlePopover = roleTitleHelp ? document.createElement('section') : null;
+    if (roleTitlePopover) {
+      roleTitlePopover.className = 'role-title-popover';
+      roleTitlePopover.setAttribute('role', 'dialog');
+      roleTitlePopover.setAttribute('aria-label', 'Job title phrases for this category');
+      roleTitlePopover.hidden = true;
+      roleTitlePopover.style.width = 'min(360px, calc(100vw - 24px))';
+      container.appendChild(roleTitlePopover);
+    }
+
+    function closeRoleTitlePopover() {
+      if (!roleTitlePopover) return;
+      roleTitleAnchor?.setAttribute('aria-expanded', 'false');
+      roleTitlePopover.hidden = true;
+      roleTitleAnchor = null;
+      roleTitleActive = '';
+    }
+
+    function positionRoleTitlePopover(anchor) {
+      if (!roleTitlePopover || !anchor) return;
+      const anchorRect = anchor.getBoundingClientRect();
+      const containerRect = container.getBoundingClientRect();
+      const panelRect = roleTitlePopover.getBoundingClientRect();
+      const width = Math.min(panelRect.width || 360, 360, window.innerWidth - 24);
+      const left = Math.max(0, Math.min(
+        anchorRect.left - containerRect.left,
+        window.innerWidth - width - 12 - containerRect.left,
+      ));
+      let top = anchorRect.bottom - containerRect.top + 6;
+      if (anchorRect.bottom + panelRect.height > window.innerHeight - 12) {
+        top = anchorRect.top - containerRect.top - panelRect.height - 6;
+      }
+      roleTitlePopover.style.left = `${left}px`;
+      roleTitlePopover.style.top = `${Math.max(0, top)}px`;
+      roleTitlePopover.style.width = `${width}px`;
+    }
+
+    function renderRoleTitlePhrases(data, loading = false, error = '') {
+      if (!roleTitlePopover) return;
+      const titles = Array.isArray(data?.titles) ? data.titles : [];
+      const examples = Array.isArray(data?.automatic_examples) ? data.automatic_examples : [];
+      const suggestions = Array.isArray(data?.your_suggestions) ? data.your_suggestions : [];
+      const titleRows = titles.map(title => `<li>${esc(title)}<small>Shared title phrase</small></li>`).join('');
+      const exampleRows = examples.map(title => `<li>${esc(title)}<small>Recent job classified here automatically</small></li>`).join('');
+      const suggestionRows = suggestions.map(item => {
+        const stateText = item.status === 'pending' ? 'Active for you · awaiting admin review'
+          : item.status === 'rejected' ? 'Active for you · not added globally'
+            : 'Active for you · approved globally';
+        return `<li>${esc(item.title)}<small>${stateText}</small></li>`;
+      }).join('');
+      const status = loading ? '<p class="role-title-status" role="status">Loading title phrases…</p>'
+        : error ? `<p class="role-title-status" role="status">${esc(error)}</p>`
+          : (!titleRows && !exampleRows ? '<p class="role-title-status">No mapped or recent title examples yet. Automatic category matching still applies.</p>' : '');
+      roleTitlePopover.innerHTML = `
+        <header><strong>${esc(roleTitleActive)}</strong><button type="button" data-role-title-close aria-label="Close title phrases">&times;</button></header>
+        <p class="role-title-intro">Shared title phrases and recent jobs classified in this category</p>
+        ${status}
+        <ul class="role-title-list">${titleRows}${exampleRows}${suggestionRows}</ul>
+        <form class="role-title-suggest-form">
+          <label for="roleTitleSuggestInput">Missing a matching title?</label>
+          <div><input id="roleTitleSuggestInput" class="number-field-input" type="text" maxlength="120" placeholder="e.g. Platform Engineer" required><button class="btn-pill btn-pill-primary" type="submit">Add title</button></div>
+          <small>Your title applies to your matches right away. Admin review is only needed to share it with everyone.</small>
+        </form>`;
+      if (!roleTitlePopover.hidden && roleTitleAnchor) positionRoleTitlePopover(roleTitleAnchor);
+    }
+
+    async function showRoleTitlePopover(anchor) {
+      if (!roleTitlePopover || !anchor) return;
+      const category = anchor.dataset.roleTitle || '';
+      if (!category) return;
+      if (roleTitleAnchor && roleTitleAnchor !== anchor) roleTitleAnchor.setAttribute('aria-expanded', 'false');
+      roleTitleAnchor = anchor;
+      roleTitleActive = category;
+      anchor.setAttribute('aria-expanded', 'true');
+      roleTitlePopover.hidden = false;
+      const cached = roleTitleCache.get(category);
+      renderRoleTitlePhrases(cached || {}, !cached);
+      positionRoleTitlePopover(anchor);
+      if (cached) return;
+      try {
+        const params = new URLSearchParams({ category });
+        const response = await authClient.request(`/profile-taxonomy/role-title-phrases?${params}`, { cache: 'no-store' });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.detail || 'Title phrases could not be loaded.');
+        roleTitleCache.set(category, data);
+        if (roleTitleActive === category && roleTitleAnchor === anchor) renderRoleTitlePhrases(data);
+      } catch (error) {
+        if (roleTitleActive === category && roleTitleAnchor === anchor) renderRoleTitlePhrases(null, false, error.message || 'Title phrases could not be loaded.');
+      }
+    }
 
     function renderTags() {
+      closeRoleTitlePopover();
       container.querySelectorAll('.tag-chip-item').forEach(el => el.remove());
       tags.forEach((tag, idx) => {
         const chip = document.createElement('span');
-        chip.className = 'tag-chip-item';
-        chip.innerHTML = `${esc(tag)} <span class="tag-chip-remove" data-index="${idx}" aria-label="Remove ${esc(tag)}">&times;</span>`;
+        chip.className = `tag-chip-item${roleTitleHelp ? ' role-title-chip' : ''}`;
+        chip.innerHTML = roleTitleHelp
+          ? `<button type="button" class="role-title-trigger" data-role-title="${esc(tag)}" aria-haspopup="dialog" aria-expanded="false">${esc(tag)}</button><button type="button" class="tag-chip-remove" data-index="${idx}" aria-label="Remove ${esc(tag)}">&times;</button>`
+          : `${esc(tag)} <button type="button" class="tag-chip-remove" data-index="${idx}" aria-label="Remove ${esc(tag)}">&times;</button>`;
         container.insertBefore(chip, input);
       });
+      container.dispatchEvent(new CustomEvent('tag-input-change', { bubbles: true, detail: { tags: [...tags] } }));
     }
 
     function readRenderedTags() {
       return [...container.querySelectorAll('.tag-chip-item')]
         .map(chip => {
           const label = chip.cloneNode(true);
-          label.querySelectorAll('.tag-chip-remove').forEach(remove => remove.remove());
-          return label.textContent.trim();
+          const roleLabel = label.querySelector('.role-title-trigger')?.textContent || '';
+          label.querySelectorAll('.tag-chip-remove, .role-title-trigger').forEach(remove => remove.remove());
+          return roleLabel.trim() || label.textContent.trim();
         })
         .filter(Boolean);
     }
@@ -793,7 +1098,13 @@
     function addTag(value) {
       const clean = value.trim().replace(/^,+|,+$/g, '');
       if (clean && !tags.includes(clean)) {
-        tags.push(clean);
+        if (container.dataset.preferenceLocationMode) {
+          tags = clean.toLocaleLowerCase() === 'anywhere in the world'
+            ? ['Anywhere in the World']
+            : [...tags.filter(tag => tag.toLocaleLowerCase() !== 'anywhere in the world'), clean];
+        } else {
+          tags.push(clean);
+        }
         renderTags();
       }
       input.value = '';
@@ -806,6 +1117,7 @@
 
     input.addEventListener('keydown', e => {
       if (e.key === 'Enter' || e.key === ',') {
+        if (catalogOnly) return;
         e.preventDefault();
         addTag(input.value);
       } else if (e.key === 'Backspace' && input.value === '' && tags.length > 0) {
@@ -814,10 +1126,19 @@
     });
 
     input.addEventListener('blur', () => {
-      if (input.value.trim()) addTag(input.value);
+      if (!catalogOnly && input.value.trim()) addTag(input.value);
     });
 
     container.addEventListener('click', e => {
+      const roleTrigger = e.target.closest('.role-title-trigger');
+      if (roleTrigger) {
+        e.preventDefault();
+        e.stopPropagation();
+        void showRoleTitlePopover(roleTrigger);
+        return;
+      }
+      if (roleTitlePopover?.contains(e.target)) return;
+      if (roleTitlePopover && e.target.closest('.tag-text-input') === input) closeRoleTitlePopover();
       const removeBtn = e.target.closest('.tag-chip-remove');
       if (removeBtn) {
         e.stopPropagation();
@@ -827,24 +1148,520 @@
       }
     });
 
+    if (roleTitlePopover) {
+      container.addEventListener('pointerover', event => {
+        const trigger = event.target.closest('.role-title-trigger');
+        if (event.pointerType === 'touch' || !trigger || trigger.contains(event.relatedTarget)) return;
+        void showRoleTitlePopover(trigger);
+      });
+      container.addEventListener('focusin', event => {
+        const trigger = event.target.closest('.role-title-trigger');
+        if (trigger && !suppressRoleTitleFocus) void showRoleTitlePopover(trigger);
+      });
+      container.addEventListener('pointerleave', closeRoleTitlePopover);
+      document.addEventListener('pointerdown', event => {
+        if (!container.contains(event.target)) closeRoleTitlePopover();
+      });
+      document.addEventListener('keydown', event => {
+        if (event.key === 'Escape' && !roleTitlePopover.hidden) {
+          const anchor = roleTitleAnchor;
+          closeRoleTitlePopover();
+          if (anchor) {
+            suppressRoleTitleFocus = true;
+            anchor.focus();
+            setTimeout(() => { suppressRoleTitleFocus = false; }, 0);
+          }
+        }
+      });
+      window.addEventListener('resize', closeRoleTitlePopover);
+      window.addEventListener('scroll', closeRoleTitlePopover, true);
+      roleTitlePopover.addEventListener('click', event => {
+        if (event.target.closest('[data-role-title-close]')) closeRoleTitlePopover();
+      });
+      roleTitlePopover.addEventListener('submit', async event => {
+        if (!event.target.matches('.role-title-suggest-form')) return;
+        event.preventDefault();
+        const form = event.target;
+        const field = form.querySelector('input');
+        const button = form.querySelector('button[type="submit"]');
+        const title = field?.value.trim() || '';
+        if (!title) { field?.focus(); return; }
+        if (button) button.disabled = true;
+        try {
+          const response = await authClient.request('/profile-taxonomy/role-title-suggestions', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ category: roleTitleActive, title }),
+          });
+          const data = await response.json().catch(() => ({}));
+          if (!response.ok) throw new Error(data.detail || 'Title suggestion could not be saved.');
+          roleTitleCache.delete(roleTitleActive);
+          showToast(data.suggestion?.already_global
+            ? 'That title is already shared for this category.'
+            : 'Title added to your matching and sent to admin for review.', data.suggestion?.already_global ? 'info' : 'success');
+          if (roleTitleAnchor) await showRoleTitlePopover(roleTitleAnchor);
+        } catch (error) {
+          renderRoleTitlePhrases(roleTitleCache.get(roleTitleActive) || {}, false, error.message || 'Title suggestion could not be saved.');
+        } finally {
+          if (button?.isConnected) button.disabled = false;
+        }
+      });
+    }
+
     renderTags();
 
     tagInputs[containerId] = {
+      add: addTag,
       getTags: () => {
         // Commit any text still in the input, then prefer the chips the user
         // can actually see. This keeps a visual tag and the submitted payload
         // in sync even if the browser's blur/click ordering differs.
-        if (input.value.trim()) addTag(input.value);
+        if (!catalogOnly && input.value.trim()) addTag(input.value);
         const rendered = readRenderedTags();
         return rendered.length ? rendered : [...tags];
       },
       setTags: newTags => {
         tags = Array.isArray(newTags) ? [...newTags] : [];
+        if (container.dataset.preferenceLocationMode && tags.some(tag => String(tag).toLocaleLowerCase() === 'anywhere in the world')) {
+          tags = ['Anywhere in the World'];
+        }
         renderTags();
       },
     };
 
     return tagInputs[containerId];
+  }
+
+  function initTaxonomyAutocomplete(inputId, kind, containerId) {
+    const input = $(inputId);
+    const container = $(containerId);
+    if (!input || !container) return;
+    const popup = document.createElement('div');
+    popup.className = 'taxonomy-suggestions';
+    popup.id = `${inputId}Suggestions`;
+    popup.setAttribute('role', 'listbox');
+    popup.hidden = true;
+    container.appendChild(popup);
+    const requestPanel = document.createElement('div');
+    requestPanel.className = 'taxonomy-request-panel';
+    requestPanel.hidden = true;
+    const noun = kind === 'role' ? 'category' : kind;
+    requestPanel.innerHTML = `<label>Suggest a ${noun} for admin review<input type="text" maxlength="120" data-request-value placeholder="Enter a ${noun}"></label><div><button type="button" class="btn-pill btn-pill-primary" data-request-send>Submit suggestion</button><button type="button" class="btn-pill btn-pill-secondary" data-request-cancel>Cancel</button></div><p class="form-help-text" data-request-status role="status" aria-live="polite"></p>`;
+    container.appendChild(requestPanel);
+    input.setAttribute('aria-autocomplete', 'list');
+    input.setAttribute('aria-controls', popup.id);
+    let timer = 0;
+    let sequence = 0;
+    let items = [];
+    let active = -1;
+    let loading = false;
+    let errorMessage = '';
+
+    const close = ({ hideRequest = false } = {}) => {
+      sequence += 1;
+      clearTimeout(timer);
+      popup.hidden = true;
+      items = [];
+      active = -1;
+      loading = false;
+      errorMessage = '';
+      if (hideRequest) requestPanel.hidden = true;
+    };
+    const choose = item => {
+      const label = kind === 'location' ? (item.path || item.label) : item.label;
+      tagInputs[containerId]?.add(label);
+      close();
+    };
+    const render = () => {
+      const query = input.value.trim();
+      if (!items.length && !query && !loading && !errorMessage) { popup.hidden = true; return; }
+      const normalizeValue = value => String(value || '').normalize('NFKC').toLocaleLowerCase().replace(/[^\p{L}\p{N}+#]+/gu, ' ').trim().replace(/\s+/g, ' ');
+      const normalizedQuery = normalizeValue(query);
+      const exactMatch = normalizedQuery && items.some(item => {
+        const path = kind === 'location' ? String(item.path || '') : '';
+        return [item.label, path, ...path.split(',')].some(value => normalizeValue(value) === normalizedQuery);
+      });
+      const optionsMarkup = items.map((item, index) => {
+        const label = kind === 'location' ? item.path || item.label : item.label;
+        const sublabel = kind === 'location' && item.path !== item.label ? item.label : '';
+        return `<button type="button" class="taxonomy-suggestion${index === active ? ' is-active' : ''}" role="option" aria-selected="${index === active}" data-index="${index}"><span>${esc(label)}</span>${sublabel ? `<small>${esc(sublabel)}</small>` : ''}</button>`;
+      }).join('');
+      const statusMarkup = loading ? '<div class="taxonomy-suggestion-status" role="status">Searching…</div>'
+        : errorMessage ? `<div class="taxonomy-suggestion-status" role="status">${esc(errorMessage)}</div>` : '';
+      const otherMarkup = query && !exactMatch
+        ? `<button type="button" class="taxonomy-other-action" data-taxonomy-other${loading ? ' disabled' : ''}>Other · Suggest “${esc(query)}” for admin review</button>`
+        : '';
+      popup.innerHTML = optionsMarkup + statusMarkup + otherMarkup;
+      popup.hidden = false;
+    };
+    const openRequest = () => {
+      popup.hidden = true;
+      requestPanel.querySelector('[data-request-value]').value = input.value.trim();
+      requestPanel.querySelector('[data-request-status]').textContent = '';
+      requestPanel.hidden = false;
+      requestPanel.querySelector('[data-request-value]').focus();
+    };
+    const search = query => {
+      clearTimeout(timer);
+      const requestId = ++sequence;
+      items = [];
+      active = -1;
+      loading = true;
+      errorMessage = '';
+      render();
+      timer = setTimeout(async () => {
+        const params = new URLSearchParams({ kind, q: query.slice(0, 120), limit: '12' });
+        try {
+          const response = await authClient.request(`/profile-taxonomy/options?${params}`, { cache: 'no-store' });
+          if (!response.ok) throw new Error('suggestions unavailable');
+          const data = await response.json();
+          if (requestId !== sequence) return;
+          items = Array.isArray(data.items) ? data.items.filter(item => !(kind === 'role' && String(item.label || '').trim().toLocaleLowerCase() === 'other')) : [];
+          active = -1;
+          loading = false;
+          render();
+        } catch {
+          if (requestId !== sequence) return;
+          items = [];
+          active = -1;
+          loading = false;
+          errorMessage = 'Could not load suggestions. You can still suggest a value for admin review.';
+          render();
+        }
+      }, 220);
+    };
+
+    input.addEventListener('focus', () => search(input.value.trim()));
+    input.addEventListener('input', () => search(input.value.trim()));
+    input.addEventListener('keydown', event => {
+      if (popup.hidden) return;
+      if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && items.length) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        active = active < 0 ? (event.key === 'ArrowDown' ? 0 : items.length - 1)
+          : (active + (event.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length;
+        render();
+      } else if (event.key === 'Enter' && active >= 0 && items[active]) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        choose(items[active]);
+      } else if (event.key === 'Enter' && input.value.trim() && !loading) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        openRequest();
+      } else if (event.key === 'Escape') {
+        close();
+      }
+    }, true);
+    popup.addEventListener('mousedown', event => event.preventDefault());
+    popup.addEventListener('click', event => {
+      if (event.target.closest('[data-taxonomy-other]')) { openRequest(); return; }
+      const option = event.target.closest('[data-index]');
+      if (option) choose(items[Number(option.dataset.index)]);
+    });
+    requestPanel.addEventListener('click', async event => {
+      if (event.target.closest('[data-request-cancel]')) { requestPanel.hidden = true; return; }
+      if (!event.target.closest('[data-request-send]')) return;
+      const valueInput = requestPanel.querySelector('[data-request-value]');
+      const status = requestPanel.querySelector('[data-request-status]');
+      const label = valueInput.value.trim().replace(/\s+/g, ' ');
+      if (!label) { valueInput.focus(); return; }
+      const button = requestPanel.querySelector('[data-request-send]');
+      button.disabled = true;
+      status.textContent = 'Sending suggestion…';
+      try {
+        const response = await authClient.request('/profile-taxonomy/requests', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ kind, label }),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.detail || `Suggestion could not be sent (HTTP ${response.status}).`);
+        tagInputs[containerId]?.add(label);
+        input.value = '';
+        requestPanel.hidden = true;
+        showToast(data.request?.duplicate ? 'This suggestion is already awaiting admin review.' : 'Added to your preferences and sent to the admin for review.', 'success');
+        close();
+      } catch (error) {
+        status.textContent = error.message || 'Suggestion could not be sent.';
+      } finally {
+        button.disabled = false;
+      }
+    });
+    requestPanel.querySelector('[data-request-value]').addEventListener('keydown', event => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        requestPanel.querySelector('[data-request-send]').click();
+      }
+    });
+    input.addEventListener('blur', () => setTimeout(() => {
+      if (!container.contains(document.activeElement)) close({ hideRequest: true });
+    }, 120));
+    document.addEventListener('pointerdown', event => {
+      if (!container.contains(event.target)) close({ hideRequest: true });
+    }, true);
+  }
+
+  let taxonomyAdminParent = null;
+  let taxonomyAdminSearchTimer = 0;
+  let taxonomyAdminRequestId = 0;
+  const taxonomyRequestParents = new Map();
+  const taxonomyRequestSearchTimers = new Map();
+  const taxonomyRequestSearchSequences = new Map();
+
+  function renderTaxonomyRequests(requests) {
+    const mount = $('taxonomyRequests');
+    if (!mount) return;
+    mount.innerHTML = requests.length ? requests.map(request => {
+      const parent = taxonomyRequestParents.get(request.id);
+      return `<article class="taxonomy-admin-row taxonomy-request-row" data-request-id="${esc(request.id)}" data-request-kind="${esc(request.kind)}">
+        <div class="taxonomy-admin-item-meta"><b>${esc(request.label)}</b><small>${esc(request.kind)} · ${esc(request.email)} · ${esc(request.submitted_at)}</small></div>
+        ${request.kind === 'location' ? `<div class="taxonomy-request-parent"><input class="number-field-input" data-parent-search aria-label="Search parent country or state" placeholder="Search parent country or state" value="${esc(parent?.path || '')}"><div class="taxonomy-parent-options" data-parent-options hidden></div>${parent ? `<small>Selected parent: ${esc(parent.path)} (${esc(parent.level)})</small>` : ''}</div>` : ''}
+        <div class="taxonomy-admin-item-actions">
+          ${request.kind === 'location' ? `<button class="btn-pill btn-pill-primary" type="button" data-review-action="approve-country">Add as country</button><button class="btn-pill btn-pill-primary" type="button" data-review-action="approve">Add under parent</button>` : `<button class="btn-pill btn-pill-primary" type="button" data-review-action="approve">Approve to catalog</button>`}
+          <button class="btn-pill btn-pill-secondary" type="button" data-review-action="reject">Reject</button>
+        </div>
+      </article>`;
+    }).join('') : '<div class="taxonomy-admin-empty">No member suggestions are waiting for review.</div>';
+  }
+
+  async function loadTaxonomyRequests() {
+    if (!state.isAdmin) return;
+    const status = $('taxonomyRequestsStatus');
+    if (status) status.textContent = 'Loading member suggestions…';
+    try {
+      const response = await authClient.request('/admin/profile-taxonomy/requests?status=pending&limit=100', { cache: 'no-store' });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.detail || `Suggestions could not be loaded (HTTP ${response.status}).`);
+      const requests = Array.isArray(data.requests) ? data.requests : [];
+      renderTaxonomyRequests(requests);
+      if (status) status.textContent = `${requests.length} pending suggestion${requests.length === 1 ? '' : 's'}.`;
+    } catch (error) {
+      if (status) status.textContent = error.message || 'Suggestions could not be loaded.';
+      renderTaxonomyRequests([]);
+    }
+  }
+
+  async function searchTaxonomyRequestParents(row, query, requestSequence) {
+    const results = row.querySelector('[data-parent-options]');
+    const requestId = row.dataset.requestId;
+    if (!query.trim() || !row.isConnected || taxonomyRequestSearchSequences.get(requestId) !== requestSequence) return;
+    try {
+      const params = new URLSearchParams({ kind: 'location', q: query.trim(), limit: '25' });
+      const response = await authClient.request(`/admin/profile-taxonomy/items?${params}`, { cache: 'no-store' });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.detail || 'Location catalog search failed.');
+      if (!row.isConnected || taxonomyRequestSearchSequences.get(requestId) !== requestSequence
+        || row.querySelector('[data-parent-search]')?.value.trim() !== query.trim()) return;
+      const options = (data.items || []).filter(item => item.enabled && ['country', 'state'].includes(item.level));
+      results.innerHTML = options.map(item => `<button type="button" data-parent-id="${esc(item.id)}" data-parent-level="${esc(item.level)}" data-parent-path="${esc(item.path || item.label)}">${esc(item.path || item.label)} · ${esc(item.level)}</button>`).join('') || '<span>No country or state found.</span>';
+      results.hidden = false;
+    } catch (error) {
+      if (!row.isConnected || taxonomyRequestSearchSequences.get(requestId) !== requestSequence) return;
+      results.innerHTML = `<span>${esc(error.message || 'Location search failed.')}</span>`;
+      results.hidden = false;
+    }
+  }
+
+  async function reviewTaxonomyRequest(row, action) {
+    const requestId = row.dataset.requestId;
+    const kind = row.dataset.requestKind;
+    const parent = taxonomyRequestParents.get(requestId);
+    if (action === 'approve' && kind === 'location' && !parent?.id) {
+      showToast('Choose a parent country or state, or use Add as country.', 'error');
+      return;
+    }
+    const buttons = [...row.querySelectorAll('button')];
+    buttons.forEach(button => { button.disabled = true; });
+    try {
+      const payload = action.startsWith('approve')
+        ? { action: 'approve', ...(action === 'approve' && kind === 'location' ? { parent_id: parent.id } : {}) }
+        : { action: 'reject' };
+      const response = await authClient.request(`/admin/profile-taxonomy/requests/${encodeURIComponent(requestId)}/review`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.detail || `Suggestion review failed (HTTP ${response.status}).`);
+      taxonomyRequestParents.delete(requestId);
+      showToast(action === 'reject' ? 'Member suggestion rejected.' : 'Suggestion added to the shared catalog.', 'success');
+      await Promise.all([loadTaxonomyRequests(), loadTaxonomyAdminItems()]);
+      if (kind === 'role' && action.startsWith('approve')) {
+        void populateRoleCategoryFilterOptions();
+        void loadRoleTitleMappings();
+      }
+    } catch (error) {
+      showToast(error.message || 'Suggestion review failed.', 'error', 7000);
+      buttons.forEach(button => { button.disabled = false; });
+    }
+  }
+
+  function renderTaxonomyAdminItems(items) {
+    const mount = $('taxonomyAdminItems');
+    if (!mount) return;
+    mount.innerHTML = items.length ? items.map(item => `
+      <article class="taxonomy-admin-row" data-item-id="${esc(item.id)}">
+        <div class="taxonomy-admin-item-meta">
+          <input class="number-field-input taxonomy-admin-label" aria-label="Rename ${esc(item.label)}" maxlength="120" value="${esc(item.label)}">
+          <small>${esc(item.path || item.label)} · ${esc(item.level)}${item.builtin ? ' · built-in' : ' · custom'}</small>
+        </div>
+        <div class="taxonomy-admin-item-actions">
+          ${item.level === 'country' || item.level === 'state' ? `<button class="btn-pill btn-pill-secondary" type="button" data-tax-action="parent" data-item-id="${esc(item.id)}" data-parent-level="${esc(item.level)}" data-parent-label="${esc(item.label)}" data-parent-path="${esc(item.path || item.label)}">Use as parent${item.has_children ? ' · expand' : ''}</button>` : ''}
+          <button class="btn-pill btn-pill-secondary" type="button" data-tax-action="save" data-item-id="${esc(item.id)}">Rename</button>
+          <button class="btn-pill ${item.enabled ? 'btn-pill-secondary' : 'btn-pill-primary'}" type="button" data-tax-action="toggle" data-enabled="${item.enabled ? 'false' : 'true'}" data-item-id="${esc(item.id)}">${item.enabled ? 'Disable' : 'Enable'}</button>
+        </div>
+      </article>`).join('') : '<div class="taxonomy-admin-empty">No catalog items match this view.</div>';
+  }
+
+  async function loadTaxonomyAdminItems() {
+    const panel = $('profileTaxonomyAdmin');
+    if (!panel || !state.isAdmin) return;
+    panel.hidden = false;
+    const kind = $('taxonomyAdminKind')?.value || 'role';
+    const query = $('taxonomyAdminSearch')?.value.trim() || '';
+    const isLocation = kind === 'location';
+    const flatForm = $('taxonomyFlatAddForm');
+    const flatLabel = $('taxonomyFlatLabel');
+    const locationEditor = $('taxonomyLocationEditor');
+    const titleMappingEditor = $('roleTitleMappingAdmin');
+    if (flatForm) flatForm.hidden = isLocation;
+    if (flatLabel) flatLabel.placeholder = kind === 'role' ? 'Add a job category' : 'Add a skill';
+    if (locationEditor) locationEditor.hidden = !isLocation;
+    if (titleMappingEditor) titleMappingEditor.hidden = kind !== 'role';
+    const parent = taxonomyAdminParent;
+    const parentLabel = $('taxonomyLocationParentLabel');
+    const parentClear = $('taxonomyLocationParentClear');
+    const levelLabel = $('taxonomyLocationLevelLabel');
+    if (isLocation) {
+      if (parentLabel) parentLabel.textContent = parent ? `${parent.level}: ${parent.path || parent.label}` : 'Top level · add a country';
+      if (parentClear) parentClear.hidden = !parent;
+      if (levelLabel) levelLabel.textContent = parent?.level === 'country' ? 'New state or region'
+        : parent?.level === 'state' ? 'New city' : 'New country';
+    }
+    const status = $('taxonomyAdminStatus');
+    if (status) status.textContent = 'Loading catalog…';
+    const requestId = ++taxonomyAdminRequestId;
+    const params = new URLSearchParams({ kind, q: query, limit: '50' });
+    if (isLocation && !query && parent?.id) params.set('parent_id', parent.id);
+    try {
+      const response = await authClient.request(`/admin/profile-taxonomy/items?${params}`, { cache: 'no-store' });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.detail || `Catalog could not be loaded (HTTP ${response.status}).`);
+      if (requestId !== taxonomyAdminRequestId) return;
+      const items = Array.isArray(data.items) ? data.items : [];
+      renderTaxonomyAdminItems(items);
+      if (status) status.textContent = `${items.length} item${items.length === 1 ? '' : 's'} shown${query ? ` for “${query}”` : ''}. Search to find more.`;
+    } catch (error) {
+      if (requestId !== taxonomyAdminRequestId) return;
+      if (status) status.textContent = error.message || 'Catalog could not be loaded.';
+      renderTaxonomyAdminItems([]);
+    }
+  }
+
+  async function submitTaxonomyAdminItem(kind, label, parentId = null) {
+    const response = await authClient.request('/admin/profile-taxonomy/items', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind, label, parent_id: parentId }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || `Item could not be added (HTTP ${response.status}).`);
+    return data.item;
+  }
+
+  async function patchTaxonomyAdminItem(itemId, payload) {
+    const response = await authClient.request(`/admin/profile-taxonomy/items/${encodeURIComponent(itemId)}`, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || `Item could not be updated (HTTP ${response.status}).`);
+    return data.item;
+  }
+
+  function renderRoleTitleMappings(mappings) {
+    const mount = $('roleTitleMappings');
+    if (!mount) return;
+    mount.innerHTML = mappings.length ? mappings.map(mapping => `
+      <article class="taxonomy-admin-row" data-role-title-mapping-id="${esc(mapping.id)}">
+        <div class="taxonomy-admin-item-meta"><b>${esc(mapping.title)}</b><small>Mapped to ${esc(mapping.category)}${mapping.enabled ? '' : ' · category disabled'}</small></div>
+        <div class="taxonomy-admin-item-actions"><button class="btn-pill btn-pill-secondary" type="button" data-role-title-mapping-remove>Remove mapping</button></div>
+      </article>`).join('') : '<div class="taxonomy-admin-empty">No title mappings yet. Existing automatic title classification will continue to work.</div>';
+  }
+
+  async function loadRoleTitleMappings() {
+    if (!state.isAdmin || $('taxonomyAdminKind')?.value !== 'role') return;
+    const status = $('roleTitleMappingStatus');
+    if (status) status.textContent = 'Loading categories and title mappings…';
+    try {
+      const response = await authClient.request('/admin/profile-taxonomy/role-title-mappings', { cache: 'no-store' });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.detail || `Title mappings could not be loaded (HTTP ${response.status}).`);
+      const select = $('roleTitleMappingCategory');
+      const enabled = (data.categories || []).filter(category => category.enabled);
+      const previous = select?.value;
+      if (select) {
+        select.innerHTML = enabled.map(category => `<option value="${esc(category.id)}">${esc(category.label)}</option>`).join('');
+        if (enabled.some(category => category.id === previous)) select.value = previous;
+      }
+      const mappings = Array.isArray(data.mappings) ? data.mappings : [];
+      renderRoleTitleMappings(mappings);
+      void loadMemberRoleTitleSuggestions();
+      if (status) status.textContent = enabled.length
+        ? `${mappings.length} mapping${mappings.length === 1 ? '' : 's'}. Longer title phrases take precedence.`
+        : 'Add a job category above before mapping titles.';
+    } catch (error) {
+      if (status) status.textContent = error.message || 'Title mappings could not be loaded.';
+      renderRoleTitleMappings([]);
+    }
+  }
+
+  function renderMemberRoleTitleSuggestions(suggestions) {
+    const mount = $('roleTitleSuggestions');
+    if (!mount) return;
+    mount.innerHTML = suggestions.length ? suggestions.map(item => `
+      <article class="taxonomy-admin-row" data-role-title-suggestion-id="${esc(item.id)}">
+        <div class="taxonomy-admin-item-meta"><b>${esc(item.title)}</b><small>Suggested for ${esc(item.category)} · ${esc(item.email || 'Member')}</small></div>
+        <div class="taxonomy-admin-item-actions"><button class="btn-pill btn-pill-primary" type="button" data-role-title-review="approve">Approve globally</button><button class="btn-pill btn-pill-secondary" type="button" data-role-title-review="reject">Dismiss</button></div>
+      </article>`).join('') : '<div class="taxonomy-admin-empty">No title suggestions are waiting for review.</div>';
+  }
+
+  async function loadMemberRoleTitleSuggestions() {
+    if (!state.isAdmin || $('taxonomyAdminKind')?.value !== 'role') return;
+    const status = $('roleTitleSuggestionsStatus');
+    if (status) status.textContent = 'Loading member title suggestions…';
+    try {
+      const response = await authClient.request('/admin/profile-taxonomy/role-title-suggestions?limit=100', { cache: 'no-store' });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.detail || `Suggestions could not be loaded (HTTP ${response.status}).`);
+      const suggestions = Array.isArray(data.suggestions) ? data.suggestions : [];
+      renderMemberRoleTitleSuggestions(suggestions);
+      if (status) status.textContent = `${suggestions.length} pending member title suggestion${suggestions.length === 1 ? '' : 's'}.`;
+    } catch (error) {
+      if (status) status.textContent = error.message || 'Member title suggestions could not be loaded.';
+      renderMemberRoleTitleSuggestions([]);
+    }
+  }
+
+  async function reviewMemberRoleTitleSuggestion(suggestionId, action) {
+    const response = await authClient.request(`/admin/profile-taxonomy/role-title-suggestions/${encodeURIComponent(suggestionId)}/review`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || `Title suggestion review failed (HTTP ${response.status}).`);
+    return data.suggestion;
+  }
+
+  async function submitRoleTitleMapping(categoryId, title) {
+    const response = await authClient.request('/admin/profile-taxonomy/role-title-mappings', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ category_id: categoryId, title }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || `Title mapping could not be added (HTTP ${response.status}).`);
+    return data.mapping;
+  }
+
+  async function removeRoleTitleMapping(mappingId) {
+    const response = await authClient.request(`/admin/profile-taxonomy/role-title-mappings/${encodeURIComponent(mappingId)}`, { method: 'DELETE' });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || `Title mapping could not be removed (HTTP ${response.status}).`);
   }
 
   // =========================================================================
@@ -909,6 +1726,10 @@
         renderAppliedTable();
       } else if (target.id === 'hiringPostsSection') {
         void loadHiringPosts();
+      } else if (target.id === 'preferencesSection' && state.isAdmin) {
+        void loadTaxonomyAdminItems();
+        void loadRoleTitleMappings();
+        void loadTaxonomyRequests();
       } else if (target.id === 'sourcesSection') {
         renderSourceHealth();
         void loadSourceStatusTelemetry();
@@ -1020,7 +1841,9 @@
     if (jobs.length === 0) {
       const hasActiveFilters = Boolean(
         state.filters.search || state.filters.source || state.filters.minScore > 0 ||
-        state.filters.maxAge !== 72 || state.filters.alertableOnly || state.filters.remoteOnly
+        state.filters.maxAge !== 72 || state.filters.alertableOnly ||
+        state.filters.locations.length || state.filters.workModes.length ||
+        state.filters.roleCategory.length || state.filters.experienceBand || state.filters.status === 'matched'
       );
       container.innerHTML = `
         <div style="text-align:center;padding:48px 24px;color:var(--text-muted);display:flex;flex-direction:column;align-items:center;gap:12px;">
@@ -1087,8 +1910,12 @@
 
       const reasons = job.match_reasons || [];
       const skills = job.skills_detected || [];
+      const staleNotice = staleJobNotice(job);
 
       const signalsList = [];
+      if (job.role_category) {
+        signalsList.push(`<span class="signal-pill signal-role">${esc(job.role_category)}</span>`);
+      }
       skills.slice(0, 3).forEach(s => {
         signalsList.push(`<span class="signal-pill signal-skill">${esc(s)}</span>`);
       });
@@ -1126,6 +1953,7 @@
               <span class="meta-dot">·</span>
               <span class="meta-item">${SVG_ICONS.clock} ${esc(fmtAge(ts))}</span>
             </div>
+            ${staleNotice ? `<div class="job-stale-banner" role="status">${esc(staleNotice)}</div>` : ''}
             ${signalsHtml ? `<div class="opportunity-signals-row">${signalsHtml}</div>` : ''}
           </div>
 
@@ -1189,6 +2017,18 @@
     if (state.filters.search) {
       tags.push(`Query: "${esc(state.filters.search)}"`);
     }
+    if (state.filters.status === 'matched') tags.push('View: Matched');
+    if (state.filters.roleCategory.length) tags.push(`Roles: ${esc(state.filters.roleCategory.join(', '))}`);
+    if (state.filters.experienceBand) {
+      const labels = {
+        entry: 'Entry level · 0 to <1 yrs',
+        junior: 'Junior · 1 to <3 yrs',
+        mid: 'Mid level · 3 to <6 yrs',
+        senior: 'Senior · 6+ yrs',
+        unknown: 'Experience not specified',
+      };
+      tags.push(`Experience: ${labels[state.filters.experienceBand] || esc(state.filters.experienceBand)}`);
+    }
     if (state.filters.source) {
       tags.push(`Source: ${esc(state.filters.source)}`);
     }
@@ -1201,8 +2041,11 @@
     if (state.filters.alertableOnly) {
       tags.push('Alertable Only');
     }
-    if (state.filters.remoteOnly) {
-      tags.push('Remote Only');
+    if (state.filters.locations.length) {
+      tags.push(`Locations: ${esc(state.filters.locations.join(', '))}`);
+    }
+    if (state.filters.workModes.length) {
+      tags.push(`Work mode: ${esc(state.filters.workModes.map(value => ({ remote: 'Remote', hybrid: 'Hybrid', onsite: 'On-site' }[value] || value)).join(', '))}`);
     }
 
     if (tags.length === 0) {
@@ -1211,7 +2054,7 @@
     }
 
     bar.innerHTML = tags.map(t => `<span class="active-pill">${t}</span>`).join('') +
-      `<span class="clear-all-link" id="clearAllFiltersBtn">Clear all</span>`;
+      `<button type="button" class="clear-all-link" id="clearAllFiltersBtn">Clear all</button>`;
 
     const clearBtn = $('clearAllFiltersBtn');
     if (clearBtn) clearBtn.onclick = clearAllFilters;
@@ -1219,25 +2062,34 @@
 
   function clearAllFilters() {
     state.filters.search = '';
+    state.filters.status = 'all';
+    state.filters.roleCategory = [];
+    state.filters.experienceBand = '';
+    state.filters.locations = [];
+    state.filters.workModes = [];
     state.filters.source = '';
     state.filters.minScore = 0;
     state.filters.maxAge = 72;
     state.filters.sort = 'newest';
     state.filters.alertableOnly = false;
-    state.filters.remoteOnly = false;
+    syncFeedViewButtons();
+    dropdowns.roleCategory?.setValue([]);
+    dropdowns.experienceBand?.setValue('');
 
     $('searchInput').value = '';
     $('searchClearBtn').style.display = 'none';
 
     dropdowns.source?.setValue('', false);
+    if (dropdowns.location) {
+      dropdowns.location.locationQuery = '';
+      dropdowns.location.setValues([], []);
+    }
     dropdowns.score?.setValue('0', false);
     dropdowns.age?.setValue('72', false);
     dropdowns.sort?.setValue('newest', false);
 
     $('toggleAlertable').classList.remove('active');
     $('toggleAlertable').setAttribute('aria-pressed', 'false');
-    $('toggleRemote').classList.remove('active');
-    $('toggleRemote').setAttribute('aria-pressed', 'false');
 
     state.feedPage = 1;
     loadJobsFeed();
@@ -1312,6 +2164,13 @@
       applyBtn.href = job.url || '#';
     }
 
+    const staleNotice = $('inspStaleNotice');
+    if (staleNotice) {
+      const notice = staleJobNotice(job);
+      staleNotice.hidden = !notice;
+      staleNotice.textContent = notice;
+    }
+
     const copyBtn = $('inspCopyBtn');
     if (copyBtn) {
       copyBtn.onclick = () => {
@@ -1356,18 +2215,92 @@
     renderSourceDetails(job);
 
     const descEl = $('inspDescription');
+    const descTitleEl = $('inspDescriptionTitle');
     if (descEl) {
       const blockedInstahyre = job.source === 'instahyre'
         && String(job.source_details?.instahyre_detail_fetch_status || '').startsWith('blocked_http_');
-      const description = job.description || (blockedInstahyre
+      const rawDescription = job.description || (blockedInstahyre
         ? 'Instahyre restricted automated access to the full posting. Open Apply Direct to read it.'
         : job.source === 'instahyre'
           ? 'The complete Instahyre description is pending verification. Open Apply Direct to read the original posting.'
-          : 'JobBeeper has no full description for this listing. Open Apply Direct to read the complete posting.');
-      if (job.description_format === 'markdown') {
-        descEl.innerHTML = renderMarkdownDescription(description);
+          : 'No full description is available for this listing. Open Apply Direct to read the complete posting.');
+      const descriptionWordCount = Number(job.source_details?.description_word_count)
+        || String(rawDescription).replace(/<[^>]*>/g, ' ').split(/\s+/).filter(Boolean).length;
+      const hasLinkedInDetail = /\bJD:\s*\S/i.test(job.description || '')
+        || job.source_details?.linkedin_detail_fetch_status === 'complete'
+        || job.source_details?.description_quality === 'complete'
+        || descriptionWordCount >= 80;
+      const linkedinPreviewOnly = job.source === 'linkedin' && !hasLinkedInDetail;
+      const linkedinStatus = job.source_details?.linkedin_detail_fetch_status || '';
+      const retrySeconds = Number(job.source_details?.linkedin_detail_retry_after_seconds);
+      let description = rawDescription;
+
+      if (linkedinPreviewOnly) {
+        if (linkedinStatus === 'rate_limited') {
+          const retry = Number.isFinite(retrySeconds) && retrySeconds > 0
+            ? ` We’ll retry after the cooldown (about ${Math.ceil(retrySeconds / 60)} minutes).`
+            : ' We’ll retry after the cooldown.';
+          description = `LinkedIn is temporarily limiting access to the full job description. The data received so far does not include the full JD.${retry} Open Apply Direct to read the original posting.`;
+        } else if (linkedinStatus === 'unavailable' || linkedinStatus === 'incomplete') {
+          description = 'LinkedIn has not returned the full job description yet. The collected listing details are not a substitute for the JD. We’ll try again later; open Apply Direct to read the original posting.';
+        } else {
+          description = 'The full LinkedIn job description has not been retrieved yet. Open Apply Direct to read the original posting.';
+        }
+      }
+      if (descTitleEl) {
+        descTitleEl.textContent = linkedinPreviewOnly ? 'LinkedIn Description Status' : 'Job Description';
+      }
+      if (job.description_format === 'markdown' || containsHtmlDescription(rawDescription)) {
+        const formattedDescription = containsHtmlDescription(rawDescription)
+          ? htmlDescriptionToMarkdown(rawDescription)
+          : description;
+        descEl.innerHTML = renderMarkdownDescription(linkedinPreviewOnly ? description : formattedDescription);
       } else {
         descEl.textContent = description;
+      }
+
+      const jobId = String(job.id);
+      if (job.source === 'linkedin' && !/\bJD:\s*\S/i.test(job.description || '')) {
+        descEl.setAttribute('aria-busy', 'true');
+        if (!linkedinDetailRequests.has(jobId)) {
+          linkedinDetailRequests.add(jobId);
+          void (async () => {
+            try {
+              const response = await authClient.request(`/jobs/${encodeURIComponent(jobId)}`, { cache: 'no-store' });
+              if (!response.ok) throw new Error('LinkedIn details could not be loaded.');
+              const detailedJob = normalizeJob(await response.json());
+              if (!detailedJob || !/\bJD:\s*\S/i.test(detailedJob.description || '')) {
+                if (detailedJob?.source_details?.linkedin_detail_fetch_status === 'rate_limited') {
+                  const seconds = Number(detailedJob.source_details.linkedin_detail_retry_after_seconds);
+                  const retryMessage = Number.isFinite(seconds) && seconds > 0
+                    ? `Try again in about ${Math.ceil(seconds / 60)} minutes, or open Apply Direct.`
+                    : 'Try again later, or open Apply Direct.';
+                  if (state.selectedJobId === jobId && descEl.isConnected) {
+                    descEl.removeAttribute('aria-busy');
+                    if (descTitleEl) descTitleEl.textContent = 'LinkedIn Description Status';
+                    descEl.textContent = `LinkedIn is temporarily limiting access to the full job description. The data received so far does not include the full JD. ${retryMessage} Open Apply Direct to read the original posting.`;
+                  }
+                  return;
+                }
+                throw new Error('LinkedIn did not return the full job description.');
+              }
+
+              const index = state.jobs.findIndex(item => item.id === jobId);
+              if (index >= 0) state.jobs[index] = detailedJob;
+              if (state.selectedJobId === jobId) showJobInspector(detailedJob, false);
+            } catch (_error) {
+              if (state.selectedJobId === jobId && descEl.isConnected) {
+                descEl.removeAttribute('aria-busy');
+                if (descTitleEl) descTitleEl.textContent = 'LinkedIn Description Status';
+                descEl.textContent = 'The full LinkedIn description could not be loaded. Open Apply Direct to read the original posting.';
+              }
+            } finally {
+              linkedinDetailRequests.delete(jobId);
+            }
+          })();
+        }
+      } else {
+        descEl.removeAttribute('aria-busy');
       }
     }
 
@@ -1449,6 +2382,50 @@
     }
 
     return blocks.join('');
+  }
+
+  function containsHtmlDescription(value) {
+    return /<(?:p|div|ul|ol|li|br|h[1-6]|section|article|strong|b|em|i|a)\b/i.test(String(value || ''));
+  }
+
+  function htmlDescriptionToMarkdown(value) {
+    let source = String(value || '');
+    if (!containsHtmlDescription(source)) {
+      const decoded = new DOMParser().parseFromString(source, 'text/html').body.textContent || '';
+      if (containsHtmlDescription(decoded)) source = decoded;
+    }
+
+    const documentNode = new DOMParser().parseFromString(source, 'text/html');
+    const convert = node => {
+      if (node.nodeType === Node.TEXT_NODE) return node.nodeValue || '';
+      if (node.nodeType !== Node.ELEMENT_NODE) return '';
+      const tag = node.tagName.toLowerCase();
+      if (['script', 'style', 'noscript', 'iframe', 'object', 'svg', 'template'].includes(tag)) return '';
+      const content = Array.from(node.childNodes, convert).join('');
+      const trimmed = content.trim();
+      if (tag === 'br') return '\n';
+      if (/^h[1-6]$/.test(tag)) return `\n\n## ${trimmed}\n\n`;
+      if (tag === 'li') return `\n- ${trimmed}`;
+      if (tag === 'ul' || tag === 'ol') return `\n${content}\n`;
+      if (tag === 'strong' || tag === 'b') return trimmed ? `**${trimmed}**` : '';
+      if (tag === 'em' || tag === 'i') return trimmed ? `*${trimmed}*` : '';
+      if (tag === 'a') {
+        const label = trimmed || node.getAttribute('href') || '';
+        try {
+          const url = new URL(node.getAttribute('href') || '', location.href);
+          return ['http:', 'https:'].includes(url.protocol) ? `[${label}](${url.href})` : label;
+        } catch (_error) {
+          return label;
+        }
+      }
+      if (['p', 'div', 'section', 'article', 'blockquote'].includes(tag)) return `\n\n${trimmed}\n\n`;
+      return content;
+    };
+
+    return convert(documentNode.body)
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
   }
 
   function renderSourceDetails(job) {
@@ -1697,41 +2674,145 @@
     return { rank: 2, label: 'Healthy' };
   }
 
+  function sourceHealthToggle(enabled, label, name) {
+    return `<form><button type="submit" name="enabled" value="${!enabled}"
+      class="btn-pill btn-pill-secondary" aria-label="${esc(`${label} ${name}`)}">${label}</button></form>`;
+  }
+
+  function renderSourceHealthBoard(board, platformEnabled) {
+    const name = board.company_name || 'Unknown employer';
+    const status = board.enabled === false ? 'Paused'
+      : !platformEnabled ? 'Platform disabled'
+        : Date.parse(board.lease_until) > Date.now() ? 'Fetching now'
+          : board.last_outcome?.replaceAll('_', ' ') || 'Not run yet';
+    const nextDue = board.is_active && board.enabled !== false && platformEnabled
+      ? fmtTimestamp(board.next_due_at, 'minute') : '—';
+    return `<li class="source-health-board" data-board-key="${esc(board.board_key)}">
+      <strong>${esc(name)}</strong>
+      <span class="signal-pill signal-neutral">${esc(status)}</span>
+      <p class="auth-description">Next check (IST) ${esc(nextDue || '—')} ·
+        ${esc(board.last_jobs_new ?? 0)} jobs added last run · ${esc(board.poll_interval_seconds ?? '—')}s base interval
+        ${board.baseline_pending ? ' · Baseline pending' : ''}
+        ${board.last_error_type ? ` · ${esc(board.last_error_type)}` : ''}</p>
+      <div class="source-health-controls">
+        ${typeof board.enabled === 'boolean'
+          ? sourceHealthToggle(board.enabled, board.enabled ? 'Pause' : 'Resume', name) : ''}
+        ${Object.hasOwn(board, 'poll_override_seconds') ? `<form class="source-health-controls">
+          <label>Interval (seconds)
+            <input class="number-field-input" name="poll_seconds" type="number" min="60" max="86400" step="1"
+              value="${esc(board.poll_override_seconds ?? '')}" placeholder="Automatic"
+              aria-label="${esc(`Polling interval in seconds for ${name}`)}">
+          </label>
+          <button type="submit" class="btn-pill btn-pill-secondary">Save interval</button>
+        </form>` : ''}
+      </div>
+    </li>`;
+  }
+
   function renderSourceHealth() {
-    const sources = state.sourceStatus;
-    const enabled = [];
-    const paused = [];
-    for (const source of sources) {
-      const name = sourceLabels[source.source] || source.source;
-      if (source.enabled === false) {
-        paused.push(name);
-      } else {
-        enabled.push({ ...source, name, status: describeSourceStatus(source) });
-      }
+    if (!state.isAdmin) return;
+    const tree = $('sourceOverviewTable');
+    const expanded = new Set([...tree.querySelectorAll('details[open]')].map(item => item.dataset.source));
+    const scheduler = state.boardSchedulerStatus;
+    const settings = scheduler?.source_enabled || {};
+    const groups = new Map(state.sourceStatus.map(source => [source.source, { ...source, boards: [] }]));
+    for (const source of Object.keys(settings)) {
+      if (!groups.has(source)) groups.set(source, { source, boards: [] });
     }
-    enabled.sort((a, b) => a.status.rank - b.status.rank || a.name.localeCompare(b.name));
-    paused.sort((a, b) => a.localeCompare(b));
-    const issues = enabled.filter(source => source.status.rank === 0).length;
-    const overview = $('sourceOverviewStatus');
-    const message = state.sourceStatusError ? 'Source status is unavailable. Try Refresh status.'
-      : !sources.length ? 'Loading sources…'
-        : !enabled.length ? 'No sources enabled. Use Configure sources to turn on a provider.'
-          : `${enabled.length} enabled · ${issues} ${issues === 1 ? 'needs' : 'need'} attention`;
-    if (overview.textContent !== message) overview.textContent = message;
-    $('sourceOverviewTable').hidden = !enabled.length;
-    $('sourceOverviewTableBody').innerHTML = enabled.map(source => `
-      <tr>
-        <th scope="row">${esc(source.name)}</th>
-        <td><span class="signal-pill ${source.status.rank === 0 ? 'signal-warning' : source.status.rank === 2 ? 'signal-success' : 'signal-neutral'}">${esc(source.status.label)}</span>
-          ${source.status.detail ? `<span class="source-status-detail">${esc(source.status.detail)}</span>` : ''}</td>
-        <td class="meta-mono">${Number(source.last_24h?.new_jobs || 0).toLocaleString('en-IN')}</td>
-        <td>${esc(source.last_run ? fmtTimestamp(source.last_run, 'minute') : '—')}</td>
-      </tr>
-    `).join('');
-    $('pausedSourcesPanel').hidden = !paused.length;
-    $('pausedSourcesLabel').textContent = `Paused sources (${paused.length})`;
-    $('pausedSourcesList').innerHTML = paused.map(name => `<li>${esc(name)}</li>`).join('');
+    for (const board of scheduler?.configured_boards || []) {
+      if (!groups.has(board.source)) groups.set(board.source, { source: board.source, boards: [] });
+      groups.get(board.source).boards.push(board);
+    }
+    groups.delete('hirebase');
+    const platforms = [...groups.values()].map(source => {
+      const enabled = settings[source.source] ?? source.enabled ?? true;
+      return {
+        ...source, enabled,
+        name: sourceLabels[source.source] || source.source,
+        status: enabled ? describeSourceStatus(source) : { rank: 3, label: 'Disabled' },
+      };
+    }).sort((a, b) => a.status.rank - b.status.rank || a.name.localeCompare(b.name));
+    const enabledCount = platforms.filter(source => source.enabled).length;
+    const issues = platforms.filter(source => source.status.rank === 0).length;
+    $('sourceOverviewStatus').textContent = state.sourceStatusError ? 'Source telemetry is unavailable. Try Refresh status.'
+      : platforms.length ? `${enabledCount} enabled · ${issues} need attention` : 'Loading sources…';
+    tree.innerHTML = platforms.map(source => `<details class="source-disclosure" data-source="${esc(source.source)}"
+      ${expanded.has(source.source) ? 'open' : ''}>
+      <summary>${esc(source.name)} <span>${esc(source.status.label)} ·
+        ${Number(source.last_24h?.new_jobs || 0).toLocaleString('en-IN')} jobs added (24h)
+        ${source.boards.length ? ` · ${source.boards.length} boards` : ''}</span></summary>
+      <div class="source-disclosure-content">
+        <p class="auth-description">Last check (IST) ${esc(source.last_run ? fmtTimestamp(source.last_run, 'minute') : '—')}
+          ${source.status.detail ? ` · ${esc(source.status.detail)}` : ''}</p>
+        ${typeof settings[source.source] === 'boolean'
+          ? sourceHealthToggle(source.enabled, source.enabled ? 'Disable platform' : 'Enable platform', source.name) : ''}
+        ${source.boards.length ? `<ul class="source-health-boards">${source.boards
+          .sort((a, b) => (a.company_name || '').localeCompare(b.company_name || ''))
+          .map(board => renderSourceHealthBoard(board, source.enabled)).join('')}</ul>`
+          : `<p class="auth-description">${scheduler ? 'No scheduled company boards.' : 'Company schedules are unavailable.'}</p>`}
+      </div>
+    </details>`).join('');
     if ($('sourceDiagnostics').open) renderSourceDiagnostics();
+  }
+
+  let sourceHealthSaving = false;
+
+  async function saveSourceHealthSetting(event) {
+    event.preventDefault();
+    const form = event.target;
+    const button = event.submitter;
+    if (!state.isAdmin || sourceHealthSaving || !button) return;
+    const { source } = form.closest('[data-source]').dataset;
+    const boardKey = form.closest('[data-board-key]')?.dataset.boardKey;
+    const payload = { source };
+    if (boardKey) payload.board_key = boardKey;
+    if (button.name === 'enabled') payload.enabled = button.value === 'true';
+    else {
+      const value = form.elements.poll_seconds.value;
+      payload.poll_seconds = value === '' ? null : Number(value);
+    }
+    sourceHealthSaving = true;
+    button.disabled = true;
+    try {
+      const response = await authClient.request('/discovery/scheduler/settings', { method: 'PATCH', body: payload });
+      if (response.status === 401) { window.location.reload(); return; }
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(authClient.formatErrorDetail(data.detail) || `Save failed (HTTP ${response.status}).`);
+      }
+      if (!boardKey && state.config) {
+        (state.config.source_enabled ??= {})[source] = payload.enabled;
+        const input = [...document.querySelectorAll('#cfgSourcesWrap input[data-source]')]
+          .find(item => item.dataset.source === source);
+        if (input) input.checked = payload.enabled;
+      }
+      if (boardKey && state.config) {
+        const key = `${source}/${boardKey}`;
+        if (Object.hasOwn(payload, 'enabled')) {
+          const paused = new Set(state.config.paused_boards || []);
+          if (payload.enabled) paused.delete(key);
+          else paused.add(key);
+          state.config.paused_boards = [...paused];
+        } else {
+          const intervals = state.config.poll_seconds ??= {};
+          if (payload.poll_seconds === null) delete intervals[key];
+          else intervals[key] = payload.poll_seconds;
+        }
+      }
+      state.boardSchedulerStatus = await response.json();
+      renderBoardSchedulerStatus();
+      renderSourceHealth();
+      const platform = [...$('sourceOverviewTable').children].find(item => item.dataset.source === source);
+      const board = boardKey && [...(platform?.querySelectorAll('[data-board-key]') || [])]
+        .find(item => item.dataset.boardKey === boardKey);
+      (board || platform)?.querySelector(button.name === 'enabled' ? 'button[name="enabled"]' : 'input[name="poll_seconds"]')?.focus();
+      showToast('Source setting saved.', 'success');
+    } catch (error) {
+      showToast(error.message || 'Could not save source setting.', 'error', 7000);
+    } finally {
+      button.disabled = false;
+      sourceHealthSaving = false;
+    }
   }
 
   function renderSourceDiagnostics() {
@@ -1869,10 +2950,8 @@
       if (response.status === 401) { window.location.reload(); return; }
       if (!response.ok) throw new Error(`Persistent scheduler status unavailable (HTTP ${response.status}).`);
       state.boardSchedulerStatus = await response.json();
-    } catch (error) {
+    } catch {
       state.boardSchedulerStatus = null;
-      const summary = $('boardSchedulerSummary');
-      if (summary) summary.textContent = error.message || 'Persistent scheduler status unavailable.';
     }
     renderBoardSchedulerStatus();
   }
@@ -1880,6 +2959,127 @@
   // =========================================================================
   // 13. Configuration & Preferences Management
   // =========================================================================
+  const PROFILE_WORK_MODES = ['On-site', 'Hybrid', 'Remote'];
+  const PROFILE_ANYWHERE = 'Anywhere in the World';
+  const PROFILE_MODE_LOCATION_INPUTS = {
+    'On-site': ['onsiteLocationsTagContainer', 'onsiteLocationsInput'],
+    Hybrid: ['hybridLocationsTagContainer', 'hybridLocationsInput'],
+    Remote: ['remoteLocationsTagContainer', 'remoteLocationsInput'],
+  };
+  let hybridLocationSyncing = false;
+  let hybridExcludedOnsiteLocations = [];
+
+  function normalizedModeLocations(config) {
+    const stored = config?.work_mode_locations;
+    if (stored && typeof stored === 'object' && !Array.isArray(stored) && Object.keys(stored).length) {
+      return Object.fromEntries(PROFILE_WORK_MODES.map(mode => [mode, Array.isArray(stored[mode]) ? stored[mode] : []]));
+    }
+    const legacy = Array.isArray(config?.locations) ? config.locations : [];
+    return Object.fromEntries(PROFILE_WORK_MODES.map(mode => [
+      mode,
+      mode === 'Remote' && config?.remote_worldwide ? [PROFILE_ANYWHERE] : [...legacy],
+    ]));
+  }
+
+  function updatePreferencesModeScopes() {
+    let onsiteSelected = false;
+    document.querySelectorAll('input[name="preferredWorkMode"]').forEach(input => {
+      if (input.value === 'On-site') onsiteSelected = input.checked;
+      const scope = document.querySelector(`[data-preference-mode-scope="${CSS.escape(input.value)}"]`);
+      const panel = scope?.querySelector(`[data-preference-mode-location="${CSS.escape(input.value)}"]`);
+      if (panel) panel.hidden = !input.checked;
+      const error = document.querySelector(`[data-mode-location-error="${CSS.escape(input.value)}"]`);
+      if (!input.checked && error) error.hidden = true;
+    });
+    const hybridCopy = $('hybridSameAsOnsiteLocations');
+    const hybridCopyLabel = hybridCopy?.closest('.preferences-mode-copy');
+    const hybridEnabled = Boolean(document.querySelector('input[name="preferredWorkMode"][value="Hybrid"]')?.checked);
+    if (hybridCopy && (!onsiteSelected || !hybridEnabled)) {
+      hybridCopy.checked = false;
+      hybridExcludedOnsiteLocations = [];
+    }
+    if (hybridCopyLabel) hybridCopyLabel.hidden = !onsiteSelected || !hybridEnabled;
+    updateHybridLocationCopyState();
+  }
+
+  function syncHybridLocationsFromOnsite() {
+    if (!$('hybridSameAsOnsiteLocations')?.checked) return;
+    const onsite = tagInputs.onsiteLocationsTagContainer?.getTags() || [];
+    const onsiteKeys = new Set(onsite.map(preferenceLocationKey));
+    hybridExcludedOnsiteLocations = hybridExcludedOnsiteLocations.filter(value => onsiteKeys.has(preferenceLocationKey(value)));
+    const excluded = new Set(hybridExcludedOnsiteLocations.map(preferenceLocationKey));
+    const inherited = onsite.filter(value => !excluded.has(preferenceLocationKey(value)));
+    const currentHybrid = tagInputs.hybridLocationsTagContainer?.getTags() || [];
+    const hybrid = mergePreferenceLocations(currentHybrid, inherited);
+    hybridLocationSyncing = true;
+    try { tagInputs.hybridLocationsTagContainer?.setTags(hybrid); }
+    finally { hybridLocationSyncing = false; }
+    if (!preferenceLocationsOverlap(onsite, hybrid)) {
+      const control = $('hybridSameAsOnsiteLocations');
+      if (control) control.checked = false;
+      hybridExcludedOnsiteLocations = [];
+    }
+  }
+
+  function updateHybridLocationCopyState() {
+    const container = $('hybridLocationsTagContainer');
+    const input = $('hybridLocationsInput');
+    if (container) {
+      container.classList.remove('is-copy-locked');
+      container.removeAttribute('aria-disabled');
+    }
+    if (input) input.disabled = false;
+    document.querySelectorAll('[data-location-worldwide="Hybrid"]').forEach(button => { button.disabled = false; });
+  }
+
+  function preferenceLocationKey(value) {
+    return String(value || '').normalize('NFKC').trim().toLocaleLowerCase();
+  }
+
+  function preferenceLocationsOverlap(first, second) {
+    if (second.some(value => preferenceLocationKey(value) === PROFILE_ANYWHERE.toLocaleLowerCase())) return first.length > 0;
+    const values = new Set(second.map(preferenceLocationKey));
+    return first.some(value => values.has(preferenceLocationKey(value)));
+  }
+
+  function mergePreferenceLocations(existing, incoming) {
+    const values = [...existing, ...incoming];
+    if (values.some(value => preferenceLocationKey(value) === PROFILE_ANYWHERE.toLocaleLowerCase())) return [PROFILE_ANYWHERE];
+    const seen = new Set();
+    return values.filter(value => {
+      const key = preferenceLocationKey(value);
+      if (!key || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }
+
+  function removeOnsiteLocationsFromHybrid(onsiteValues) {
+    const onsiteKeys = new Set((onsiteValues || []).map(preferenceLocationKey));
+    if (!onsiteKeys.size) return;
+    const hybrid = tagInputs.hybridLocationsTagContainer?.getTags() || [];
+    hybridLocationSyncing = true;
+    try {
+      tagInputs.hybridLocationsTagContainer?.setTags(hybrid.filter(value => !onsiteKeys.has(preferenceLocationKey(value))));
+    } finally {
+      hybridLocationSyncing = false;
+    }
+  }
+
+  function updateHybridLocationInheritanceFromHybrid() {
+    if (hybridLocationSyncing || !$('hybridSameAsOnsiteLocations')?.checked) return;
+    const onsite = tagInputs.onsiteLocationsTagContainer?.getTags() || [];
+    const hybrid = tagInputs.hybridLocationsTagContainer?.getTags() || [];
+    const hybridKeys = new Set(hybrid.map(preferenceLocationKey));
+    hybridExcludedOnsiteLocations = onsite.filter(value => !hybridKeys.has(preferenceLocationKey(value)));
+    if (!preferenceLocationsOverlap(onsite, hybrid)) {
+      const control = $('hybridSameAsOnsiteLocations');
+      if (control) control.checked = false;
+      hybridExcludedOnsiteLocations = [];
+    }
+    updateHybridLocationCopyState();
+  }
+
   function populatePreferencesForm() {
     if (!state.config) return;
     const c = state.config;
@@ -1889,6 +3089,21 @@
     tagInputs.skillsTagContainer?.setTags(c.skills || []);
     tagInputs.excludeTitlesTagContainer?.setTags(c.title_exclude || []);
     tagInputs.excludeRolesTagContainer?.setTags(c.excluded_role_terms || []);
+    if ($('skillsMustMatchToggle')) $('skillsMustMatchToggle').checked = Boolean(c.skills_must_match);
+    if ($('remoteWorldwideToggle')) $('remoteWorldwideToggle').checked = Boolean(c.remote_worldwide);
+
+    const modeLocations = normalizedModeLocations(c);
+    document.querySelectorAll('input[name="preferredWorkMode"]').forEach(input => {
+      input.checked = Array.isArray(c.work_modes) && c.work_modes.includes(input.value);
+    });
+    for (const [mode, [containerId]] of Object.entries(PROFILE_MODE_LOCATION_INPUTS)) {
+      tagInputs[containerId]?.setTags(modeLocations[mode]);
+    }
+    if ($('hybridSameAsOnsiteLocations')) $('hybridSameAsOnsiteLocations').checked = Boolean(c.hybrid_includes_onsite_locations);
+    hybridExcludedOnsiteLocations = Array.isArray(c.hybrid_excluded_onsite_locations) ? [...c.hybrid_excluded_onsite_locations] : [];
+    updatePreferencesModeScopes();
+    syncHybridLocationsFromOnsite();
+    updateHybridLocationCopyState();
 
     if ($('cfgCandidateExp')) $('cfgCandidateExp').value = c.candidate_experience_years ?? '';
     if ($('cfgMinExp')) $('cfgMinExp').value = c.min_experience_years ?? '';
@@ -1915,6 +3130,8 @@
     if (kekaBoards) kekaBoards.value = JSON.stringify(c.keka_boards || [], null, 2);
     const darwinboxBoards = $('cfgDarwinboxBoards');
     if (darwinboxBoards) darwinboxBoards.value = JSON.stringify(c.darwinbox_boards || [], null, 2);
+    const eightfoldBoards = $('cfgEightfoldBoards');
+    if (eightfoldBoards) eightfoldBoards.value = JSON.stringify(c.eightfold_boards || [], null, 2);
 
   }
 
@@ -1950,6 +3167,7 @@
       ['cfgWorkableBoards', 'workable_boards', 'Workable'],
       ['cfgKekaBoards', 'keka_boards', 'Keka'],
       ['cfgDarwinboxBoards', 'darwinbox_boards', 'Darwinbox'],
+      ['cfgEightfoldBoards', 'eightfold_boards', 'Eightfold'],
     ];
     for (const [elementId, configKey, label] of boardArrays) {
       const raw = $(elementId)?.value.trim() || '[]';
@@ -1968,12 +3186,26 @@
 
   function collectUserPreferencesPayload() {
     const payload = collectPreferencesPayload();
+    const workModes = [...document.querySelectorAll('input[name="preferredWorkMode"]:checked')].map(input => input.value);
+    const workModeLocations = Object.fromEntries(Object.entries(PROFILE_MODE_LOCATION_INPUTS).map(([mode, [containerId]]) => [
+      mode,
+      tagInputs[containerId]?.getTags() || [],
+    ]));
+    const locations = [...new Set(workModes.flatMap(mode => workModeLocations[mode] || [])
+      .filter(location => String(location).trim().toLocaleLowerCase() !== PROFILE_ANYWHERE.toLocaleLowerCase()))];
     return {
-      target_roles: payload.target_roles, locations: payload.locations, skills: payload.skills,
+      target_roles: payload.target_roles, locations, skills: payload.skills,
+      skills_must_match: Boolean($('skillsMustMatchToggle')?.checked),
+      remote_worldwide: workModes.includes('Remote') && workModeLocations.Remote.length === 1 && workModeLocations.Remote[0] === PROFILE_ANYWHERE,
+      work_mode_locations: workModeLocations,
+      hybrid_includes_onsite_locations: Boolean($('hybridSameAsOnsiteLocations')?.checked),
+      hybrid_excluded_onsite_locations: [...hybridExcludedOnsiteLocations],
       title_exclude: payload.title_exclude, excluded_role_terms: payload.excluded_role_terms,
       candidate_experience_years: payload.candidate_experience_years,
       min_experience_years: payload.min_experience_years, max_experience_years: payload.max_experience_years,
-      match_threshold: payload.match_threshold, max_age_hours: payload.max_age_hours, remote_only: payload.remote_only,
+      match_threshold: payload.match_threshold, max_age_hours: payload.max_age_hours,
+      remote_only: workModes.length === 1 && workModes[0] === 'Remote',
+      work_modes: workModes,
     };
   }
 
@@ -1988,7 +3220,7 @@
       if (panel) panel.hidden = false;
       const connected = Boolean(data.connection?.connected);
       if (status) status.textContent = connected
-        ? 'Telegram is connected to your Job Beeper account. Notifications are not enabled by this link.'
+        ? 'Telegram is connected. Notifications are not enabled by this link.'
         : data.configured
           ? 'Telegram is not connected yet.'
           : 'Telegram linking is not configured by the administrator yet.';
@@ -2208,7 +3440,7 @@
       if (anchor) {
         anchor.href = data.url;
         anchor.hidden = false;
-        anchor.textContent = `Open Job Beeper in Telegram (link expires in ${Math.ceil(data.expires_in_seconds / 60)} minutes)`;
+        anchor.innerHTML = `<span>Open <em class="brand-word">Break-up</em> in Telegram (link expires in ${Math.ceil(data.expires_in_seconds / 60)} minutes)</span>`;
       }
       if (status) status.textContent = 'Link created. Open it in Telegram and press Start. Return here and refresh the connection status. Generate a new link if this one expires.';
     } catch (error) {
@@ -2282,6 +3514,91 @@
     }
   }
 
+  let linkedinPreferencesRequest = 0;
+
+  function resetLinkedinPreferencesReview() {
+    if ($('linkedinPreferencesReview')) $('linkedinPreferencesReview').hidden = true;
+    $('linkedinPreferencesSuggestions')?.replaceChildren();
+  }
+
+  async function parseLinkedinPreferences() {
+    const file = $('linkedinPreferencesFile')?.files?.[0];
+    const status = $('linkedinPreferencesStatus');
+    const button = $('linkedinPreferencesParse');
+    const request = ++linkedinPreferencesRequest;
+    resetLinkedinPreferencesReview();
+    if (!file || !/\.zip$/i.test(file.name)) {
+      if (status) status.textContent = 'Choose a LinkedIn export ZIP first.';
+      return;
+    }
+    if (file.size > 20 * 1024 * 1024) {
+      if (status) status.textContent = 'The ZIP must be no larger than 20 MB.';
+      return;
+    }
+    if (button) button.disabled = true;
+    if (status) status.textContent = 'Finding suggestions…';
+    const body = new FormData();
+    body.append('file', file);
+    try {
+      const response = await authClient.request('/preferences/linkedin', { method: 'POST', body });
+      if (response.status === 401) { window.location.reload(); return; }
+      const result = await response.json().catch(() => ({}));
+      if (request !== linkedinPreferencesRequest) return;
+      if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : 'Could not read this ZIP.');
+      const list = $('linkedinPreferencesSuggestions');
+      let count = 0;
+      for (const [key, title] of [['target_roles', 'Target roles'], ['skills', 'Skills']]) {
+        const values = Array.isArray(result.suggestions?.[key]) ? result.suggestions[key] : [];
+        if (!values.length || !list) continue;
+        const group = document.createElement('fieldset');
+        const legend = document.createElement('legend');
+        legend.textContent = title;
+        group.appendChild(legend);
+        values.forEach(value => {
+          if (typeof value !== 'string') return;
+          const label = document.createElement('label');
+          label.style.display = 'block';
+          const checkbox = document.createElement('input');
+          checkbox.type = 'checkbox';
+          checkbox.checked = true;
+          checkbox.dataset.linkedinField = key;
+          checkbox.value = value;
+          label.append(checkbox, document.createTextNode(` ${value}`));
+          group.appendChild(label);
+          count++;
+        });
+        list.appendChild(group);
+      }
+      if (count && $('linkedinPreferencesReview')) $('linkedinPreferencesReview').hidden = false;
+      if (status) status.textContent = count ? 'Review the suggestions below. Nothing has been saved.' : 'No matching role or skill suggestions found in this export.';
+    } catch (error) {
+      if (request === linkedinPreferencesRequest && status) status.textContent = error.message || 'Could not read this ZIP.';
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
+  function applyLinkedinPreferences() {
+    const selected = $('linkedinPreferencesSuggestions')?.querySelectorAll('input[data-linkedin-field]:checked') || [];
+    let added = 0;
+    let skipped = 0;
+    for (const [field, container] of [['target_roles', 'rolesTagContainer'], ['skills', 'skillsTagContainer']]) {
+      const tags = tagInputs[container];
+      if (!tags) continue;
+      const merged = tags.getTags();
+      for (const input of selected) {
+        if (input.dataset.linkedinField !== field || merged.some(value => value.toLowerCase() === input.value.toLowerCase())) continue;
+        if (merged.length >= 100) { skipped++; continue; }
+        merged.push(input.value);
+        added++;
+      }
+      tags.setTags(merged);
+    }
+    resetLinkedinPreferencesReview();
+    if ($('linkedinPreferencesFile')) $('linkedinPreferencesFile').value = '';
+    if ($('linkedinPreferencesStatus')) $('linkedinPreferencesStatus').textContent = `${added} suggestion(s) added to the form.${skipped ? ' Some were skipped because the 100-item limit was reached.' : ''} Review your preferences and select Save My Preferences to save.`;
+  }
+
   async function savePreferences() {
     let payload;
     try {
@@ -2297,9 +3614,29 @@
     if (!state.isAdmin) {
       const missing = [];
       if (!payload.target_roles?.length) missing.push('at least one target role');
-      if (!payload.locations?.length && !payload.remote_only) missing.push('a target location or enable Remote only for worldwide remote jobs');
-      if (missing.length) {
-        const message = `Add ${missing.join(' and ')} before saving your preferences.`;
+      if (!payload.work_modes?.length) missing.push('at least one preferred work mode');
+      const missingScopes = [];
+      for (const mode of PROFILE_WORK_MODES) {
+        const required = payload.work_modes?.includes(mode);
+        const values = payload.work_mode_locations?.[mode] || [];
+        const invalid = required && !values.length;
+        const error = document.querySelector(`[data-mode-location-error="${CSS.escape(mode)}"]`);
+        if (error) error.hidden = !invalid;
+        if (invalid) missingScopes.push(mode);
+      }
+      const locationStatus = $('workModeLocationStatus');
+      if (missingScopes.length) {
+        const message = `Choose a location scope for each selected mode: ${missingScopes.join(', ')}.`;
+        if (locationStatus) locationStatus.textContent = message;
+        const first = PROFILE_MODE_LOCATION_INPUTS[missingScopes[0]]?.[1];
+        if (first) $(first)?.focus();
+      } else if (locationStatus) {
+        locationStatus.textContent = missing.length ? `Add ${missing.join(' and ')} before saving your preferences.` : '';
+      }
+      if (missing.length || missingScopes.length) {
+        const message = missingScopes.length
+          ? `Choose a location scope for ${missingScopes.join(', ')} before saving your preferences.`
+          : `Add ${missing.join(' and ')} before saving your preferences.`;
         if ($('saveStatusMessage')) $('saveStatusMessage').textContent = message;
         showToast(message, 'error', 7000);
         return;
@@ -2360,6 +3697,8 @@
       if (onboardingNotice) onboardingNotice.hidden = Boolean(data.preferences?.onboarding_complete || state.isAdmin);
       const resumePanel = $('resumeAssistPanel');
       if (resumePanel) resumePanel.hidden = Boolean(state.isAdmin || data.preferences?.onboarding_complete);
+      const linkedinPanel = $('linkedinPreferencesPanel');
+      if (linkedinPanel) linkedinPanel.hidden = Boolean(state.isAdmin);
       const telegramPanel = $('telegramConnectPanel');
       if (telegramPanel) telegramPanel.hidden = Boolean(state.isAdmin);
       // Empty preferences no longer block the feed. Members can browse the
@@ -2381,17 +3720,27 @@
       minutes: '4320',
       page: String(state.feedPage),
       per_page: String(state.feedPageSize),
+      status: state.filters.status,
       sort_by: sortParameters.sort_by,
       sort_order: sortParameters.sort_order,
     });
     const searchQuery = String(state.filters.search || '').trim();
     if (searchQuery) params.set('search', searchQuery);
     if (state.filters.source) params.set('source', state.filters.source);
+    if (state.filters.roleCategory.length) params.set('role_category', state.filters.roleCategory.join('||'));
+    if (state.filters.experienceBand) params.set('experience_band', state.filters.experienceBand);
     if (state.filters.minScore > 0) params.set('min_score', String(state.filters.minScore));
     if (state.filters.maxAge > 0) params.set('max_age_hours', String(state.filters.maxAge));
     else params.set('all_time', 'true');
     if (state.filters.alertableOnly) params.set('alertable_only', 'true');
-    if (state.filters.remoteOnly) params.set('remote_only', 'true');
+    if (state.filters.locations.length) params.set('location', state.filters.locations.join('||'));
+    if (state.filters.workModes.length) params.set('work_mode', state.filters.workModes.join('||'));
+    return params;
+  }
+
+  function locationOptionsParams() {
+    const params = jobsFeedParams();
+    for (const key of ['page', 'per_page', 'sort_by', 'sort_order', 'location']) params.delete(key);
     return params;
   }
 
@@ -2402,6 +3751,14 @@
     jobsFeedRequest = null;
     nextJobsPage?.controller.abort();
     nextJobsPage = null;
+  }
+
+  function syncFeedViewButtons() {
+    document.querySelectorAll('[data-feed-status]').forEach(button => {
+      const active = button.dataset.feedStatus === state.filters.status;
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-pressed', String(active));
+    });
   }
 
   function requestJobsPage(path, priority = 'auto') {
@@ -2439,6 +3796,12 @@
   async function loadJobsFeed({ usePrefetch = false, prefetchNext = true, refreshSummary = false } = {}) {
     if (signingOut) return;
     const params = jobsFeedParams();
+    const nextLocationScope = locationOptionsParams().toString();
+    if (locationOptionsScope !== nextLocationScope) {
+      locationOptionsScope = nextLocationScope;
+      locationOptionsLoadedAt = 0;
+      dropdowns.location?.setLoading(true);
+    }
     const path = '/jobs?' + params.toString();
     const prefetched = usePrefetch && nextJobsPage?.path === path ? nextJobsPage : null;
     if (prefetched) nextJobsPage = null;
@@ -2448,7 +3811,7 @@
     const refreshBtn = $('refreshFeedBtn');
     refreshBtn?.classList.add('is-loading');
     if (!state.pagination) renderFeedLoading();
-    else $('jobsListContainer')?.setAttribute('aria-busy', 'true');
+    else setFeedRefreshing(true);
 
     try {
       const jobsData = await request.promise;
@@ -2466,7 +3829,11 @@
       state.isStaticFallback = false;
 
       if (!state.summary) updateTelemetry(0, 0, 0, 'Live Feed');
+      setFeedRefreshing(false);
       renderFeed();
+      void populateLocationFilterOptions({
+        force: state.filters.locations.length > 0 && Number(jobsData.pagination?.total || 0) === 0,
+      });
       const selection = state.jobs.find(job => job.id === state.selectedJobId);
       if (previousSelection && selection && JSON.stringify(previousSelection) !== JSON.stringify(selection)) {
         showJobInspector(selection, false);
@@ -2495,31 +3862,53 @@
       if (jobsFeedRequest === request) {
         jobsFeedRequest = null;
         refreshBtn?.classList.remove('is-loading');
-        $('jobsListContainer')?.setAttribute('aria-busy', 'false');
+        setFeedRefreshing(false);
       }
+    }
+  }
+
+  function setFeedRefreshing(isRefreshing) {
+    const container = $('jobsListContainer');
+    if (!container) return;
+    container.classList.toggle('is-loading-results', isRefreshing);
+    container.setAttribute('aria-busy', String(isRefreshing));
+    const existing = container.querySelector('.feed-refresh-indicator');
+    if (isRefreshing && !existing) {
+      container.insertAdjacentHTML('afterbegin', `
+        <div class="feed-refresh-indicator" role="status" aria-live="polite">
+          <span class="feed-refresh-spinner" aria-hidden="true"></span>
+          <span>Updating opportunities…</span>
+        </div>`);
+    } else if (!isRefreshing) {
+      existing?.remove();
     }
   }
 
   function renderFeedLoading() {
     const container = $('jobsListContainer');
     if (!container) return;
-    container.setAttribute('aria-busy', 'true');
     container.innerHTML = Array.from({ length: 3 }, () => `
       <div class="opportunity-skeleton" aria-hidden="true">
         <span class="skeleton-score"></span>
         <span class="skeleton-content"><span></span><span></span><span></span></span>
         <span class="skeleton-action"></span>
       </div>`).join('');
+    setFeedRefreshing(true);
   }
 
-  async function loadSourceStatusTelemetry() {
+  async function loadSourceStatusTelemetry(force = false) {
     if (!state.isAdmin) {
       state.sourceStatus = [];
       return;
     }
     if (state.activeSection !== 'sourcesSection') return;
+    const tree = $('sourceOverviewTable');
+    if (!force && (sourceHealthSaving || tree.contains(document.activeElement))) return;
     try {
-      const res = await authClient.request('/source-status', { cache: 'no-store' });
+      const [res] = await Promise.all([
+        authClient.request('/source-status', { cache: 'no-store' }),
+        loadBoardSchedulerStatus(),
+      ]);
       if (res.status === 401) { window.location.reload(); return; }
       if (!res.ok) throw new Error();
       const data = await res.json();
@@ -2529,7 +3918,7 @@
       state.sourceStatus = [];
       state.sourceStatusError = true;
     }
-    if (state.activeSection === 'sourcesSection') renderSourceHealth();
+    if (state.activeSection === 'sourcesSection' && !sourceHealthSaving && (force || !tree.contains(document.activeElement))) renderSourceHealth();
   }
 
   const sourceToolLoaders = {
@@ -2540,7 +3929,7 @@
     ]),
     sourceDiagnostics: () => {
       renderSourceDiagnostics();
-      return Promise.all([loadWorkdayInventoryStatus(), loadBoardSchedulerStatus()]);
+      return loadWorkdayInventoryStatus();
     },
     hirebaseBudgetPanel: loadHirebaseBudgetStatus,
   };
@@ -2959,7 +4348,7 @@
       tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:var(--space-12);">Loading discovered boards…</td></tr>';
     }
     try {
-      const response = await authClient.request('/discovery/boards?limit=1000', { cache: 'no-store' });
+      const response = await authClient.request('/discovery/boards?limit=100', { cache: 'no-store' });
       if (!response.ok) throw new Error(`Could not load boards (HTTP ${response.status}).`);
       const data = await response.json();
       state.discoveredBoards = data.boards || [];
@@ -2973,26 +4362,20 @@
     event.preventDefault();
     const button = $('discoverCompanyBtn');
     const status = $('boardDiscoveryStatus');
-    const companyName = $('discoveryCompanyName')?.value.trim();
-    const websiteUrl = $('discoveryWebsiteUrl')?.value.trim();
     const careersUrl = $('discoveryCareersUrl')?.value.trim();
-    const country = $('discoveryCountry')?.value.trim();
-    if (!companyName || !websiteUrl) return;
+    if (!careersUrl) return;
     if (button) button.disabled = true;
-    if (status) status.textContent = 'Scanning public company and careers pages…';
+    if (status) status.textContent = 'Detecting and verifying the employer board…';
     try {
-      const response = await authClient.request('/discovery/companies/scan', {
+      const response = await authClient.request('/discovery/boards/add-url', {
         method: 'POST',
-        body: { company_name: companyName, website_url: websiteUrl, careers_url: careersUrl || null, country: country || null },
+        body: { url: careersUrl },
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.detail || `Discovery failed (HTTP ${response.status}).`);
-      const found = Number(data.boards_discovered || 0);
-      if (status) status.textContent = `${data.company_name}: checked ${data.pages_checked} public page(s), found ${found} board candidate(s). No source was enabled.`;
-      if ($('discoveryCompanyName')) $('discoveryCompanyName').value = '';
-      if ($('discoveryWebsiteUrl')) $('discoveryWebsiteUrl').value = '';
+      if (status) status.textContent = `${data.company_name} · ${data.provider}: ${data.board_url} · ${data.review_status === 'active' ? 'Scanning enabled; first inventory is silent.' : 'Saved for review.'}`;
       if ($('discoveryCareersUrl')) $('discoveryCareersUrl').value = '';
-      await Promise.all([loadDiscoveredBoards(), loadGlobalDiscoveryCompanies()]);
+      await Promise.all([loadDiscoveredBoards(), loadSourceStatusTelemetry()]);
     } catch (error) {
       if (status) status.textContent = error.message || 'Company discovery failed.';
       showToast(error.message || 'Company discovery failed.', 'error', 7000);
@@ -3092,6 +4475,74 @@
     }
   }
 
+  let roleCategoryFilterRequestId = 0;
+  async function populateRoleCategoryFilterOptions() {
+    if (!dropdowns.roleCategory) return;
+    const requestId = ++roleCategoryFilterRequestId;
+    try {
+      const response = await authClient.request('/profile-taxonomy/options?kind=role&limit=100', { cache: 'no-store' });
+      if (!response.ok) throw new Error('Role categories unavailable');
+      const data = await response.json();
+      if (requestId !== roleCategoryFilterRequestId) return;
+      const labels = [...new Set((Array.isArray(data.items) ? data.items : [])
+        .map(item => String(item?.label || '').trim())
+        .filter(Boolean))];
+      const options = labels.map(label => ({ value: label, label }));
+      const selected = state.filters.roleCategory.filter(value => labels.includes(value));
+      const selectionChanged = selected.length !== state.filters.roleCategory.length;
+      state.filters.roleCategory = selected;
+      dropdowns.roleCategory.setOptions(options, selected);
+      if (selectionChanged) {
+        state.feedPage = 1;
+        void loadJobsFeed();
+      }
+    } catch {
+      // Keep the built-in filter list usable if the taxonomy endpoint is temporarily unavailable.
+    }
+  }
+
+  async function populateLocationFilterOptions({ force = false } = {}) {
+    if (!dropdowns.location) return;
+    const params = locationOptionsParams();
+    const scope = params.toString();
+    if (locationOptionsPendingScope === scope ||
+        (!force && locationOptionsScope === scope && Date.now() - locationOptionsLoadedAt < 60_000)) return;
+    locationOptionsScope = scope;
+    locationOptionsPendingScope = scope;
+    let cachedLocations = null;
+    try {
+      const cached = JSON.parse(localStorage.getItem(locationFilterCacheKey()) || 'null');
+      if (cached?.scope === scope && Date.now() - cached.savedAt < 60_000 && Array.isArray(cached.locations)) {
+        cachedLocations = [...new Set(cached.locations.filter(Boolean))];
+      }
+    } catch {
+      cachedLocations = null;
+    }
+    if (cachedLocations) dropdowns.location.setLocations(cachedLocations);
+    else {
+      dropdowns.location.setLocations([]);
+      dropdowns.location.setLoading(true);
+    }
+    try {
+      const response = await authClient.request('/job-locations?' + scope, { cache: 'no-store' });
+      if (!response.ok) throw new Error('Location options unavailable');
+      const data = await response.json();
+      if (locationOptionsScope !== scope) return;
+      const locations = [...new Set((data.locations || []).filter(Boolean))];
+      localStorage.setItem(locationFilterCacheKey(), JSON.stringify({ scope, locations, savedAt: Date.now() }));
+      locationOptionsLoadedAt = Date.now();
+      const previousCount = state.filters.locations.length;
+      state.filters.locations = state.filters.locations.filter(value => locations.includes(value));
+      dropdowns.location.setLocations(locations);
+      dropdowns.location.setValues(state.filters.locations, state.filters.workModes);
+      if (state.filters.locations.length !== previousCount) void loadJobsFeed();
+    } catch {
+      if (locationOptionsScope === scope && !cachedLocations) dropdowns.location.setLoading(false);
+    } finally {
+      if (locationOptionsPendingScope === scope) locationOptionsPendingScope = '';
+    }
+  }
+
   // =========================================================================
   // 15. DOM Event Listeners & Hotkey (⌘K / Ctrl+K)
   // =========================================================================
@@ -3099,13 +4550,73 @@
     const searchInp = $('searchInput');
     const searchClear = $('searchClearBtn');
 
-    if (searchInp) {
-      searchInp.addEventListener('input', e => {
+    document.querySelectorAll('input[name="preferredWorkMode"]').forEach(input => {
+      input.addEventListener('change', () => {
+        if (!input.checked) {
+          const containerId = PROFILE_MODE_LOCATION_INPUTS[input.value]?.[0];
+          if (input.value === 'On-site' && $('hybridSameAsOnsiteLocations')?.checked) {
+            removeOnsiteLocationsFromHybrid(tagInputs[containerId]?.getTags() || []);
+          }
+          tagInputs[containerId]?.setTags([]);
+          if (input.value === 'Hybrid' || input.value === 'On-site') {
+            const hybridCopy = $('hybridSameAsOnsiteLocations');
+            if (hybridCopy) hybridCopy.checked = false;
+            hybridExcludedOnsiteLocations = [];
+          }
+        }
+        updatePreferencesModeScopes();
+        if ($('workModeLocationStatus')) $('workModeLocationStatus').textContent = '';
+      });
+    });
+    $('hybridSameAsOnsiteLocations')?.addEventListener('change', event => {
+      if (event.currentTarget.checked) {
+        hybridExcludedOnsiteLocations = [];
+        syncHybridLocationsFromOnsite();
+      } else {
+        removeOnsiteLocationsFromHybrid(tagInputs.onsiteLocationsTagContainer?.getTags() || []);
+        hybridExcludedOnsiteLocations = [];
+      }
+      updateHybridLocationCopyState();
+    });
+    document.querySelectorAll('[data-preference-location-mode]').forEach(container => {
+      container.addEventListener('tag-input-change', event => {
+        const mode = container.dataset.preferenceLocationMode;
+        const error = document.querySelector(`[data-mode-location-error="${CSS.escape(mode)}"]`);
+        if (error && event.detail?.tags?.length) error.hidden = true;
+        if (event.detail?.tags?.length && $('workModeLocationStatus')) $('workModeLocationStatus').textContent = '';
+        if (mode === 'On-site') syncHybridLocationsFromOnsite();
+        if (mode === 'Hybrid') updateHybridLocationInheritanceFromHybrid();
+      });
+    });
+    document.querySelectorAll('[data-location-worldwide]').forEach(button => {
+      button.addEventListener('click', () => {
+        const mode = button.dataset.locationWorldwide;
+        const containerId = PROFILE_MODE_LOCATION_INPUTS[mode]?.[0];
+        tagInputs[containerId]?.setTags([PROFILE_ANYWHERE]);
+        const error = document.querySelector(`[data-mode-location-error="${CSS.escape(mode)}"]`);
+        if (error) error.hidden = true;
+        if ($('workModeLocationStatus')) $('workModeLocationStatus').textContent = '';
+      });
+    });
+
+    document.querySelectorAll('[data-feed-status]').forEach(button => {
+      button.addEventListener('click', () => {
+        const status = button.dataset.feedStatus;
+        if (!['all', 'matched'].includes(status) || status === state.filters.status) return;
+        state.filters.status = status;
+        state.feedPage = 1;
+        syncFeedViewButtons();
+        loadJobsFeed();
+      });
+    });
+
+    for (const [input, filter] of [[searchInp, 'search']]) {
+      input?.addEventListener('input', e => {
         const val = e.target.value;
-        if (searchClear) searchClear.style.display = val ? 'inline-flex' : 'none';
-        if (state.filters.search === val.trim()) return;
+        if (filter === 'search' && searchClear) searchClear.style.display = val ? 'inline-flex' : 'none';
+        if (state.filters[filter] === val.trim()) return;
         cancelJobsFeed();
-        state.filters.search = val.trim();
+        state.filters[filter] = val.trim();
         state.feedPage = 1;
         jobsSearchTimer = setTimeout(loadJobsFeed, 250);
       });
@@ -3151,26 +4662,16 @@
       });
     }
 
-    const remoteBtn = $('toggleRemote');
-    if (remoteBtn) {
-      remoteBtn.addEventListener('click', () => {
-        state.filters.remoteOnly = !state.filters.remoteOnly;
-        remoteBtn.classList.toggle('active', state.filters.remoteOnly);
-        remoteBtn.setAttribute('aria-pressed', String(state.filters.remoteOnly));
-        state.feedPage = 1;
-        loadJobsFeed();
-      });
-    }
-
     // Refresh buttons
     $('refreshFeedBtn')?.addEventListener('click', () => {
       if (state.activeSection === 'hiringPostsSection') void loadHiringPosts();
       else void loadJobsFeed({ refreshSummary: true });
     });
     $('refreshSourcesBtn')?.addEventListener('click', () => {
-      void loadSourceStatusTelemetry();
+      if (!sourceHealthSaving) void loadSourceStatusTelemetry(true);
       loadOpenSourceTools();
     });
+    $('sourceOverviewTable')?.addEventListener('submit', saveSourceHealthSetting);
     $('configureSourcesBtn')?.addEventListener('click', () => revealSourcePanel('preferencesSection', 'sourceSettings'));
     $('sourceSettingsBoardLink')?.addEventListener('click', event => {
       event.preventDefault();
@@ -3229,6 +4730,27 @@
           if (job) toggleMarkJobApplied(job);
         } else if (applyDirectBtn) {
           e.stopPropagation();
+          const job = state.jobs.find(j => String(j.id) === String(applyDirectBtn.dataset.jobId));
+          if (state.filters.status === 'all' && !state.isAdmin && job && window.ApplyPreferences && /^https?:\/\//i.test(job.url)) {
+            e.preventDefault();
+            window.ApplyPreferences.open({
+              job,
+              fetchPreferences: async () => {
+                const response = await authClient.request('/preferences', { cache: 'no-store' });
+                if (!response.ok) throw new Error('Preferences fetch failed');
+                return response.json();
+              },
+              savePreferences: async payload => {
+                const response = await authClient.request('/preferences', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+                if (!response.ok) throw new Error('Preferences save failed');
+                const data = await response.json();
+                state.config = data.preferences;
+                populatePreferencesForm();
+                void loadJobsFeed();
+              },
+              onError: message => showToast(message, 'error', 7000),
+            });
+          }
         } else if (row) {
           showJobInspector(state.jobs.find(job => job.id === row.dataset.jobId));
         }
@@ -3239,9 +4761,210 @@
     if ($('exportAppliedJsonBtn')) $('exportAppliedJsonBtn').addEventListener('click', () => exportAppliedData('json'));
     if ($('exportAppliedCsvBtn')) $('exportAppliedCsvBtn').addEventListener('click', () => exportAppliedData('csv'));
 
+    $('taxonomyAdminKind')?.addEventListener('change', () => {
+      taxonomyAdminParent = null;
+      if ($('taxonomyAdminSearch')) $('taxonomyAdminSearch').value = '';
+      void loadTaxonomyAdminItems();
+      if ($('taxonomyAdminKind')?.value === 'role') void loadRoleTitleMappings();
+    });
+    $('taxonomyAdminSearch')?.addEventListener('input', () => {
+      clearTimeout(taxonomyAdminSearchTimer);
+      taxonomyAdminSearchTimer = setTimeout(() => void loadTaxonomyAdminItems(), 220);
+    });
+    $('taxonomyRequests')?.addEventListener('input', event => {
+      const input = event.target.closest('[data-parent-search]');
+      if (!input) return;
+      const row = input.closest('[data-request-id]');
+      const requestId = row.dataset.requestId;
+      taxonomyRequestParents.delete(requestId);
+      row.querySelector('.taxonomy-parent-selected')?.remove();
+      const timer = taxonomyRequestSearchTimers.get(requestId);
+      clearTimeout(timer);
+      const requestSequence = (taxonomyRequestSearchSequences.get(requestId) || 0) + 1;
+      taxonomyRequestSearchSequences.set(requestId, requestSequence);
+      const results = row.querySelector('[data-parent-options]');
+      const query = input.value.trim();
+      if (!query) {
+        results.hidden = true;
+        results.replaceChildren();
+        row.querySelector('.taxonomy-parent-selected')?.remove();
+        return;
+      }
+      results.hidden = false;
+      results.textContent = 'Searching…';
+      taxonomyRequestSearchTimers.set(requestId, setTimeout(() => {
+        void searchTaxonomyRequestParents(row, query, requestSequence);
+      }, 250));
+    });
+    $('taxonomyRequests')?.addEventListener('click', event => {
+      const parentOption = event.target.closest('[data-parent-id]');
+      if (parentOption) {
+        const row = parentOption.closest('[data-request-id]');
+        const requestId = row.dataset.requestId;
+        clearTimeout(taxonomyRequestSearchTimers.get(requestId));
+        taxonomyRequestSearchSequences.set(requestId, (taxonomyRequestSearchSequences.get(requestId) || 0) + 1);
+        const parent = {
+          id: parentOption.dataset.parentId,
+          level: parentOption.dataset.parentLevel,
+          path: parentOption.dataset.parentPath,
+        };
+        taxonomyRequestParents.set(requestId, parent);
+        const input = row.querySelector('[data-parent-search]');
+        input.value = parent.path;
+        row.querySelector('[data-parent-options]').hidden = true;
+        let note = row.querySelector('.taxonomy-parent-selected');
+        if (!note) {
+          note = document.createElement('small');
+          note.className = 'taxonomy-parent-selected';
+          row.querySelector('.taxonomy-request-parent').appendChild(note);
+        }
+        note.textContent = `Selected parent: ${parent.path} (${parent.level})`;
+        return;
+      }
+      const action = event.target.closest('[data-review-action]');
+      if (action) void reviewTaxonomyRequest(action.closest('[data-request-id]'), action.dataset.reviewAction);
+    });
+    document.addEventListener('pointerdown', event => {
+      document.querySelectorAll('#taxonomyRequests [data-request-id]').forEach(row => {
+        if (row.querySelector('.taxonomy-request-parent')?.contains(event.target)) return;
+        const requestId = row.dataset.requestId;
+        clearTimeout(taxonomyRequestSearchTimers.get(requestId));
+        taxonomyRequestSearchSequences.set(requestId, (taxonomyRequestSearchSequences.get(requestId) || 0) + 1);
+        const menu = row.querySelector('[data-parent-options]');
+        if (menu) menu.hidden = true;
+      });
+    }, true);
+    $('taxonomyFlatAddForm')?.addEventListener('submit', async event => {
+      event.preventDefault();
+      const kind = $('taxonomyAdminKind')?.value || 'role';
+      const input = $('taxonomyFlatLabel');
+      try {
+        await submitTaxonomyAdminItem(kind, input?.value || '');
+        if (input) input.value = '';
+        showToast(`${kind === 'role' ? 'Role' : 'Skill'} added to the shared catalog.`, 'success');
+        await loadTaxonomyAdminItems();
+        if (kind === 'role') {
+          void populateRoleCategoryFilterOptions();
+          void loadRoleTitleMappings();
+        }
+      } catch (error) {
+        if ($('taxonomyAdminStatus')) $('taxonomyAdminStatus').textContent = error.message;
+      }
+    });
+    $('roleTitleMappingForm')?.addEventListener('submit', async event => {
+      event.preventDefault();
+      const status = $('roleTitleMappingStatus');
+      const title = $('roleTitleMappingTitle');
+      const category = $('roleTitleMappingCategory');
+      try {
+        await submitRoleTitleMapping(category?.value || '', title?.value || '');
+        if (title) title.value = '';
+        showToast('Job title mapped to the shared category.', 'success');
+        await loadRoleTitleMappings();
+      } catch (error) {
+        if (status) status.textContent = error.message || 'Title mapping could not be added.';
+      }
+    });
+    $('roleTitleMappings')?.addEventListener('click', async event => {
+      const button = event.target.closest('[data-role-title-mapping-remove]');
+      if (!button) return;
+      const mappingId = button.closest('[data-role-title-mapping-id]')?.dataset.roleTitleMappingId;
+      if (!mappingId) return;
+      button.disabled = true;
+      try {
+        await removeRoleTitleMapping(mappingId);
+        showToast('Job title mapping removed.', 'success');
+        await loadRoleTitleMappings();
+      } catch (error) {
+        button.disabled = false;
+        if ($('roleTitleMappingStatus')) $('roleTitleMappingStatus').textContent = error.message || 'Title mapping could not be removed.';
+      }
+    });
+    $('roleTitleSuggestions')?.addEventListener('click', async event => {
+      const button = event.target.closest('[data-role-title-review]');
+      const row = button?.closest('[data-role-title-suggestion-id]');
+      if (!button || !row) return;
+      button.disabled = true;
+      row.querySelectorAll('button').forEach(item => { item.disabled = true; });
+      try {
+        const action = button.dataset.roleTitleReview;
+        const suggestion = await reviewMemberRoleTitleSuggestion(row.dataset.roleTitleSuggestionId, action);
+        showToast(action === 'approve'
+          ? `${suggestion.title} is now shared under ${suggestion.category}.`
+          : 'Suggestion dismissed. The member can still match this title personally.', 'success');
+        await loadRoleTitleMappings();
+        if (action === 'approve') void loadJobsFeed({ refreshSummary: true });
+      } catch (error) {
+        row.querySelectorAll('button').forEach(item => { item.disabled = false; });
+        if ($('roleTitleSuggestionsStatus')) $('roleTitleSuggestionsStatus').textContent = error.message || 'Title suggestion review failed.';
+      }
+    });
+    $('taxonomyLocationAddForm')?.addEventListener('submit', async event => {
+      event.preventDefault();
+      const input = $('taxonomyLocationLabel');
+      try {
+        await submitTaxonomyAdminItem('location', input?.value || '', taxonomyAdminParent?.id || null);
+        if (input) input.value = '';
+        showToast('Location added to the shared hierarchy.', 'success');
+        await loadTaxonomyAdminItems();
+      } catch (error) {
+        if ($('taxonomyAdminStatus')) $('taxonomyAdminStatus').textContent = error.message;
+      }
+    });
+    $('taxonomyLocationParentClear')?.addEventListener('click', () => {
+      taxonomyAdminParent = null;
+      void loadTaxonomyAdminItems();
+    });
+    $('taxonomyAdminItems')?.addEventListener('click', async event => {
+      const button = event.target.closest('[data-tax-action]');
+      if (!button) return;
+      const itemId = button.dataset.itemId;
+      const row = button.closest('.taxonomy-admin-row');
+      const action = button.dataset.taxAction;
+      const kind = $('taxonomyAdminKind')?.value || 'role';
+      try {
+        if (action === 'parent') {
+          taxonomyAdminParent = {
+            id: itemId, level: button.dataset.parentLevel,
+            label: button.dataset.parentLabel, path: button.dataset.parentPath,
+          };
+          if ($('taxonomyAdminSearch')) $('taxonomyAdminSearch').value = '';
+        } else if (action === 'save') {
+          const label = row?.querySelector('.taxonomy-admin-label')?.value || '';
+          await patchTaxonomyAdminItem(itemId, { label });
+          showToast('Catalog label updated.', 'success');
+        } else if (action === 'toggle') {
+          await patchTaxonomyAdminItem(itemId, { enabled: button.dataset.enabled === 'true' });
+          if (button.dataset.enabled === 'false' && taxonomyAdminParent?.id === itemId) taxonomyAdminParent = null;
+          showToast(button.dataset.enabled === 'true' ? 'Catalog item enabled.' : 'Catalog item disabled.', 'success');
+        }
+        await loadTaxonomyAdminItems();
+        if (kind === 'role' && action !== 'parent') {
+          void populateRoleCategoryFilterOptions();
+          void loadRoleTitleMappings();
+        }
+      } catch (error) {
+        if ($('taxonomyAdminStatus')) $('taxonomyAdminStatus').textContent = error.message;
+      }
+    });
+
     // Preferences save button
     if ($('savePreferencesBtn')) $('savePreferencesBtn').addEventListener('click', savePreferences);
     if ($('parseResumeBtn')) $('parseResumeBtn').addEventListener('click', parseResumeForSuggestions);
+    $('linkedinPreferencesParse')?.addEventListener('click', parseLinkedinPreferences);
+    $('linkedinPreferencesApply')?.addEventListener('click', applyLinkedinPreferences);
+    $('linkedinPreferencesHelp')?.addEventListener('click', event => {
+      if (typeof window.JobBeeperOnboarding?.openLinkedInGuide === 'function') {
+        window.JobBeeperOnboarding.openLinkedInGuide(event.currentTarget);
+      } else if ($('linkedinPreferencesStatus')) {
+        $('linkedinPreferencesStatus').textContent = 'LinkedIn export instructions are temporarily unavailable.';
+      }
+    });
+    $('linkedinPreferencesFile')?.addEventListener('change', () => {
+      linkedinPreferencesRequest++;
+      resetLinkedinPreferencesReview();
+      if ($('linkedinPreferencesStatus')) $('linkedinPreferencesStatus').textContent = '';
+    });
     if ($('createTelegramLinkBtn')) $('createTelegramLinkBtn').addEventListener('click', createTelegramLink);
     if ($('telegramNotificationsEnabled')) $('telegramNotificationsEnabled').addEventListener('change', updateTelegramNotificationSetting);
     if ($('refreshTelegramStatusBtn')) $('refreshTelegramStatusBtn').addEventListener('click', loadTelegramStatus);
@@ -3272,6 +4995,71 @@
       value: state.filters.source,
       onChange: (val) => {
         state.filters.source = val;
+        state.feedPage = 1;
+        loadJobsFeed();
+      },
+    });
+
+    dropdowns.roleCategory = new CustomDropdown({
+      container: 'roleCategoryFilterMount',
+      id: 'roleCategoryFilter',
+      ariaLabel: 'Filter by role category',
+      multiple: true,
+      options: [
+        ...[
+          'Software Development', 'Backend', 'Frontend', 'Full Stack', 'Mobile',
+          'Data Engineering', 'Data Science & Analytics', 'AI & Machine Learning',
+          'DevOps & SRE', 'Cloud & Platform Engineering', 'QA & Test Engineering',
+          'Cybersecurity', 'IT Support & Systems Administration', 'Network Engineering',
+          'Database Administration', 'Civil Engineering', 'Mechanical Engineering',
+          'Electrical & Electronics Engineering', 'Chemical & Process Engineering',
+          'Industrial & Manufacturing Engineering', 'Environmental Engineering',
+          'Biomedical Engineering', 'Aerospace Engineering', 'Automotive Engineering',
+          'Robotics & Mechatronics', 'Architecture & Building Design', 'Solutions Architecture', 'Product Management',
+          'Project & Program Management', 'UX/UI Design', 'Graphic & Visual Design',
+          'Sales & Business Development', 'Marketing & Communications', 'Customer Success',
+          'Customer Support', 'Finance & Accounting', 'Business Analysis',
+          'Human Resources & Recruiting', 'Operations & Supply Chain',
+          'Research & Laboratory Science', 'Healthcare & Clinical', 'Education & Teaching',
+          'Legal', 'Construction & Skilled Trades', 'Retail & Hospitality',
+          'Engineering (Unspecified)', 'Other',
+        ].map(value => ({ value, label: value })),
+      ],
+      value: state.filters.roleCategory,
+      onChange: value => {
+        state.filters.roleCategory = value;
+        state.feedPage = 1;
+        loadJobsFeed();
+      },
+    });
+
+    dropdowns.experienceBand = new CustomDropdown({
+      container: 'experienceBandFilterMount',
+      id: 'experienceBandFilter',
+      ariaLabel: 'Filter by required experience',
+      options: [
+        { value: '', label: 'Any experience' },
+        { value: 'entry', label: 'Entry level · 0 to <1 yrs' },
+        { value: 'junior', label: 'Junior · 1 to <3 yrs' },
+        { value: 'mid', label: 'Mid level · 3 to <6 yrs' },
+        { value: 'senior', label: 'Senior · 6+ yrs' },
+        { value: 'unknown', label: 'Not specified' },
+      ],
+      value: state.filters.experienceBand,
+      onChange: value => {
+        state.filters.experienceBand = value;
+        state.feedPage = 1;
+        loadJobsFeed();
+      },
+    });
+
+    dropdowns.location = new LocationWorkModeDropdown({
+      container: 'locationFilterMount',
+      id: 'locationFilter',
+      ariaLabel: 'Filter by location and work mode',
+      onChange: (locations, workModes) => {
+        state.filters.locations = locations;
+        state.filters.workModes = workModes;
         state.feedPage = 1;
         loadJobsFeed();
       },
@@ -3336,18 +5124,108 @@
   // 17. Authentication Gate & Main Application Lifecycle
   // =========================================================================
   let workspaceInitialized = false;
+  let onboardingController = null;
+  let onboardingInitializationPending = false;
+  let authMode = 'login';
+  let pendingPasswordResetToken = '';
+  let clerkEnabled = false;
+  let clerkMounted = false;
+  let authInitializationComplete = false;
+  const adminAuthOnly = /^\/admin\/?$/.test(window.location.pathname);
+
+  function loadScript(src, attributes = {}) {
+    return new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = src;
+      script.async = true;
+      Object.entries(attributes).forEach(([key, value]) => script.setAttribute(key, value));
+      script.onload = resolve;
+      script.onerror = () => reject(new Error('Clerk sign-in could not be loaded.'));
+      document.head.append(script);
+    });
+  }
+
+  async function initializeClerk() {
+    if (adminAuthOnly) return;
+    try {
+      const response = await authClient.request('/auth/clerk/config', { cache: 'no-store' });
+      if (!response.ok) return;
+      const config = await response.json();
+      if (!config.enabled || !config.publishable_key || !config.frontend_api) return;
+      clerkEnabled = true;
+      const domain = String(config.frontend_api).replace(/[^a-zA-Z0-9.:-]/g, '');
+      await loadScript(`https://${domain}/npm/@clerk/ui@1/dist/ui.browser.js`);
+      await loadScript(`https://${domain}/npm/@clerk/clerk-js@6/dist/clerk.browser.js`, {
+        'data-clerk-publishable-key': config.publishable_key,
+      });
+      if (!window.Clerk?.load) throw new Error('Clerk sign-in is unavailable.');
+      await window.Clerk.load({ ui: { ClerkUI: window.__internal_ClerkUICtor } });
+      authClient.setTokenProvider(async () => window.Clerk.session?.getToken() || null);
+      if (new URLSearchParams(window.location.search).has('__clerk_db_jwt')
+        || new URLSearchParams(window.location.search).has('__clerk_handshake')) {
+        setPortalRoute(history.state?.route || 'jobs');
+      }
+      // Do not mount Clerk's SignIn component for an existing Clerk session.
+      // Clerk intentionally refuses to render SignIn while a session is active;
+      // authenticate against our API and continue directly into the workspace.
+      if (!window.Clerk.session && !clerkMounted && $('clerkSignInMount')) {
+        window.Clerk.mountSignIn($('clerkSignInMount'), {
+          forceRedirectUrl: '/',
+          signInForceRedirectUrl: '/',
+          signUpForceRedirectUrl: '/',
+          appearance: {
+            variables: {
+              // Resolve against the active app theme so Clerk remains readable
+              // when a user switches between light and dark appearance.
+              colorBackground: 'var(--bg-surface)',
+              colorForeground: 'var(--text-primary)',
+              colorMutedForeground: 'var(--text-muted)',
+              colorBorder: 'var(--divider-default)',
+              colorInput: 'var(--bg-canvas)',
+              colorInputForeground: 'var(--text-primary)',
+              colorPrimary: 'var(--accent-primary)',
+              colorPrimaryForeground: '#ffffff',
+              colorMuted: 'var(--bg-elevated)',
+              colorNeutral: 'var(--text-muted)',
+            },
+          },
+        });
+        clerkMounted = true;
+      }
+      window.Clerk.addListener(({ session }) => {
+        authClient.setTokenProvider(async () => session?.getToken() || null);
+        if (!authInitializationComplete) return;
+        if (session && !workspaceInitialized && !onboardingController && !onboardingInitializationPending) {
+          void refreshAuthentication();
+        }
+        else if (!session && workspaceInitialized && !signingOut) window.location.reload();
+      });
+    } catch (error) {
+      clerkEnabled = false;
+      showUnavailablePanel(error.message || 'Clerk sign-in is temporarily unavailable.');
+    }
+  }
 
   function setAuthPanel(panelId) {
-    ['authLoginPanel', 'authUserPanel', 'authUnavailablePanel'].forEach(id => {
+    [
+      'authLoadingPanel', 'authLoginPanel', 'authUserPanel', 'authUnavailablePanel',
+      'authClerkPanel', 'authPasswordResetRequestPanel', 'authPasswordResetConfirmPanel',
+    ].forEach(id => {
       const panel = $(id);
       if (panel) panel.hidden = id !== panelId;
     });
+    const authCard = document.querySelector('.auth-card');
+    if (authCard) authCard.classList.toggle('auth-card-clerk', panelId === 'authClerkPanel');
     document.body.classList.remove('auth-ready');
   }
 
   function showLoginPanel(message = '') {
-    setAuthPanel('authLoginPanel');
-    if ($('authStatusMsg')) $('authStatusMsg').textContent = message;
+    if (adminAuthOnly) {
+      if (window.location.pathname !== '/admin/login') window.location.replace('/admin/login');
+      return;
+    }
+    setAuthPanel(clerkEnabled ? 'authClerkPanel' : 'authUnavailablePanel');
+    if (clerkEnabled && $('clerkAuthStatus')) $('clerkAuthStatus').textContent = message;
   }
 
   function showUserPanel(user) {
@@ -3372,12 +5250,83 @@
 
 
 
-  function showUnavailablePanel() {
+  function showUnavailablePanel(message = '') {
     setAuthPanel('authUnavailablePanel');
+    if ($('authUnavailableMsg')) $('authUnavailableMsg').textContent = message || 'The authentication service could not be reached. No job data has been loaded.';
   }
 
-  async function initializeWorkspace(user) {
+  async function initializeWorkspace(user, skipOnboarding = false) {
     if (workspaceInitialized) return;
+    if (user?.role === 'user' && !skipOnboarding) {
+      // Clerk can emit session/token updates while onboarding is open. A second
+      // setup check must not destroy and remount the wizard: that clears the
+      // browser's file input while an upload may still be parsing.
+      if (onboardingController || onboardingInitializationPending) return;
+      onboardingInitializationPending = true;
+      const gate = $('onboardingGate');
+      const root = $('onboardingRoot');
+      try {
+        const response = await authClient.request('/onboarding', { cache: 'no-store' });
+        const setup = response.ok ? await response.json() : null;
+        if (!response.ok) throw new Error('Profile setup could not be checked. Refresh and try again.');
+        if (setup?.required) {
+          if (!window.JobBeeperOnboarding || !root || !gate) throw new Error('Profile setup is unavailable. Refresh and try again.');
+          gate.hidden = false;
+          document.body.classList.add('auth-ready', 'onboarding-required');
+          document.documentElement.classList.add('onboarding-required');
+          onboardingController?.destroy();
+          onboardingController = window.JobBeeperOnboarding.mount({
+            root,
+            client: authClient,
+            user: { ...user, profile: setup.profile || {} },
+            onCancel: async () => {
+              const response = await authClient.logout();
+              if (!response.ok && response.status !== 401) {
+                throw new Error('Could not cancel setup. Please try again.');
+              }
+              if (window.Clerk?.session) await window.Clerk.signOut();
+              window.location.assign('/');
+            },
+            onComplete: async () => {
+              onboardingController?.destroy();
+              onboardingController = null;
+              gate.hidden = true;
+              document.body.classList.remove('onboarding-required');
+              document.documentElement.classList.remove('onboarding-required');
+              await initializeWorkspace(user, true);
+            },
+          });
+          return;
+        }
+      } catch (error) {
+        if (gate && root) {
+          gate.hidden = false;
+          root.replaceChildren();
+          const panel = document.createElement('div');
+          panel.className = 'jb-onboarding';
+          const heading = document.createElement('h1');
+          heading.textContent = 'Profile setup unavailable';
+          const message = document.createElement('p');
+          message.textContent = error.message || 'Refresh and try again.';
+          const retry = document.createElement('button');
+          retry.className = 'btn-pill btn-pill-secondary';
+          retry.type = 'button';
+          retry.textContent = 'Try again';
+          retry.addEventListener('click', () => window.location.reload());
+          panel.append(heading, message, retry);
+          root.append(panel);
+          document.body.classList.add('auth-ready', 'onboarding-required');
+          document.documentElement.classList.add('onboarding-required');
+          return;
+        }
+        throw error;
+      } finally {
+        onboardingInitializationPending = false;
+      }
+    }
+    if ($('onboardingGate')) $('onboardingGate').hidden = true;
+    document.body.classList.remove('onboarding-required');
+    document.documentElement.classList.remove('onboarding-required');
     workspaceInitialized = true;
     state.currentUser = user;
     state.isAdmin = user?.role === 'admin';
@@ -3392,19 +5341,30 @@
     ).forEach(el => { el.hidden = !state.isAdmin; });
     if ($('preferencesSubtitle')) $('preferencesSubtitle').textContent = state.isAdmin
       ? 'Candidate profile and global matching, source, and notification settings.'
-      : 'Your personal target roles, locations, skills, and matching criteria. Changes affect only your feed.';
+      : 'Your personal roles, skills, work modes, and per-mode locations. Changes affect matching and alerts.';
     const saveButton = $('savePreferencesBtn');
     if (saveButton) saveButton.textContent = state.isAdmin ? 'Save Preferences to V2' : 'Save My Preferences';
 
     setupNavigation();
     initFilterDropdowns();
     populateSourceFilterOptions();
+    void populateRoleCategoryFilterOptions();
 
-    initTagInput('rolesTagContainer', 'rolesInput');
-    initTagInput('locationsTagContainer', 'locationsInput');
-    initTagInput('skillsTagContainer', 'skillsInput');
+    document.querySelectorAll('.user-only-setting').forEach(el => { el.hidden = state.isAdmin; });
+    initTagInput('rolesTagContainer', 'rolesInput', [], { catalogOnly: true, roleTitleHelp: !state.isAdmin });
+    initTagInput('locationsTagContainer', 'locationsInput', [], { catalogOnly: true });
+    initTagInput('skillsTagContainer', 'skillsInput', [], { catalogOnly: true });
+    for (const [containerId, inputId] of Object.values(PROFILE_MODE_LOCATION_INPUTS)) {
+      initTagInput(containerId, inputId, [], { catalogOnly: true });
+    }
     initTagInput('excludeTitlesTagContainer', 'excludeTitlesInput');
     initTagInput('excludeRolesTagContainer', 'excludeRolesInput');
+    initTaxonomyAutocomplete('rolesInput', 'role', 'rolesTagContainer');
+    initTaxonomyAutocomplete('skillsInput', 'skill', 'skillsTagContainer');
+    initTaxonomyAutocomplete('locationsInput', 'location', 'locationsTagContainer');
+    for (const [containerId, inputId] of Object.values(PROFILE_MODE_LOCATION_INPUTS)) {
+      initTaxonomyAutocomplete(inputId, 'location', containerId);
+    }
 
     bindEventListeners();
     void loadJobsFeed();
@@ -3454,6 +5414,11 @@
       onError: showUnavailablePanel,
     });
 
+    if (pendingPasswordResetToken) {
+      setAuthPanel('authPasswordResetConfirmPanel');
+      return result;
+    }
+
     if (result.access === 'admin' || result.access === 'user') await initializeWorkspace(result.user);
     return result;
   }
@@ -3472,8 +5437,10 @@
         return;
       }
       signedOut = true;
+      if (!adminAuthOnly && window.Clerk?.session) await window.Clerk.signOut();
       // Reload clears in-memory job data and stops all dashboard polling timers.
-      window.location.reload();
+      if (adminAuthOnly) window.location.replace('/admin/login');
+      else window.location.reload();
     } catch (_error) {
       showToast('Authentication service unavailable. Please try again.', 'error');
     } finally {
@@ -3486,6 +5453,11 @@
   }
 
   function bindAuthEvents() {
+    const resetLink = window.location.hash.match(/^#reset-password=([A-Za-z0-9_-]+)$/);
+    if (resetLink) {
+      pendingPasswordResetToken = resetLink[1];
+      window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
+    }
     const googleButton = $('googleSignInBtn');
     const googleSignup = $('googleSignupWrap');
     if (googleButton && googleSignup) {
@@ -3519,6 +5491,85 @@
     }
 
     const form = $('authLoginForm');
+    const authModeToggle = $('authModeToggle');
+    const setAuthMode = mode => {
+      authMode = mode === 'signup' ? 'signup' : 'login';
+      const signup = authMode === 'signup';
+      const name = $('authName');
+      const nameLabel = $('authNameLabel');
+      const title = $('authGateTitle');
+      const submit = $('authLoginBtn');
+      const password = $('authPassword');
+      const forgotPassword = $('forgotPasswordBtn');
+      if (name) { name.hidden = !signup; name.required = signup; }
+      if (nameLabel) nameLabel.hidden = !signup;
+      if (title) title.innerHTML = signup
+        ? 'Create your <em class="brand-word">Break-up</em> account'
+        : 'Sign in to <em class="brand-word">Break-up</em>';
+      if (submit) submit.textContent = signup ? 'Create account' : 'Sign in';
+      if (password) { password.minLength = signup ? 12 : 5; password.autocomplete = signup ? 'new-password' : 'current-password'; }
+      if (forgotPassword) forgotPassword.hidden = signup;
+      if (authModeToggle) {
+        authModeToggle.textContent = signup ? 'Already have an account? Sign in' : 'Create an account';
+        authModeToggle.setAttribute('aria-pressed', String(signup));
+      }
+      if ($('authStatusMsg')) $('authStatusMsg').textContent = '';
+    };
+    if (authModeToggle) authModeToggle.addEventListener('click', () => setAuthMode(authMode === 'login' ? 'signup' : 'login'));
+    $('forgotPasswordBtn')?.addEventListener('click', () => {
+      $('resetEmail').value = $('authEmail')?.value.trim() || '';
+      $('passwordResetRequestStatus').textContent = '';
+      setAuthPanel('authPasswordResetRequestPanel');
+    });
+    ['backToSignInFromReset', 'backToSignInFromConfirm'].forEach(id => {
+      $(id)?.addEventListener('click', () => showLoginPanel());
+    });
+
+    $('authPasswordResetRequestForm')?.addEventListener('submit', async event => {
+      event.preventDefault();
+      const email = $('resetEmail').value.trim();
+      const button = $('requestPasswordResetBtn');
+      const status = $('passwordResetRequestStatus');
+      if (!email) { status.textContent = 'Enter your account email.'; return; }
+      button.disabled = true;
+      status.textContent = 'Requesting a reset link…';
+      try {
+        const response = await authClient.requestPasswordReset(email);
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(payload.detail || 'Password recovery is temporarily unavailable.');
+        status.textContent = payload.message || 'If the account exists, a reset link will be sent shortly.';
+      } catch (error) {
+        status.textContent = error?.message || 'Password recovery is temporarily unavailable.';
+      } finally {
+        button.disabled = false;
+      }
+    });
+
+    $('authPasswordResetConfirmForm')?.addEventListener('submit', async event => {
+      event.preventDefault();
+      const password = $('resetNewPassword').value;
+      const confirmation = $('resetConfirmPassword').value;
+      const button = $('confirmPasswordResetBtn');
+      const status = $('passwordResetConfirmStatus');
+      if (password.length < 12) { status.textContent = 'Use at least 12 characters.'; return; }
+      if (password !== confirmation) { status.textContent = 'The passwords do not match.'; return; }
+      button.disabled = true;
+      status.textContent = 'Updating your password…';
+      try {
+        const response = await authClient.confirmPasswordReset(pendingPasswordResetToken, password);
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(payload.detail || 'This reset link is invalid or expired. Request a new one.');
+        pendingPasswordResetToken = '';
+        $('resetNewPassword').value = '';
+        $('resetConfirmPassword').value = '';
+        setAuthMode('login');
+        showLoginPanel(payload.message || 'Password updated. Sign in with your new password.');
+      } catch (error) {
+        status.textContent = error?.message || 'Unable to update the password. Request a new reset link.';
+      } finally {
+        button.disabled = false;
+      }
+    });
     if (form) {
       form.addEventListener('submit', async event => {
         event.preventDefault();
@@ -3527,16 +5578,23 @@
         const password = passwordInput?.value || '';
         const button = $('authLoginBtn');
         if (button) button.disabled = true;
-        if ($('authStatusMsg')) $('authStatusMsg').textContent = 'Signing in…';
+        if ($('authStatusMsg')) $('authStatusMsg').textContent = authMode === 'signup' ? 'Creating your account…' : 'Signing in…';
 
         try {
-          const response = await authClient.login(email, password);
+          const response = authMode === 'signup'
+            ? await authClient.request('/auth/signup', { method: 'POST', body: { name: $('authName')?.value.trim() || '', email, password } })
+            : await authClient.login(email, password);
           if (!response.ok) {
-            let detail = 'Sign-in failed. Check your credentials and try again.';
+            let detail = authMode === 'signup' ? 'Account creation failed. Check your details and try again.' : 'Sign-in failed. Check your credentials and try again.';
             try {
               const payload = await response.json();
               if (payload.detail) detail = payload.detail;
             } catch (_error) { /* Keep the generic message. */ }
+            if (authMode === 'signup' && response.status === 409) {
+              setAuthMode('login');
+              $('authEmail').value = email;
+              if (passwordInput) passwordInput.value = '';
+            }
             if ($('authStatusMsg')) $('authStatusMsg').textContent = detail;
             return;
           }
@@ -3556,13 +5614,19 @@
     });
 
     const retryButton = $('authRetryBtn');
-    if (retryButton) retryButton.addEventListener('click', refreshAuthentication);
+    if (retryButton) retryButton.addEventListener('click', async () => {
+      if (!adminAuthOnly) await initializeClerk();
+      await refreshAuthentication();
+    });
   }
 
   async function init() {
     initThemeSystem();
     bindAuthEvents();
+    setAuthPanel('authLoadingPanel');
+    if (!adminAuthOnly) await initializeClerk();
     await refreshAuthentication();
+    authInitializationComplete = true;
   }
 
   if (document.readyState === 'loading') {

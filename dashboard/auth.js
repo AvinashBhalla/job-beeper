@@ -1,4 +1,4 @@
-/* Same-origin cookie-session client for the Job Beeper dashboard. */
+/* Same-origin Clerk and cookie-session client for the dashboard. */
 (function (root, factory) {
   const api = factory();
   if (typeof module === 'object' && module.exports) module.exports = api;
@@ -29,6 +29,7 @@
     locationRef = (typeof window !== 'undefined' ? window.location : null),
   } = {}) {
     const base = resolveApiBase(apiBase, locationRef);
+    let tokenProvider = null;
 
     function readCookie(name) {
       const prefix = `${name}=`;
@@ -38,7 +39,7 @@
       try { return decodeURIComponent(value); } catch (_error) { return value; }
     }
 
-    function request(path, options = {}) {
+    async function request(path, options = {}) {
       const method = String(options.method || 'GET').toUpperCase();
       const headers = Object.assign({}, options.headers || {});
       let body = options.body;
@@ -55,6 +56,10 @@
       if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
         const csrfToken = readCookie('job_beeper_csrf');
         if (csrfToken) headers['X-CSRF-Token'] = csrfToken;
+      }
+      if (typeof tokenProvider === 'function') {
+        const token = await tokenProvider();
+        if (token) headers.Authorization = `Bearer ${token}`;
       }
       return fetchImpl(`${base}${path}`, Object.assign({}, options, {
         method,
@@ -102,12 +107,31 @@
       return request('/auth/logout', { method: 'POST' });
     }
 
+    function requestPasswordReset(email) {
+      return request('/auth/password-reset/request', { method: 'POST', body: { email } });
+    }
+
+    function confirmPasswordReset(token, password) {
+      return request('/auth/password-reset/confirm', {
+        method: 'POST', body: { token, password },
+      });
+    }
+
     async function bootstrap({ onAdmin, onUser, onLogin, onError } = {}) {
       try {
         const response = await currentUser();
         if (response.status === 401) {
           if (typeof onLogin === 'function') onLogin();
           return { access: 'login' };
+        }
+        if (response.status === 403) {
+          const denied = await response.clone().json().catch(() => ({}));
+          if (denied?.detail?.code === 'admin_login_required') {
+            if (locationRef && locationRef.pathname !== '/admin/login') {
+              locationRef.assign('/admin/login');
+            }
+            return { access: 'admin-login' };
+          }
         }
         if (!response.ok) throw new Error(`Session verification failed (${response.status}).`);
         const payload = await response.json();
@@ -127,7 +151,11 @@
       }
     }
 
-    return { login, currentUser, logout, request, bootstrap, formatErrorDetail };
+    return {
+      login, currentUser, logout, requestPasswordReset, confirmPasswordReset,
+      request, bootstrap, formatErrorDetail,
+      setTokenProvider(provider) { tokenProvider = typeof provider === 'function' ? provider : null; },
+    };
   }
 
   return { createClient, resolveApiBase };

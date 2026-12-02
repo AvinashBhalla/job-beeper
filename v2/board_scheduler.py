@@ -39,6 +39,17 @@ RATE_LIMIT_BACKOFF_BASE_SECONDS = 5 * 60
 RATE_LIMIT_BACKOFF_MAX_SECONDS = 60 * 60
 
 
+QUIET_POLL_MAX_SECONDS = 2 * 60 * 60
+
+
+def _success_delay(interval: int, adaptive: bool, quiet_polls: int) -> int:
+    # ponytail: use rolling yield if two consecutive quiet polls prove too
+    # noisy for boards that publish in bursts.
+    if adaptive and quiet_polls >= 2:
+        return max(interval, min(interval * 2, QUIET_POLL_MAX_SECONDS))
+    return interval
+
+
 def _iso(value: dt.datetime | None = None) -> str:
     value = value or dt.datetime.now(UTC)
     if value.tzinfo is None:
@@ -96,15 +107,22 @@ def _identity(source: str, board: dict[str, Any]) -> tuple[str, str] | None:
     return None
 
 
-def configured_boards(config: dict[str, Any]) -> list[dict[str, Any]]:
-    """Normalize configured collector allowlists into scheduler records."""
+def configured_boards(
+    config: dict[str, Any], *, include_paused: bool = False,
+) -> list[dict[str, Any]]:
+    """Return runnable boards, or all configured boards for the admin view.
+
+    A board's enabled flag is its saved setting independent of its provider.
+    """
     intervals = config.get("poll_seconds", {})
     if not isinstance(intervals, dict):
         intervals = {}
     entries: list[dict[str, Any]] = []
-    enabled = config.get("source_enabled", {})
+    source_enabled = config.get("source_enabled", {})
+    paused_boards = config.get("paused_boards", [])
+    paused_keys = {key for key in paused_boards if isinstance(key, str)} if isinstance(paused_boards, list) else set()
     for source, config_key in BOARD_CONFIG_KEYS.items():
-        if not bool(enabled.get(source, False)):
+        if not include_paused and not source_enabled.get(source, False):
             continue
         boards = config.get(config_key, [])
         if not isinstance(boards, list):
@@ -117,6 +135,10 @@ def configured_boards(config: dict[str, Any]) -> list[dict[str, Any]]:
             if not identity:
                 continue
             board_key, host_key = identity
+            qualified_key = f"{source}/{board_key}"
+            enabled = qualified_key not in paused_keys
+            if not include_paused and not enabled:
+                continue
             company = str(board.get("company") or "Unknown employer").strip()[:120]
             try:
                 registry_id = int(board.get("registry_id")) if board.get("registry_id") not in (None, "") else None
@@ -129,7 +151,9 @@ def configured_boards(config: dict[str, Any]) -> list[dict[str, Any]]:
                 "host_key": host_key,
                 "company_name": company,
                 "registry_id": registry_id,
-                "poll_interval_seconds": max(60, int(intervals.get(f"{source}/{board_key}", interval))),
+                "poll_interval_seconds": max(60, int(intervals.get(qualified_key, interval))),
+                "adaptive": qualified_key not in intervals,
+                "enabled": enabled,
                 "board_config": dict(board),
             })
     return entries
@@ -180,6 +204,10 @@ def init_schema(db_path: str) -> None:
                 updated_at TEXT NOT NULL
             )
         """)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(ats_board_poll_schedule)")}
+        for column in ("adaptive", "quiet_polls"):
+            if column not in columns:
+                conn.execute(f"ALTER TABLE ats_board_poll_schedule ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_board_poll_due ON ats_board_poll_schedule(is_active,next_due_at,lease_until)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_board_poll_host ON ats_board_poll_schedule(host_key,is_active)")
         conn.commit()
@@ -196,7 +224,7 @@ def sync_config(db_path: str, config: dict[str, Any], at: dt.datetime | None = N
             source = item["source"]
             board_key = item["board_key"]
             existing = conn.execute(
-                "SELECT is_active,next_due_at,last_finished_at,last_outcome,poll_interval_seconds "
+                "SELECT is_active,next_due_at,last_finished_at,last_outcome,poll_interval_seconds,adaptive,quiet_polls "
                 "FROM ats_board_poll_schedule WHERE source=? AND board_key=?",
                 (source, board_key),
             ).fetchone()
@@ -214,9 +242,11 @@ def sync_config(db_path: str, config: dict[str, Any], at: dt.datetime | None = N
                     next_due = existing[1]
                     # Reschedule healthy boards when cadence changes. Failed
                     # polls keep their independently calculated backoff.
-                    if existing[2] and existing[3] == "success" and existing[4] != item["poll_interval_seconds"]:
+                    if existing[2] and existing[3] == "success" and (
+                        existing[4] != item["poll_interval_seconds"] or existing[5] != item["adaptive"]
+                    ):
                         on_new_cadence = dt.datetime.fromisoformat(existing[2]) + dt.timedelta(
-                            seconds=item["poll_interval_seconds"]
+                            seconds=_success_delay(item["poll_interval_seconds"], item["adaptive"], existing[6])
                         )
                         next_due = _iso(on_new_cadence)
                     conn.execute(
@@ -243,6 +273,12 @@ def sync_config(db_path: str, config: dict[str, Any], at: dt.datetime | None = N
                     "INSERT OR IGNORE INTO ats_board_host_poll_state(host_key,updated_at) VALUES(?,?)",
                     (item["host_key"], timestamp),
                 )
+            conn.execute(
+                "UPDATE ats_board_poll_schedule SET adaptive=?,"
+                "quiet_polls=CASE WHEN baseline_pending=1 THEN 0 ELSE quiet_polls END "
+                "WHERE source=? AND board_key=?",
+                (item["adaptive"], source, board_key),
+            )
         rows = conn.execute("SELECT source,board_key FROM ats_board_poll_schedule WHERE is_active=1").fetchall()
         inactive = [(row[0], row[1]) for row in rows if (row[0], row[1]) not in active_keys]
         for source, board_key in inactive:
@@ -356,22 +392,26 @@ def finish_poll(
     """Persist result, next due time, failure backoff and shared host cooldown."""
     finished = at or dt.datetime.now(UTC)
     finished_text = _iso(finished)
+    jobs_new = max(0, int(jobs_new))
     source = claim["source"]
     board_key = claim["board_key"]
     host_key = claim["host_key"]
     with DB_LOCK, connect(db_path) as conn:
         row = conn.execute(
-            "SELECT consecutive_failures,baseline_pending,poll_interval_seconds "
+            "SELECT consecutive_failures,baseline_pending,poll_interval_seconds,adaptive,quiet_polls "
             "FROM ats_board_poll_schedule WHERE source=? AND board_key=?",
             (source, board_key),
         ).fetchone()
         interval = max(60, int(row[2] if row else claim["poll_interval_seconds"]))
         failures = int(row[0] or 0) if row else 0
         baseline_pending = bool(row[1]) if row else False
+        quiet_polls = 0
         rate_limited = outcome in {"rate_limited", "partial_rate_limited"}
         if outcome == "success":
             failures = 0
-            retry_delay = interval
+            if row and not baseline_pending and jobs_new == 0:
+                quiet_polls = min(2, row[4] + 1)
+            retry_delay = _success_delay(interval, bool(row and row[3]), quiet_polls)
             baseline_pending = False
         elif rate_limited:
             failures += 1
@@ -403,11 +443,11 @@ def finish_poll(
         conn.execute("""
             UPDATE ats_board_poll_schedule SET next_due_at=?,last_finished_at=?,last_outcome=?,
                 last_error_type=?,last_jobs_seen=?,last_jobs_new=?,last_duration_seconds=?,
-                consecutive_failures=?,baseline_pending=?,lease_until=NULL,updated_at=?
+                consecutive_failures=?,baseline_pending=?,quiet_polls=?,lease_until=NULL,updated_at=?
             WHERE source=? AND board_key=?
         """, (
             next_due, finished_text, outcome, error_type, max(0, int(jobs_seen)),
-            max(0, int(jobs_new)), duration_seconds, failures, int(baseline_pending),
+            jobs_new, duration_seconds, failures, int(baseline_pending), quiet_polls,
             finished_text, source, board_key,
         ))
         conn.execute("""

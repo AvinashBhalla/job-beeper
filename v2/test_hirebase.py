@@ -196,7 +196,33 @@ class HirebaseClientTests(unittest.TestCase):
         item["application_link"] = "https://jobs.example.com/apply/1"
         item["description"] = "<p>Build <strong>reliable</strong> Python services.</p>"
         normalized = hirebase.normalize_provider_job(item)
-        self.assertEqual(normalized["description"], "Build reliable Python services.")
+        self.assertEqual(
+            normalized["description"],
+            "<p>Build <strong>reliable</strong> Python services.</p>",
+        )
+        self.assertEqual(normalized["description_format"], "html")
+
+    def test_normalizer_preserves_structured_skills_and_experience_evidence(self):
+        job = hirebase.normalize_provider_job({
+            "_id": "structured-1",
+            "job_title": "Platform Engineer",
+            "company_name": "Example",
+            "application_link": "https://jobs.example.com/apply/structured-1",
+            "job_board": "workday",
+            "description": "<p>Build cloud services.</p><ul><li>Use Python.</li></ul>",
+            "skills": [{"name": "Python"}, {"label": "Kubernetes"}],
+            "minimum_experience": "3 years",
+            "experience_min_years": 3,
+            "experience_max_years": 6,
+        })
+
+        self.assertEqual(job["description_format"], "html")
+        self.assertEqual(job["source_details"]["key_skills"], [
+            {"name": "Python"}, {"label": "Kubernetes"},
+        ])
+        self.assertEqual(job["source_details"]["minimum_experience"], "3 years")
+        self.assertEqual(job["source_details"]["experience_min_years"], 3)
+        self.assertEqual(job["source_details"]["experience_max_years"], 6)
 
     @patch.dict("os.environ", {"HIREBASE_API_KEY": ""})
     def test_missing_key_is_reported_without_network_call(self):

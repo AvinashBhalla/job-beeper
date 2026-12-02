@@ -1,0 +1,846 @@
+"""Shared, bounded role, skill, and hierarchical location catalogs."""
+from __future__ import annotations
+
+import gzip
+import json
+import re
+import sqlite3
+import threading
+import unicodedata
+import uuid
+from pathlib import Path
+from typing import Any, Iterable
+
+from v2.sqlite_store import DB_LOCK, connect as connect_sqlite
+
+_CATALOG_VERSION = "geonames-cities5000-v1"
+_GEO_DATA_PATH = Path(__file__).resolve().parent / "data" / "geonames_cities5000.json.gz"
+_INIT_LOCK = threading.RLock()
+_BUILTIN_LABELS: dict[str, tuple[str, ...]] = {"role": (), "skill": ()}
+_FTS_AVAILABLE = True
+_SEARCH_TOKEN = re.compile(r"[\w+#]+", re.UNICODE)
+_SKILL_CANONICAL = {
+    "gcp": "Google Cloud", "google cloud platform": "Google Cloud",
+    "postgres": "PostgreSQL", "postgresql database": "PostgreSQL",
+    "nodejs": "Node.js", "node js": "Node.js",
+    "javascript": "JavaScript", "typescript": "TypeScript",
+    "k8s": "Kubernetes", "amazon web services": "AWS",
+    "microsoft azure": "Azure", "reactjs": "React", "react js": "React",
+    "vue": "Vue.js", "ci cd": "CI/CD",
+}
+
+# A curated base for technology resumes; resume_parser.SKILLS is merged at startup.
+_CURATED_SKILLS = (
+    "Python", "Java", "JavaScript", "TypeScript", "C", "C++", "C#", "Go", "Rust", "Kotlin", "Swift", "Scala", "R", "PHP", "Ruby", "Bash", "PowerShell",
+    "Django", "FastAPI", "Flask", "Spring", "Spring Boot", ".NET", "ASP.NET", "Laravel", "Rails",
+    "React", "React Native", "Angular", "Vue.js", "Next.js", "Node.js", "Express", "NestJS", "HTML", "CSS", "Sass", "Tailwind CSS",
+    "SQL", "PostgreSQL", "MySQL", "SQLite", "Microsoft SQL Server", "Oracle Database", "MongoDB", "Redis", "Elasticsearch", "DynamoDB", "Cassandra",
+    "REST API", "GraphQL", "gRPC", "Microservices", "Distributed Systems", "Apache Kafka", "RabbitMQ",
+    "AWS", "Azure", "Google Cloud", "GCP", "Firebase", "Docker", "Kubernetes", "Terraform", "Linux", "Git", "GitHub Actions", "Jenkins", "CI/CD",
+    "Machine Learning", "Deep Learning", "Artificial Intelligence", "NLP", "Computer Vision", "PyTorch", "TensorFlow", "scikit-learn", "Pandas", "NumPy", "Apache Spark", "Databricks", "Airflow", "dbt", "Tableau", "Power BI",
+    "Selenium", "Playwright", "Cypress", "JUnit", "pytest", "Postman", "Figma", "UI/UX", "Agile", "Scrum",
+)
+
+
+def _normalize(value: str) -> str:
+    value = unicodedata.normalize("NFKC", str(value or "")).casefold()
+    return " ".join(re.sub(r"[^\w+#./-]+", " ", value, flags=re.UNICODE).split())
+
+
+def _clean_label(value: object) -> str:
+    label = " ".join(str(value or "").split()).strip()
+    if not label or len(label) > 120 or any(unicodedata.category(char).startswith("C") for char in label):
+        raise ValueError("Enter a label of 1–120 visible characters.")
+    return label
+
+
+def _canonical_label(kind: str, value: object) -> str:
+    label = _clean_label(value)
+    return _SKILL_CANONICAL.get(_normalize(label), label) if kind == "skill" else label
+
+
+def _canonical_search_query(kind: str, query: str) -> str:
+    if kind == "skill":
+        return _SKILL_CANONICAL.get(_normalize(query), query)
+    return query
+
+
+def _try_create_fts(conn) -> None:
+    global _FTS_AVAILABLE
+    try:
+        conn.execute("""
+            CREATE VIRTUAL TABLE IF NOT EXISTS profile_taxonomy_fts
+            USING fts5(id UNINDEXED, label, path, tokenize='unicode61 remove_diacritics 2', prefix='2 3 4')
+        """)
+        conn.executescript("""
+            CREATE TRIGGER IF NOT EXISTS profile_taxonomy_fts_insert AFTER INSERT ON profile_taxonomy_items BEGIN
+              INSERT INTO profile_taxonomy_fts(id, label, path) VALUES (new.id, new.label, new.path);
+            END;
+            CREATE TRIGGER IF NOT EXISTS profile_taxonomy_fts_delete AFTER DELETE ON profile_taxonomy_items BEGIN
+              DELETE FROM profile_taxonomy_fts WHERE id = old.id;
+            END;
+            CREATE TRIGGER IF NOT EXISTS profile_taxonomy_fts_update AFTER UPDATE OF label, path ON profile_taxonomy_items BEGIN
+              DELETE FROM profile_taxonomy_fts WHERE id = old.id;
+              INSERT INTO profile_taxonomy_fts(id, label, path) VALUES (new.id, new.label, new.path);
+            END;
+        """)
+    except Exception:
+        _FTS_AVAILABLE = False
+
+
+def _rebuild_fts_index(conn) -> None:
+    """Repair an absent or partially populated FTS index after catalog seeding."""
+    if not _FTS_AVAILABLE:
+        return
+    try:
+        conn.execute("INSERT INTO profile_taxonomy_fts(profile_taxonomy_fts) VALUES('rebuild')")
+    except sqlite3.Error:
+        # The normalized-column search below remains available if FTS is damaged.
+        pass
+
+
+def _preferred_name(value: object) -> str:
+    if isinstance(value, list):
+        candidates = [str(item).strip() for item in value if str(item).strip()]
+        return next((item for item in candidates if "\ufffd" not in item), candidates[-1] if candidates else "")
+    return str(value or "").strip()
+
+
+def _import_gazetteer(conn) -> None:
+    source = conn.execute("SELECT value FROM profile_taxonomy_meta WHERE key='gazetteer_version'").fetchone()
+    if source and source[0] == _CATALOG_VERSION:
+        return
+    if not _GEO_DATA_PATH.is_file():
+        return
+
+    with gzip.open(_GEO_DATA_PATH, "rt", encoding="utf-8") as stream:
+        metadata = json.loads(next(stream))
+        countries = metadata.get("countries", {})
+        admin1 = metadata.get("admin1", {})
+        country_names = {code: _preferred_name(info[0]) for code, info in countries.items() if info}
+        states = {
+            code: _preferred_name(info)
+            for code, info in admin1.items()
+            if "." in code and _preferred_name(info)
+        }
+
+        conn.execute("BEGIN IMMEDIATE")
+        for country_code, country_name in country_names.items():
+            conn.execute("""
+                INSERT OR IGNORE INTO profile_taxonomy_items
+                  (id, kind, label, parent_id, level, normalized_label, path, enabled, builtin, origin)
+                VALUES (?, 'location', ?, NULL, 'country', ?, ?, 1, 1, 'gazetteer')
+            """, (f"geo:country:{country_code}", country_name, _normalize(country_name), country_name))
+        for admin_code, state_name in states.items():
+            country_code = admin_code.split(".", 1)[0]
+            country_name = country_names.get(country_code)
+            if not country_name:
+                continue
+            conn.execute("""
+                INSERT OR IGNORE INTO profile_taxonomy_items
+                  (id, kind, label, parent_id, level, normalized_label, path, enabled, builtin, origin)
+                VALUES (?, 'location', ?, ?, 'state', ?, ?, 1, 1, 'gazetteer')
+            """, (f"geo:state:{admin_code}", state_name, f"geo:country:{country_code}", _normalize(state_name), f"{state_name}, {country_name}"))
+
+        batch: list[tuple[Any, ...]] = []
+        for line in stream:
+            row = json.loads(line)
+            if not isinstance(row, list) or len(row) < 6:
+                continue
+            geoname_id, name, ascii_name, country_code, admin_code, _population = row[:6]
+            city_name = str(name or "").strip()
+            if "\ufffd" in city_name and ascii_name:
+                city_name = str(ascii_name).strip()
+            country_name = country_names.get(str(country_code))
+            if not city_name or not country_name:
+                continue
+            state_id = f"geo:state:{admin_code}" if admin_code and admin_code in states else ""
+            parent_id = state_id or f"geo:country:{country_code}"
+            parent_label = states.get(admin_code, country_name) if state_id else country_name
+            path = f"{city_name}, {parent_label}, {country_name}" if state_id else f"{city_name}, {country_name}"
+            batch.append((f"geo:city:{geoname_id}", city_name, parent_id, _normalize(city_name), path))
+            if len(batch) >= 2000:
+                conn.executemany("""
+                    INSERT OR IGNORE INTO profile_taxonomy_items
+                      (id, kind, label, parent_id, level, normalized_label, path, enabled, builtin, origin)
+                    VALUES (?, 'location', ?, ?, 'city', ?, ?, 1, 1, 'gazetteer')
+                """, batch)
+                batch.clear()
+        if batch:
+            conn.executemany("""
+                INSERT OR IGNORE INTO profile_taxonomy_items
+                  (id, kind, label, parent_id, level, normalized_label, path, enabled, builtin, origin)
+                VALUES (?, 'location', ?, ?, 'city', ?, ?, 1, 1, 'gazetteer')
+            """, batch)
+        conn.execute("INSERT OR REPLACE INTO profile_taxonomy_meta(key, value) VALUES ('gazetteer_version', ?)", (_CATALOG_VERSION,))
+
+
+def init_schema(db_path: str | Path, role_categories: Iterable[str], resume_skills: Iterable[str]) -> None:
+    """Create catalog/index tables and idempotently seed the shared defaults."""
+    global _BUILTIN_LABELS
+    roles = tuple(dict.fromkeys(_clean_label(value) for value in role_categories))
+    skills = tuple(dict.fromkeys(_canonical_label("skill", value) for value in (*_CURATED_SKILLS, *resume_skills)))
+    _BUILTIN_LABELS = {"role": roles, "skill": skills}
+    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    with _INIT_LOCK, DB_LOCK, connect_sqlite(db_path) as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS profile_taxonomy_items (
+              id TEXT PRIMARY KEY,
+              kind TEXT NOT NULL CHECK(kind IN ('role','skill','location')),
+              label TEXT NOT NULL,
+              parent_id TEXT,
+              level TEXT NOT NULL,
+              normalized_label TEXT NOT NULL,
+              path TEXT NOT NULL,
+              enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+              builtin INTEGER NOT NULL DEFAULT 0 CHECK(builtin IN (0,1)),
+              origin TEXT NOT NULL DEFAULT 'custom',
+              created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_profile_taxonomy_lookup ON profile_taxonomy_items(kind, enabled, level, normalized_label)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_profile_taxonomy_parent ON profile_taxonomy_items(kind, parent_id, enabled, normalized_label)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_profile_taxonomy_path ON profile_taxonomy_items(kind, path)")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS profile_role_title_mappings (
+              id TEXT PRIMARY KEY,
+              category_id TEXT NOT NULL REFERENCES profile_taxonomy_items(id),
+              title TEXT NOT NULL,
+              normalized_title TEXT NOT NULL UNIQUE,
+              created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_profile_role_title_mappings_category ON profile_role_title_mappings(category_id, normalized_title)")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS profile_role_title_suggestions (
+              id TEXT PRIMARY KEY,
+              user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+              category_id TEXT NOT NULL REFERENCES profile_taxonomy_items(id) ON DELETE CASCADE,
+              title TEXT NOT NULL,
+              normalized_title TEXT NOT NULL,
+              status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected')),
+              submitted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              reviewed_at TEXT,
+              reviewed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+              UNIQUE(user_id, category_id, normalized_title)
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_profile_role_title_suggestions_queue ON profile_role_title_suggestions(status, submitted_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_profile_role_title_suggestions_user ON profile_role_title_suggestions(user_id, category_id, normalized_title)")
+        conn.execute("CREATE TABLE IF NOT EXISTS profile_taxonomy_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS profile_taxonomy_requests (
+              id TEXT PRIMARY KEY,
+              user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+              kind TEXT NOT NULL CHECK(kind IN ('role','skill','location')),
+              label TEXT NOT NULL,
+              normalized_label TEXT NOT NULL,
+              status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected')),
+              catalog_item_id TEXT,
+              submitted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              reviewed_at TEXT,
+              reviewed_by INTEGER REFERENCES users(id) ON DELETE SET NULL
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_profile_taxonomy_requests_queue ON profile_taxonomy_requests(status, submitted_at)")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_profile_taxonomy_requests_user_pending ON profile_taxonomy_requests(user_id, kind, normalized_label) WHERE status='pending'")
+        _try_create_fts(conn)
+        for kind, labels in (("role", roles), ("skill", skills)):
+            conn.executemany("""
+                INSERT OR IGNORE INTO profile_taxonomy_items
+                  (id, kind, label, parent_id, level, normalized_label, path, enabled, builtin, origin)
+                VALUES (?, ?, ?, NULL, ?, ?, ?, 1, 1, 'builtin')
+            """, [(f"{kind}:{_normalize(label).replace(' ', '-')}", kind, label, kind, _normalize(label), label) for label in labels])
+        conn.commit()
+        try:
+            _import_gazetteer(conn)
+            _rebuild_fts_index(conn)
+        except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError, sqlite3.Error):
+            conn.rollback()
+
+
+def _fts_query(query: str) -> str:
+    tokens = _SEARCH_TOKEN.findall(query)
+    return " AND ".join(f'"{token.replace(chr(34), "")}"*' for token in tokens[:8])
+
+
+def _location_search_order(query: str) -> tuple[str, list[str]]:
+    """Rank exact labels and path components before incidental text matches."""
+    value = query.strip()
+    path = "',' || replace(lower(t.path), ', ', ',') || ','"
+    return (
+        f"""
+        CASE
+          WHEN lower(t.label)=lower(?) THEN 0
+          WHEN instr({path}, ',' || lower(trim(?)) || ',') > 0 THEN 1
+          WHEN substr(lower(t.label),1,length(?))=lower(?)
+            OR instr({path}, ',' || lower(trim(?))) > 0 THEN 2
+          ELSE 3
+        END,
+        CASE t.level WHEN 'country' THEN 0 WHEN 'state' THEN 1 WHEN 'city' THEN 2 ELSE 0 END,
+        t.normalized_label
+        """,
+        [value, value, value, value, value],
+    )
+
+
+def _location_search_key(row, query: str) -> tuple[int, int, str]:
+    """Apply the same relevance order when merging FTS and fallback rows."""
+    normalized_query = _normalize(query)
+    label = _normalize(row[1])
+    components = [_normalize(part) for part in str(row[4]).split(",")]
+    if label == normalized_query:
+        relevance = 0
+    elif normalized_query in components:
+        relevance = 1
+    elif label.startswith(normalized_query) or any(part.startswith(normalized_query) for part in components):
+        relevance = 2
+    else:
+        relevance = 3
+    level = {"country": 0, "state": 1, "city": 2}.get(row[3], 0)
+    return relevance, level, label
+
+
+def _options_query(conn, kind: str, q: str, parent_id: str | None, limit: int, include_disabled: bool) -> list[dict[str, Any]]:
+    enabled_filter = "" if include_disabled else " AND t.enabled=1"
+    params: list[Any] = [kind]
+    if parent_id:
+        where = "t.kind=? AND t.parent_id=?" + enabled_filter
+        params.append(parent_id)
+    elif kind == "location" and not q.strip():
+        where = "t.kind=? AND t.level='country'" + enabled_filter
+    elif q.strip():
+        fts = _fts_query(q)
+        if fts and _FTS_AVAILABLE:
+            where = "t.kind=? AND t.id IN (SELECT id FROM profile_taxonomy_fts WHERE profile_taxonomy_fts MATCH ?)" + enabled_filter
+            params.append(fts)
+        else:
+            where = "t.kind=? AND (t.normalized_label LIKE ? OR lower(t.path) LIKE ?)" + enabled_filter
+            pattern = f"%{_normalize(q)}%"
+            params.extend((pattern, pattern))
+    else:
+        where = "t.kind=?" + enabled_filter
+    child_enabled_filter = "" if include_disabled else " AND c.enabled=1"
+    if kind == "location" and q.strip():
+        order_by, order_params = _location_search_order(q)
+    else:
+        order_by = """
+          CASE WHEN lower(t.label)=lower(?) THEN 0 ELSE 1 END,
+          CASE t.level WHEN 'country' THEN 0 WHEN 'state' THEN 1 WHEN 'city' THEN 2 ELSE 0 END,
+          t.normalized_label
+        """
+        order_params = [q.strip()]
+    sql = f"""
+        SELECT t.id, t.label, t.parent_id, t.level, t.path,
+          EXISTS(SELECT 1 FROM profile_taxonomy_items c WHERE c.kind=t.kind AND c.parent_id=t.id{child_enabled_filter}) AS has_children
+        FROM profile_taxonomy_items t WHERE {where}
+        ORDER BY {order_by} LIMIT ?
+    """
+    params.extend((*order_params, limit))
+    rows = conn.execute(sql, params).fetchall()
+    if len(rows) < limit and q.strip() and _FTS_AVAILABLE:
+        # FTS may be stale or partially populated on older databases. Supplement
+        # its results with the normalized catalog search so matching locations
+        # do not disappear when the index is incomplete.
+        pattern = f"%{_normalize(q)}%"
+        fallback_where = "t.kind=? AND (t.normalized_label LIKE ? OR lower(t.path) LIKE ?)" + enabled_filter
+        if parent_id:
+            fallback_where = "t.kind=? AND t.parent_id=? AND (t.normalized_label LIKE ? OR lower(t.path) LIKE ?)" + enabled_filter
+            fallback_params: list[Any] = [kind, parent_id, pattern, pattern]
+        else:
+            fallback_params = [kind, pattern, pattern]
+        if kind == "location":
+            fallback_order, fallback_order_params = _location_search_order(q)
+        else:
+            fallback_order = order_by
+            fallback_order_params = [q.strip()]
+        fallback_sql = f"""
+            SELECT t.id,t.label,t.parent_id,t.level,t.path,
+              EXISTS(SELECT 1 FROM profile_taxonomy_items c WHERE c.kind=t.kind AND c.parent_id=t.id{child_enabled_filter}) AS has_children
+            FROM profile_taxonomy_items t WHERE {fallback_where}
+            ORDER BY {fallback_order} LIMIT ?
+        """
+        fallback_params.extend((*fallback_order_params, limit))
+        fallback_rows = conn.execute(fallback_sql, fallback_params).fetchall()
+        found = {row[0] for row in rows}
+        rows.extend(row for row in fallback_rows if row[0] not in found)
+        if kind == "location":
+            rows.sort(key=lambda row: _location_search_key(row, q))
+        rows = rows[:limit]
+    return [
+        {"id": row[0], "label": row[1], "parent_id": row[2], "level": row[3], "path": row[4], "has_children": bool(row[5])}
+        for row in rows
+    ]
+
+
+def list_options(
+    db_path: str | Path, kind: str, q: str = "", parent_id: str | None = None,
+    limit: int = 50, *, include_disabled: bool = False,
+) -> list[dict[str, Any]]:
+    if kind not in {"role", "skill", "location"}:
+        raise ValueError("kind must be role, skill, or location")
+    bounded_limit = max(1, min(int(limit), 100))
+    query = _canonical_search_query(kind, str(q or "")[:160])
+    with connect_sqlite(db_path) as conn:
+        return _options_query(conn, kind, query, parent_id, bounded_limit, include_disabled)
+
+
+def list_enabled_labels(db_path: str | Path, kind: str, limit: int = 2000) -> list[str]:
+    """Return a bounded enabled label list; fall back to startup built-ins on DB errors."""
+    if kind not in {"role", "skill"}:
+        return []
+    bounded_limit = max(1, min(int(limit), 2000))
+    try:
+        with connect_sqlite(db_path) as conn:
+            rows = conn.execute(
+                "SELECT label FROM profile_taxonomy_items WHERE kind=? AND enabled=1 ORDER BY builtin DESC, normalized_label LIMIT ?",
+                (kind, bounded_limit),
+            ).fetchall()
+        return [str(row[0]) for row in rows]
+    except Exception:
+        pass
+    return list(_BUILTIN_LABELS.get(kind, ()))[:bounded_limit]
+
+
+def list_role_title_mappings(db_path: str | Path) -> dict[str, list[dict[str, Any]]]:
+    with connect_sqlite(db_path) as conn:
+        categories = conn.execute(
+            "SELECT id,label,enabled FROM profile_taxonomy_items WHERE kind='role' ORDER BY enabled DESC,builtin DESC,normalized_label"
+        ).fetchall()
+        mappings = conn.execute("""
+            SELECT m.id,m.title,t.id,t.label,t.enabled
+            FROM profile_role_title_mappings m
+            JOIN profile_taxonomy_items t ON t.id=m.category_id AND t.kind='role'
+            ORDER BY t.normalized_label,m.normalized_title
+        """).fetchall()
+    return {
+        "categories": [{"id": row[0], "label": row[1], "enabled": bool(row[2])} for row in categories],
+        "mappings": [{"id": row[0], "title": row[1], "category_id": row[2],
+                      "category": row[3], "enabled": bool(row[4])} for row in mappings],
+    }
+
+
+def list_enabled_role_title_mappings(db_path: str | Path) -> list[dict[str, str]]:
+    with connect_sqlite(db_path) as conn:
+        rows = conn.execute("""
+            SELECT m.title,t.label
+            FROM profile_role_title_mappings m
+            JOIN profile_taxonomy_items t ON t.id=m.category_id AND t.kind='role' AND t.enabled=1
+            ORDER BY length(m.normalized_title) DESC,m.normalized_title
+        """).fetchall()
+    return [{"title": row[0], "category": row[1]} for row in rows]
+
+
+def add_role_title_mapping(db_path: str | Path, category_id: str, title: object) -> dict[str, Any]:
+    clean = _clean_label(title)
+    normalized = _normalize(clean)
+    if not normalized:
+        raise ValueError("Enter a job title phrase to map.")
+    with DB_LOCK, connect_sqlite(db_path) as conn:
+        category = conn.execute(
+            "SELECT label FROM profile_taxonomy_items WHERE id=? AND kind='role' AND enabled=1",
+            (category_id,),
+        ).fetchone()
+        if not category:
+            raise ValueError("Choose an enabled job category.")
+        try:
+            conn.execute(
+                "INSERT INTO profile_role_title_mappings(id,category_id,title,normalized_title) VALUES(?,?,?,?)",
+                (f"role-title:{uuid.uuid4().hex}", category_id, clean, normalized),
+            )
+        except sqlite3.IntegrityError as exc:
+            existing = conn.execute(
+                "SELECT t.label FROM profile_role_title_mappings m JOIN profile_taxonomy_items t ON t.id=m.category_id WHERE m.normalized_title=?",
+                (normalized,),
+            ).fetchone()
+            if existing:
+                raise ValueError(f"That title phrase is already mapped to {existing[0]}.") from exc
+            raise ValueError("Title mapping could not be saved. Check the selected category.") from exc
+        row = conn.execute(
+            "SELECT id,title,category_id FROM profile_role_title_mappings WHERE normalized_title=?",
+            (normalized,),
+        ).fetchone()
+    return {"id": row[0], "title": row[1], "category_id": row[2], "category": category[0], "enabled": True}
+
+
+def delete_role_title_mapping(db_path: str | Path, mapping_id: str) -> bool:
+    with DB_LOCK, connect_sqlite(db_path) as conn:
+        cursor = conn.execute("DELETE FROM profile_role_title_mappings WHERE id=?", (mapping_id,))
+        return cursor.rowcount > 0
+
+
+def list_role_title_phrases(db_path: str | Path, category: str, user_id: int) -> dict[str, Any] | None:
+    with connect_sqlite(db_path) as conn:
+        category_row = conn.execute(
+            "SELECT id,label FROM profile_taxonomy_items WHERE kind='role' AND enabled=1 AND (id=? OR normalized_label=?) LIMIT 1",
+            (category, _normalize(category)),
+        ).fetchone()
+        if not category_row:
+            return None
+        category_id = category_row[0]
+        mappings = conn.execute(
+            "SELECT title FROM profile_role_title_mappings WHERE category_id=? ORDER BY normalized_title",
+            (category_id,),
+        ).fetchall()
+        suggestions = conn.execute("""
+            SELECT title,status,submitted_at
+            FROM profile_role_title_suggestions
+            WHERE user_id=? AND category_id=?
+            ORDER BY normalized_title
+        """, (int(user_id), category_id)).fetchall()
+    return {
+        "category": {"id": category_row[0], "label": category_row[1]},
+        "titles": [row[0] for row in mappings],
+        "your_suggestions": [
+            {"title": row[0], "status": row[1], "submitted_at": row[2]}
+            for row in suggestions
+        ],
+    }
+
+
+def list_user_role_title_suggestions(db_path: str | Path, user_id: int) -> list[dict[str, str]]:
+    """Return personal title aliases; review status never disables member matching."""
+    with connect_sqlite(db_path) as conn:
+        rows = conn.execute("""
+            SELECT s.title,t.label,s.status
+            FROM profile_role_title_suggestions s
+            JOIN profile_taxonomy_items t ON t.id=s.category_id AND t.kind='role' AND t.enabled=1
+            WHERE s.user_id=?
+            ORDER BY length(s.normalized_title) DESC,s.normalized_title
+        """, (int(user_id),)).fetchall()
+    return [{"title": row[0], "category": row[1], "status": row[2]} for row in rows]
+
+
+def submit_role_title_suggestion(
+    db_path: str | Path, user_id: int, category_id: str, title: object,
+) -> dict[str, Any]:
+    clean = _clean_label(title)
+    normalized = _normalize(clean)
+    if not normalized:
+        raise ValueError("Enter a job title phrase.")
+    with DB_LOCK, connect_sqlite(db_path) as conn:
+        category = conn.execute(
+            "SELECT label FROM profile_taxonomy_items WHERE id=? AND kind='role' AND enabled=1",
+            (category_id,),
+        ).fetchone()
+        if not category:
+            raise ValueError("Choose an enabled job category.")
+        global_mapping = conn.execute(
+            "SELECT category_id FROM profile_role_title_mappings WHERE normalized_title=?",
+            (normalized,),
+        ).fetchone()
+        if global_mapping and global_mapping[0] == category_id:
+            return {"title": clean, "category": category[0], "status": "global", "already_global": True}
+
+        pending_count = conn.execute(
+            "SELECT COUNT(*) FROM profile_role_title_suggestions WHERE user_id=? AND status='pending'",
+            (int(user_id),),
+        ).fetchone()[0]
+        existing = conn.execute("""
+            SELECT id,status FROM profile_role_title_suggestions
+            WHERE user_id=? AND category_id=? AND normalized_title=?
+        """, (int(user_id), category_id, normalized)).fetchone()
+        if existing and existing[1] == "pending":
+            return {"id": existing[0], "title": clean, "category": category[0], "status": "pending", "duplicate": True}
+        if pending_count >= 50 and (not existing or existing[1] != "pending"):
+            raise ValueError("You have reached the limit of 50 pending title suggestions.")
+        if existing:
+            conn.execute("""
+                UPDATE profile_role_title_suggestions
+                SET title=?,status='pending',submitted_at=CURRENT_TIMESTAMP,reviewed_at=NULL,reviewed_by=NULL
+                WHERE id=?
+            """, (clean, existing[0]))
+            suggestion_id = existing[0]
+        else:
+            suggestion_id = f"role-title-suggestion:{uuid.uuid4().hex}"
+            conn.execute("""
+                INSERT INTO profile_role_title_suggestions(id,user_id,category_id,title,normalized_title)
+                VALUES(?,?,?,?,?)
+            """, (suggestion_id, int(user_id), category_id, clean, normalized))
+    return {"id": suggestion_id, "title": clean, "category": category[0], "status": "pending", "duplicate": False}
+
+
+def list_role_title_suggestions(db_path: str | Path, limit: int = 100) -> list[dict[str, Any]]:
+    bounded_limit = max(1, min(int(limit), 200))
+    with connect_sqlite(db_path) as conn:
+        rows = conn.execute("""
+            SELECT s.id,s.title,t.id,t.label,u.email,s.submitted_at
+            FROM profile_role_title_suggestions s
+            JOIN profile_taxonomy_items t ON t.id=s.category_id AND t.kind='role'
+            JOIN users u ON u.id=s.user_id
+            WHERE s.status='pending'
+            ORDER BY s.submitted_at,s.id LIMIT ?
+        """, (bounded_limit,)).fetchall()
+    return [{"id": row[0], "title": row[1], "category_id": row[2], "category": row[3],
+             "email": row[4], "submitted_at": row[5]} for row in rows]
+
+
+def review_role_title_suggestion(
+    db_path: str | Path, suggestion_id: str, reviewer_id: int, *, approve: bool,
+) -> dict[str, Any] | None:
+    with DB_LOCK, connect_sqlite(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("""
+            SELECT s.category_id,s.title,s.normalized_title,s.status,t.label,t.enabled
+            FROM profile_role_title_suggestions s
+            JOIN profile_taxonomy_items t ON t.id=s.category_id AND t.kind='role'
+            WHERE s.id=?
+        """, (suggestion_id,)).fetchone()
+        if not row:
+            return None
+        if row[3] != "pending":
+            raise ValueError("This title suggestion has already been reviewed.")
+        if approve:
+            if not row[5]:
+                raise ValueError("Enable this category before approving its title phrase.")
+            existing = conn.execute(
+                "SELECT category_id FROM profile_role_title_mappings WHERE normalized_title=?",
+                (row[2],),
+            ).fetchone()
+            if existing and existing[0] != row[0]:
+                mapped = conn.execute(
+                    "SELECT label FROM profile_taxonomy_items WHERE id=?", (existing[0],)
+                ).fetchone()
+                raise ValueError(f"That title phrase is already mapped to {mapped[0]}.")
+            if not existing:
+                conn.execute(
+                    "INSERT INTO profile_role_title_mappings(id,category_id,title,normalized_title) VALUES(?,?,?,?)",
+                    (f"role-title:{uuid.uuid4().hex}", row[0], row[1], row[2]),
+                )
+        status = "approved" if approve else "rejected"
+        conn.execute("""
+            UPDATE profile_role_title_suggestions
+            SET status=?,reviewed_at=CURRENT_TIMESTAMP,reviewed_by=? WHERE id=?
+        """, (status, int(reviewer_id), suggestion_id))
+    return {"id": suggestion_id, "title": row[1], "category": row[4], "status": status}
+
+
+def list_admin_items(db_path: str | Path, kind: str, q: str = "", parent_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+    if kind not in {"role", "skill", "location"}:
+        raise ValueError("kind must be role, skill, or location")
+    query = _canonical_search_query(kind, str(q or "")[:160])
+    with connect_sqlite(db_path) as conn:
+        items = _options_query(conn, kind, query, parent_id, max(1, min(int(limit), 100)), True)
+        if items:
+            ids = [item["id"] for item in items]
+            placeholders = ",".join("?" for _ in ids)
+            rows = conn.execute(
+                f"SELECT id, enabled, builtin FROM profile_taxonomy_items WHERE id IN ({placeholders})", ids
+            ).fetchall()
+            state = {row[0]: row for row in rows}
+            for item in items:
+                row = state[item["id"]]
+                item["enabled"] = bool(row[1])
+                item["builtin"] = bool(row[2])
+        return items
+
+
+def _check_parent(conn, kind: str, parent_id: str | None) -> tuple[str, str] | None:
+    if parent_id is None:
+        return None
+    row = conn.execute("SELECT kind, level, path, enabled FROM profile_taxonomy_items WHERE id=?", (parent_id,)).fetchone()
+    if not row or row[0] != "location" or not row[3]:
+        raise ValueError("Choose an enabled location as the parent.")
+    return str(row[1]), str(row[2])
+
+
+def add_item(db_path: str | Path, kind: str, label: object, parent_id: str | None = None) -> dict[str, Any]:
+    if kind not in {"role", "skill", "location"}:
+        raise ValueError("kind must be role, skill, or location")
+    clean = _canonical_label(kind, label)
+    with DB_LOCK, connect_sqlite(db_path) as conn:
+        return _add_item(conn, kind, clean, parent_id)
+
+
+def _add_item(conn, kind: str, clean: str, parent_id: str | None) -> dict[str, Any]:
+    level = kind
+    path = clean
+    if kind == "location":
+        parent = _check_parent(conn, kind, parent_id)
+        if parent is None:
+            level = "country"
+        elif parent[0] == "country":
+            level = "state"
+        elif parent[0] == "state":
+            level = "city"
+        else:
+            raise ValueError("Locations must follow country → state → city.")
+        if parent:
+            path = f"{clean}, {parent[1]}"
+    elif parent_id is not None:
+        raise ValueError("Roles and skills are flat catalogs.")
+    normalized = _normalize(clean)
+    duplicate = conn.execute(
+        "SELECT id FROM profile_taxonomy_items WHERE kind=? AND ifnull(parent_id,'')=ifnull(?,'') AND normalized_label=? LIMIT 1",
+        (kind, parent_id, normalized),
+    ).fetchone()
+    if duplicate:
+        raise ValueError("An item with that name already exists at this level.")
+    item_id = f"custom:{uuid.uuid4().hex}"
+    conn.execute("""
+        INSERT INTO profile_taxonomy_items
+          (id, kind, label, parent_id, level, normalized_label, path, enabled, builtin, origin)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, 'custom')
+    """, (item_id, kind, clean, parent_id, level, normalized, path))
+    return {"id": item_id, "label": clean, "parent_id": parent_id, "level": level, "path": path, "enabled": True, "builtin": False}
+
+
+def submit_request(db_path: str | Path, user_id: int, kind: str, label: object) -> dict[str, Any]:
+    if kind not in {"role", "skill", "location"}:
+        raise ValueError("kind must be role, skill, or location")
+    clean = _canonical_label(kind, label)
+    normalized = _normalize(clean)
+    with DB_LOCK, connect_sqlite(db_path) as conn:
+        available = conn.execute(
+            "SELECT id FROM profile_taxonomy_items WHERE kind=? AND enabled=1 AND (normalized_label=? OR (kind='location' AND lower(path)=lower(?))) LIMIT 1",
+            (kind, normalized, clean),
+        ).fetchone()
+        if available:
+            raise ValueError("That value is already available. Select it from the suggestions.")
+        pending = conn.execute(
+            "SELECT id FROM profile_taxonomy_requests WHERE user_id=? AND kind=? AND normalized_label=? AND status='pending'",
+            (int(user_id), kind, normalized),
+        ).fetchone()
+        if pending:
+            return {"id": pending[0], "kind": kind, "label": clean, "status": "pending", "duplicate": True}
+        count = conn.execute(
+            "SELECT COUNT(*) FROM profile_taxonomy_requests WHERE user_id=? AND status='pending'",
+            (int(user_id),),
+        ).fetchone()[0]
+        if count >= 20:
+            raise ValueError("You have reached the limit of 20 pending catalog suggestions.")
+        request_id = f"request:{uuid.uuid4().hex}"
+        conn.execute(
+            "INSERT INTO profile_taxonomy_requests(id,user_id,kind,label,normalized_label) VALUES(?,?,?,?,?)",
+            (request_id, int(user_id), kind, clean, normalized),
+        )
+        return {"id": request_id, "kind": kind, "label": clean, "status": "pending", "duplicate": False}
+
+
+def list_requests(db_path: str | Path, status: str = "pending", limit: int = 100) -> list[dict[str, Any]]:
+    if status not in {"pending", "approved", "rejected", "all"}:
+        raise ValueError("status must be pending, approved, rejected, or all")
+    bounded_limit = max(1, min(int(limit), 200))
+    where = "" if status == "all" else "WHERE r.status=?"
+    params: tuple[Any, ...] = (bounded_limit,) if status == "all" else (status, bounded_limit)
+    with connect_sqlite(db_path) as conn:
+        rows = conn.execute(f"""
+            SELECT r.id,r.user_id,u.email,r.kind,r.label,r.status,r.submitted_at,r.reviewed_at,r.catalog_item_id
+            FROM profile_taxonomy_requests r JOIN users u ON u.id=r.user_id
+            {where} ORDER BY r.submitted_at DESC,r.id LIMIT ?
+        """, params).fetchall()
+    return [{"id": row[0], "user_id": row[1], "email": row[2], "kind": row[3], "label": row[4],
+             "status": row[5], "submitted_at": row[6], "reviewed_at": row[7], "catalog_item_id": row[8]}
+            for row in rows]
+
+
+def review_request(
+    db_path: str | Path, request_id: str, reviewer_id: int, *, approve: bool, parent_id: str | None = None,
+) -> dict[str, Any] | None:
+    with DB_LOCK, connect_sqlite(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT kind,label,status FROM profile_taxonomy_requests WHERE id=?", (request_id,)
+        ).fetchone()
+        if not row:
+            return None
+        if row[2] != "pending":
+            raise ValueError("This suggestion has already been reviewed.")
+        item = None
+        if approve:
+            kind = str(row[0])
+            label = _canonical_label(kind, row[1])
+            duplicate = conn.execute(
+                "SELECT id,enabled FROM profile_taxonomy_items WHERE kind=? AND ifnull(parent_id,'')=ifnull(?,'') AND normalized_label=? LIMIT 1",
+                (kind, parent_id, _normalize(label)),
+            ).fetchone()
+            if duplicate:
+                if not duplicate[1]:
+                    if kind == "location":
+                        _check_parent(conn, kind, parent_id)
+                    conn.execute(
+                        "UPDATE profile_taxonomy_items SET enabled=1,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                        (duplicate[0],),
+                    )
+                    if kind == "location":
+                        _refresh_subtree_paths(conn, str(duplicate[0]))
+                item_rows = conn.execute(
+                    "SELECT id,label,parent_id,level,path,enabled,builtin FROM profile_taxonomy_items WHERE id=?",
+                    (duplicate[0],),
+                ).fetchone()
+                item = {"id": item_rows[0], "label": item_rows[1], "parent_id": item_rows[2],
+                        "level": item_rows[3], "path": item_rows[4], "enabled": bool(item_rows[5]),
+                        "builtin": bool(item_rows[6])}
+            else:
+                item = _add_item(conn, kind, label, parent_id)
+        status = "approved" if approve else "rejected"
+        conn.execute("""
+            UPDATE profile_taxonomy_requests SET status=?,catalog_item_id=?,reviewed_at=CURRENT_TIMESTAMP,reviewed_by=?
+            WHERE id=?
+        """, (status, item["id"] if item else None, int(reviewer_id), request_id))
+        return {"id": request_id, "status": status, "item": item}
+
+
+def _refresh_subtree_paths(conn, item_id: str) -> None:
+    rows = conn.execute("""
+        WITH RECURSIVE subtree(id,parent_id,label,level,depth) AS (
+          SELECT id,parent_id,label,level,0 FROM profile_taxonomy_items WHERE id=? AND kind='location'
+          UNION ALL
+          SELECT child.id,child.parent_id,child.label,child.level,subtree.depth+1
+          FROM profile_taxonomy_items child JOIN subtree ON child.parent_id=subtree.id WHERE child.kind='location'
+        ) SELECT id,parent_id,label,level,depth FROM subtree ORDER BY depth,id
+    """, (item_id,)).fetchall()
+    paths: dict[str, str] = {}
+    updates: list[tuple[str, str]] = []
+    for row in rows:
+        node_id, parent, label, level, _depth = row
+        if level == "country" or not parent:
+            path = label
+        else:
+            parent_path = paths.get(parent)
+            if parent_path is None:
+                parent_row = conn.execute("SELECT path FROM profile_taxonomy_items WHERE id=?", (parent,)).fetchone()
+                parent_path = str(parent_row[0]) if parent_row else ""
+            path = f"{label}, {parent_path}" if parent_path else label
+        paths[node_id] = path
+        updates.append((path, node_id))
+    conn.executemany("UPDATE profile_taxonomy_items SET path=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", updates)
+
+
+def update_item(db_path: str | Path, item_id: str, *, label: object | None = None, enabled: bool | None = None) -> dict[str, Any] | None:
+    with DB_LOCK, connect_sqlite(db_path) as conn:
+        row = conn.execute("SELECT id,kind,label,parent_id,level,path,enabled,builtin FROM profile_taxonomy_items WHERE id=?", (item_id,)).fetchone()
+        if not row:
+            return None
+        next_label = _canonical_label(str(row[1]), label) if label is not None else str(row[2])
+        if enabled is not None and not isinstance(enabled, bool):
+            raise ValueError("enabled must be true or false")
+        if enabled is True and row[1] == "location" and row[3]:
+            parent = conn.execute("SELECT enabled FROM profile_taxonomy_items WHERE id=?", (row[3],)).fetchone()
+            if not parent or not parent[0]:
+                raise ValueError("Enable the parent location before enabling this item.")
+        duplicate = conn.execute(
+            "SELECT id FROM profile_taxonomy_items WHERE kind=? AND ifnull(parent_id,'')=ifnull(?,'') AND normalized_label=? AND id<>? LIMIT 1",
+            (row[1], row[3], _normalize(next_label), item_id),
+        ).fetchone()
+        if duplicate:
+            raise ValueError("An item with that name already exists at this level.")
+        conn.execute(
+            "UPDATE profile_taxonomy_items SET label=?,normalized_label=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
+            (next_label, _normalize(next_label), item_id),
+        )
+        if row[1] == "location" and next_label != row[2]:
+            _refresh_subtree_paths(conn, item_id)
+        if enabled is not None:
+            if not enabled:
+                conn.execute("""
+                    WITH RECURSIVE subtree(id) AS (
+                      SELECT id FROM profile_taxonomy_items WHERE id=?
+                      UNION ALL SELECT child.id FROM profile_taxonomy_items child JOIN subtree ON child.parent_id=subtree.id
+                    ) UPDATE profile_taxonomy_items SET enabled=0,updated_at=CURRENT_TIMESTAMP WHERE id IN (SELECT id FROM subtree)
+                """, (item_id,))
+            else:
+                conn.execute("UPDATE profile_taxonomy_items SET enabled=1,updated_at=CURRENT_TIMESTAMP WHERE id=?", (item_id,))
+        current = conn.execute("SELECT id,label,parent_id,level,path,enabled,builtin FROM profile_taxonomy_items WHERE id=?", (item_id,)).fetchone()
+        return {"id": current[0], "label": current[1], "parent_id": current[2], "level": current[3], "path": current[4], "enabled": bool(current[5]), "builtin": bool(current[6])}

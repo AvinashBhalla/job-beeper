@@ -46,7 +46,12 @@ class UserNotificationServiceTests(unittest.TestCase):
               decision_reason_json TEXT
             );
             CREATE TABLE user_preferences(user_id INTEGER PRIMARY KEY, preferences_json TEXT);
-            CREATE TABLE user_job_evaluations(user_id INTEGER, job_id INTEGER, preference_fingerprint TEXT, match INTEGER, score INTEGER, reasons_json TEXT);
+            CREATE TABLE user_job_evaluations(
+              user_id INTEGER, job_id INTEGER, preference_fingerprint TEXT,
+              match INTEGER, score INTEGER, reasons_json TEXT,
+              alertable INTEGER NOT NULL DEFAULT 1,
+              alertability_reasons_json TEXT NOT NULL DEFAULT '[]'
+            );
             CREATE TABLE user_telegram_chats(user_id INTEGER PRIMARY KEY, chat_id TEXT, chat_type TEXT);
             INSERT INTO users VALUES(1),(2);
             INSERT INTO canonical_opportunities VALUES(101),(102),(103);
@@ -82,10 +87,14 @@ class UserNotificationServiceTests(unittest.TestCase):
             with user_notifications._connect(self.db) as conn:
                 job_id = 1 if uid == 1 else 2
                 score = 90 if uid == 1 else 88
-                conn.execute("INSERT INTO user_job_evaluations VALUES(?,?,?,?,?,?)", (uid, job_id, fingerprint, 1, score, '[]'))
+                conn.execute("""INSERT INTO user_job_evaluations(
+                    user_id,job_id,preference_fingerprint,match,score,reasons_json
+                ) VALUES(?,?,?,?,?,?)""", (uid, job_id, fingerprint, 1, score, '[]'))
         fingerprint = user_preferences.preferences_fingerprint({**user_preferences.PREFERENCE_DEFAULTS, "match_threshold": 55}, 3)
         with user_notifications._connect(self.db) as conn:
-            conn.execute("INSERT INTO user_job_evaluations VALUES(?,?,?,?,?,?)", (1, 3, fingerprint, 1, 99, '[]'))
+            conn.execute("""INSERT INTO user_job_evaluations(
+                user_id,job_id,preference_fingerprint,match,score,reasons_json
+            ) VALUES(?,?,?,?,?,?)""", (1, 3, fingerprint, 1, 99, '[]'))
             for column in ("experience_min_years REAL", "experience_max_years REAL"):
                 conn.execute(f"ALTER TABLE user_job_evaluations ADD COLUMN {column}")
 
@@ -503,6 +512,26 @@ class UserNotificationServiceTests(unittest.TestCase):
             self.assertIn(field, text)
         with user_notifications._connect(self.db) as conn:
             self.assertEqual(conn.execute('SELECT status FROM user_notification_ledger').fetchone()[0], 'sent')
+
+    def test_dispatch_suppresses_member_send_when_global_telegram_uses_same_chat(self):
+        with user_notifications._connect(self.db) as conn:
+            conn.execute("UPDATE jobs SET source='naukri',description='Role details' WHERE id=1")
+            conn.execute("INSERT INTO user_notification_settings(user_id,enabled,enabled_at,updated_at) VALUES(1,1,'2026-11-07T00:00:00+00:00','2026-11-07T00:00:00+00:00')")
+            user_notifications._queue_new_matches(
+                conn, 1, '2026-11-07T00:00:00+00:00', 3
+            )
+        with patch.dict('os.environ', {'JOB_RADAR_TELEGRAM_BOT_TOKEN':'test-token'}), \
+             patch.object(user_notifications.requests, 'post') as post:
+            self.assertEqual(
+                user_notifications.dispatch(self.db, 5, excluded_chat_id='111'), 0
+            )
+        post.assert_not_called()
+        with user_notifications._connect(self.db) as conn:
+            row = conn.execute(
+                'SELECT status,last_error FROM user_notification_ledger WHERE user_id=1'
+            ).fetchone()
+        self.assertEqual(row['status'], 'cancelled')
+        self.assertEqual(row['last_error'], 'duplicate_global_recipient')
 
     def test_instahyre_requires_complete_description_and_source_backed_experience(self):
         enabled_at = '2026-11-07T00:00:00+00:00'

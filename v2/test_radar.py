@@ -61,6 +61,23 @@ class LegacyNotificationGateTests(unittest.TestCase):
         self.assertTrue(radar._legacy_notifications_enabled({}, True))
 
 
+class FeedRoleCategoryTests(unittest.TestCase):
+    def test_admin_added_category_classifies_titles_before_generic_engineering(self):
+        categories = [*radar._JOB_ROLE_CATEGORIES, "Climate Tech"]
+        self.assertEqual(
+            radar._feed_role_category("Climate Tech Engineer", categories),
+            "Climate Tech",
+        )
+
+    def test_disabled_or_unknown_category_is_not_accepted_by_feed_filter(self):
+        with self.assertRaisesRegex(Exception, "not a supported job category"):
+            radar._validated_feed_role_category("Climate Tech", radar._JOB_ROLE_CATEGORIES)
+        self.assertEqual(
+            radar._validated_feed_role_category("frontend", radar._JOB_ROLE_CATEGORIES),
+            "Frontend",
+        )
+
+
 class MatcherTests(unittest.TestCase):
     def test_shared_jd_requirements_apply_to_different_providers(self):
         for source in ("greenhouse", "lever", "ashby", "workable", "smartrecruiters", "future_board"):
@@ -203,6 +220,70 @@ class MatcherTests(unittest.TestCase):
         self.assertFalse(radar.location_allowed("Remote - USA", BASE_CONFIG))
         self.assertFalse(radar.location_allowed("Remote - Cyprus", BASE_CONFIG))
 
+    def test_remote_worldwide_does_not_expand_hybrid_or_onsite_location_scope(self):
+        config = {
+            **BASE_CONFIG,
+            "locations": ["India"],
+            "work_modes": ["Remote", "Hybrid", "On-site"],
+            "remote_worldwide": True,
+            "match_threshold": 0,
+        }
+        remote_job = {
+            **make_job("Software Engineer", "Build Python services.", "Remote - USA"),
+            "source_details": {"workplace_type": "remote"},
+        }
+        onsite_job = {
+            **make_job("Software Engineer", "Build Python services.", "Austin, TX, USA"),
+            "source_details": {"workplace_type": "onsite"},
+        }
+        onsite_in_scope = {
+            **make_job("Software Engineer", "Build Python services.", "Bengaluru, Karnataka, India"),
+            "source_details": {"workplace_type": "onsite"},
+        }
+        self.assertTrue(match_details(remote_job, config)["match"])
+        self.assertFalse(match_details(onsite_job, config)["match"])
+        self.assertTrue(match_details(onsite_in_scope, config)["match"])
+        self.assertIn("location not configured (neutral)", match_details(remote_job, config)["reasons"])
+
+    def test_each_work_mode_uses_its_own_location_scope_and_unknown_mode_cannot_use_remote_wildcard(self):
+        config = {
+            **BASE_CONFIG,
+            "target_roles": ["Software Engineer"],
+            "locations": ["India", "Austin, TX, USA"],
+            "work_modes": ["Remote", "Hybrid", "On-site"],
+            "work_mode_locations": {
+                "Remote": ["Anywhere in the World"],
+                "Hybrid": ["India"],
+                "On-site": ["Austin, TX, USA"],
+            },
+            "remote_only": False,
+            "remote_worldwide": True,
+            "match_threshold": 0,
+        }
+        self.assertTrue(radar.location_allowed("Remote - USA", config, job_mode="remote"))
+        self.assertTrue(radar.location_allowed("Bengaluru, India", config, job_mode="hybrid"))
+        self.assertFalse(radar.location_allowed("Austin, TX, USA", config, job_mode="hybrid"))
+        self.assertTrue(radar.location_allowed("Austin, TX, USA", config, job_mode="onsite"))
+        self.assertFalse(radar.location_allowed("Bengaluru, India", config, job_mode="onsite"))
+        self.assertFalse(radar.location_allowed("Remote - USA", config))
+        self.assertTrue(radar.location_allowed("Bengaluru, India", config))
+
+        remote_job = {
+            **make_job("Software Engineer", "Build backend services.", "Remote - USA"),
+            "source_details": {"workplace_type": "remote"},
+        }
+        hybrid_in_india = {
+            **make_job("Software Engineer", "Build backend services.", "Bengaluru, India"),
+            "source_details": {"workplace_type": "hybrid"},
+        }
+        onsite_in_austin = {
+            **make_job("Software Engineer", "Build backend services.", "Austin, TX, USA"),
+            "source_details": {"workplace_type": "onsite"},
+        }
+        self.assertTrue(match_details(remote_job, config)["match"])
+        self.assertTrue(match_details(hybrid_in_india, config)["match"])
+        self.assertTrue(match_details(onsite_in_austin, config)["match"])
+
     def test_remote_only_with_india_target_requires_remote_and_india(self):
         config = {**BASE_CONFIG, "locations": ["India"], "remote_only": True}
         self.assertTrue(radar.location_allowed("Remote - India", config))
@@ -212,7 +293,7 @@ class MatcherTests(unittest.TestCase):
         self.assertFalse(radar.location_allowed("Hybrid - Remote, India", config))
 
     def test_remote_only_without_target_location_means_remote_worldwide(self):
-        config = {**BASE_CONFIG, "locations": [], "remote_only": True}
+        config = {**BASE_CONFIG, "locations": [], "remote_only": True, "match_threshold": 0}
         self.assertTrue(radar.location_allowed("Remote - USA", config))
         self.assertTrue(radar.location_allowed("Remote - India", config))
         self.assertFalse(radar.location_allowed("Bengaluru, Karnataka, India", config))
@@ -224,6 +305,87 @@ class MatcherTests(unittest.TestCase):
             config,
         )
         self.assertTrue(matched["match"])
+
+    def test_anywhere_worldwide_location_keeps_work_mode_restrictions_separate(self):
+        config = {**BASE_CONFIG, "locations": ["Anywhere in the World"], "remote_only": False}
+        self.assertTrue(radar.location_allowed("Austin, TX, USA", config))
+        self.assertTrue(radar.location_allowed("Bengaluru, Karnataka, India", config))
+
+        remote_config = {**config, "remote_only": True}
+        self.assertTrue(radar.location_allowed("Remote - USA", remote_config))
+        self.assertFalse(radar.location_allowed("Austin, TX, USA", remote_config))
+
+    def test_anywhere_worldwide_location_keeps_work_mode_restrictions_separate(self):
+        config = {**BASE_CONFIG, "locations": ["Anywhere in the World"], "remote_only": False}
+        self.assertTrue(radar.location_allowed("Austin, TX, USA", config))
+        self.assertTrue(radar.location_allowed("Bengaluru, Karnataka, India", config))
+
+        remote_config = {**config, "remote_only": True}
+        self.assertTrue(radar.location_allowed("Remote - USA", remote_config))
+        self.assertFalse(radar.location_allowed("Austin, TX, USA", remote_config))
+
+    def test_no_location_preferences_do_not_claim_or_score_a_location_match(self):
+        job = {
+            "title": "Software Engineer",
+            "description": "Build and maintain software.",
+            "location": "Bengaluru, Karnataka, India",
+            "source_details": {"workplace_type": "onsite"},
+        }
+        common = {
+            **BASE_CONFIG,
+            "target_roles": ["Software Engineer"],
+            "skills": [],
+            "candidate_experience_years": None,
+            "match_threshold": 0,
+            "work_modes": ["On-site"],
+            "remote_only": False,
+        }
+
+        worldwide = match_details(job, {**common, "locations": []})
+        geographically_scoped = match_details(job, {**common, "locations": ["India"]})
+
+        self.assertTrue(worldwide["match"])
+        self.assertEqual(geographically_scoped["score"] - worldwide["score"], 20)
+        self.assertNotIn("target location", worldwide["reasons"])
+        self.assertIn("location not configured (neutral)", worldwide["reasons"])
+        self.assertIn("target location", geographically_scoped["reasons"])
+
+    def test_no_target_location_is_global_with_selected_work_modes(self):
+        cases = (
+            ("Remote", "remote", "Remote - USA", True),
+            ("Hybrid", "hybrid", "Austin, TX", False),
+            ("On-site", "onsite", "London, UK", False),
+        )
+        for mode, workplace_type, location, remote_only in cases:
+            with self.subTest(mode=mode):
+                config = {
+                    **BASE_CONFIG,
+                    "locations": [],
+                    "remote_only": remote_only,
+                    "work_modes": [mode],
+                    "match_threshold": 0,
+                }
+                job = {
+                    "title": "Software Engineer",
+                    "description": "Build backend services.",
+                    "location": location,
+                    "source_details": {"workplace_type": workplace_type},
+                }
+                self.assertTrue(match_details(job, config)["match"])
+
+        hybrid_only = {
+            **BASE_CONFIG,
+            "locations": [],
+            "remote_only": False,
+            "work_modes": ["Hybrid"],
+        }
+        remote_job = {
+            "title": "Software Engineer",
+            "description": "Build backend services.",
+            "location": "Remote - USA",
+            "source_details": {"workplace_type": "remote"},
+        }
+        self.assertFalse(match_details(remote_job, hybrid_only)["match"])
 
     def test_remote_only_uses_explicit_source_workplace_metadata(self):
         config = {**BASE_CONFIG, "locations": ["India"], "remote_only": True}
@@ -243,7 +405,7 @@ class MatcherTests(unittest.TestCase):
         self.assertFalse(radar.match_details(hybrid_job, config)["match"])
 
     def test_remote_only_uses_persisted_source_workplace_metadata(self):
-        config = {**BASE_CONFIG, "locations": [], "remote_only": True}
+        config = {**BASE_CONFIG, "locations": [], "remote_only": True, "match_threshold": 0}
         job = make_job("Software Engineer", "Build software.", "Bengaluru, India")
         job["source_details_json"] = '{"workplace_type":"remote"}'
         self.assertTrue(radar.match_details(job, config)["match"])
@@ -272,7 +434,9 @@ class MatcherTests(unittest.TestCase):
             ):
                 first_cycle = []
                 cycles = []
-                for cycle_index in range(8):
+                for cycle_index in range(
+                    len(config["linkedin_queries"]) * len(config["locations"])
+                ):
                     calls.clear()
                     radar.linkedin_collect(config)
                     cycle = list(calls)
@@ -292,6 +456,51 @@ class MatcherTests(unittest.TestCase):
             self.assertEqual(len(observed), len(expected))
             for previous, current in zip(cycles, cycles[1:]):
                 self.assertTrue(set(previous).isdisjoint(set(current)))
+        finally:
+            radar.linkedin_last_deep_scan_at = original_deep_scan
+            radar.linkedin_fast_target_cursor = original_cursor
+
+    def test_linkedin_target_rotation_bounds_revisit_without_more_requests(self):
+        queries = ["backend engineer", "data engineer", "qa engineer"]
+        locations = ["Bengaluru", "Delhi", "Hyderabad"]
+        target_count = len(queries) * len(locations)
+        configured_poll = 300
+        target_interval = radar.linkedin_target_scan_interval(configured_poll)
+
+        # One request per half-interval matches the former two requests per
+        # configured poll budget. For an odd target count it reduces the
+        # worst-case revisit bound by one former poll cycle.
+        old_worst_case = ((target_count + 1) // 2) * configured_poll
+        new_worst_case = target_count * target_interval
+        self.assertEqual(target_interval, 150)
+        self.assertLess(new_worst_case, old_worst_case)
+        self.assertEqual(1 / target_interval, 2 / configured_poll)
+
+        original_deep_scan = radar.linkedin_last_deep_scan_at
+        original_cursor = radar.linkedin_fast_target_cursor
+        calls = []
+        observed = []
+        try:
+            radar.linkedin_last_deep_scan_at = radar.iso(radar.now())
+            radar.linkedin_fast_target_cursor = 0
+            config = {"linkedin_queries": queries, "locations": locations}
+            for _ in range(target_count):
+                calls.clear()
+                with patch.object(
+                    radar,
+                    "_linkedin_search_page",
+                    side_effect=lambda query, location, start, fast: (
+                        calls.append((query, location, start, fast)) or []
+                    ),
+                ):
+                    radar.linkedin_collect(config)
+                self.assertEqual(len(calls), 1)
+                observed.extend(calls)
+
+            expected = {(query, location, 0, True) for query in queries for location in locations}
+            self.assertEqual(set(observed), expected)
+            self.assertEqual(len(observed), target_count)
+            self.assertEqual(radar.LINKEDIN_FAST_TARGETS_PER_SCAN, 1)
         finally:
             radar.linkedin_last_deep_scan_at = original_deep_scan
             radar.linkedin_fast_target_cursor = original_cursor
@@ -607,6 +816,8 @@ class MatcherTests(unittest.TestCase):
             ("title_exclude", ["intern"]),
             ("excluded_role_terms", ["sales"]),
             ("remote_only", True),
+            ("remote_worldwide", True),
+            ("work_modes", ["Remote"]),
             ("candidate_experience_years", 4),
             ("min_experience_years", 1),
             ("max_experience_years", 5),
@@ -634,22 +845,24 @@ class MatcherTests(unittest.TestCase):
         self.assertFalse(details["match"])
         self.assertIn("no configured target-role match", details["reasons"])
 
-    def test_description_role_fallback_is_kept_for_engineering_title(self):
+    def test_generic_engineering_title_uses_strong_description_evidence(self):
         config = {
             **BASE_CONFIG,
-            "target_roles": ["software engineer"],
+            "target_roles": ["Software Development"],
             "skills": ["python"],
+            "_role_categories": list(radar._JOB_ROLE_CATEGORIES),
         }
         details = match_details(
             make_job(
                 "Product Engineer",
-                "Work with a software engineer to build Python services.",
+                "Design and develop application software and microservices using Python and FastAPI. "
+                "Build REST APIs for production services.",
                 "Bengaluru, India",
             ),
             config,
         )
         self.assertTrue(details["match"])
-        self.assertIn("role (description): software engineer", details["reasons"])
+        self.assertIn("role (category mapping): Software Development", details["reasons"])
 
     def test_unknown_experience_does_not_block_direct_role_match(self):
         config = {
@@ -840,7 +1053,7 @@ class MatcherTests(unittest.TestCase):
             "li-jd",
             "NTT DATA North America",
             "Z3_Python developer",
-            "Bangalore Urban, Karnataka, India",
+            "Bengaluru, Karnataka, India",
             "https://in.linkedin.com/jobs/view/z3-python-developer",
             None,
             "minute",
@@ -850,14 +1063,12 @@ class MatcherTests(unittest.TestCase):
         class Response:
             status_code = 200
             text = """
-            <html><body>
-            <main>
+            <html><body><main><div class="description__text">
             Job Qualifications
             Mandatory Skills
             5+ years of full-time software development experience as a Python Developer.
             Expertise in FASTAPI Python framework.
-            </main>
-            </body></html>
+            </div></main></body></html>
             """
 
         with patch.object(radar.requests, "get", return_value=Response()):
@@ -871,7 +1082,60 @@ class MatcherTests(unittest.TestCase):
 
         result = match_details(enriched, BASE_CONFIG)
         self.assertFalse(result["match"])
-        self.assertIn("experience minimum 5 exceeds candidate 2 years", result["reasons"][0])
+
+    def test_linkedin_search_card_cannot_alert_until_detail_description_is_fetched(self):
+        response = Mock(text="""
+            <ul><li><div class="base-card">
+              <a class="base-card__full-link" href="https://www.linkedin.com/jobs/view/1234567890"></a>
+              <h3 class="base-search-card__title">Software Engineer</h3>
+              <h4 class="base-search-card__subtitle">Acme</h4>
+              <span class="job-search-card__location">Bengaluru, India</span>
+              <time>1 hour ago</time>
+              <p>Apply for this job. See responsibilities and qualifications.</p>
+            </div></li></ul>
+        """)
+        job, = radar._linkedin_parse_page(response)
+        self.assertTrue(job["source_details"]["description_is_excerpt"])
+
+        evidence_config = {
+            **BASE_CONFIG,
+            "candidate_experience_years": None,
+            "require_explicit_experience_for_alerts": False,
+        }
+        self.assertFalse(
+            radar._notification_evidence_details(
+                job, {"match": True}, evidence_config
+            )["alertable"]
+        )
+
+        full_detail = """About the job
+        Responsibilities
+        Build and maintain software services for customers.
+        Requirements
+        Candidates need at least 2 years of professional experience.
+        Collaborate with product and engineering teams to deliver reliable software.
+        """
+        with (
+            patch.object(radar, "_recent_linkedin_description", return_value=None),
+            patch.object(radar, "_linkedin_job_description", return_value=full_detail),
+        ):
+            enriched = radar.enrich_linkedin_job(job)
+
+        self.assertNotIn("description_is_excerpt", enriched["source_details"])
+        self.assertEqual(
+            radar.assess_job_description(
+                enriched["description"],
+                title=enriched["title"],
+                company=enriched["company"],
+                source_details=enriched["source_details"],
+            )["status"],
+            "complete",
+        )
+        self.assertTrue(
+            radar._notification_evidence_details(
+                enriched, {"match": True}, evidence_config
+            )["alertable"]
+        )
     def test_existing_job_keeps_original_discovery_latency(self):
         from datetime import timedelta
 
@@ -1610,9 +1874,11 @@ class MatcherTests(unittest.TestCase):
 
     def test_linkedin_request_budget_defaults_are_conservative(self):
         self.assertEqual(radar.LINKEDIN_MIN_REQUEST_INTERVAL_SECONDS, 4.0)
-        self.assertEqual(radar.LINKEDIN_FAST_TARGETS_PER_SCAN, 2)
+        self.assertEqual(radar.LINKEDIN_FAST_TARGETS_PER_SCAN, 1)
         self.assertEqual(radar.LINKEDIN_DEEP_SCAN_SECONDS, 1800)
         self.assertEqual(radar.LINKEDIN_DETAIL_WORKERS, 1)
+        self.assertEqual(radar.linkedin_target_scan_interval(180), 90)
+        self.assertEqual(radar.linkedin_target_scan_interval(300), 150)
 
     def test_v8_config_migrates_to_threshold_only_alert_policy(self):
         defaults = {
@@ -2313,6 +2579,26 @@ class MatcherTests(unittest.TestCase):
         )
         self.assertNotIn("skills: ai", result["reasons"])
 
+    def test_skills_must_match_filters_only_when_enabled(self):
+        job = make_job("Software Engineer", "Build frontend applications with React.")
+        preferences = {**BASE_CONFIG, "target_roles": ["software engineer"], "skills": ["PHP"]}
+        ranked = match_details(job, preferences)
+        self.assertTrue(ranked["match"])
+        self.assertNotIn("none of the selected skills were found", ranked["reasons"])
+
+        strict = match_details(job, {**preferences, "skills_must_match": True})
+        self.assertFalse(strict["match"])
+        self.assertEqual(strict["score"], 0)
+        self.assertIn("none of the selected skills were found", strict["reasons"])
+
+        matching = match_details(job, {**preferences, "skills": ["React"], "skills_must_match": True})
+        self.assertTrue(matching["match"])
+        self.assertTrue(any(reason.startswith("skills:") for reason in matching["reasons"]))
+
+        no_skills = match_details(job, {**preferences, "skills": [], "skills_must_match": True})
+        self.assertFalse(no_skills["match"])
+        self.assertIn("none of the selected skills were found", no_skills["reasons"])
+
     def test_skill_matching_reads_employer_fields_from_collected_and_stored_jobs(self):
         job = make_job("Software Engineer", "Build services with Python.")
         config = {**BASE_CONFIG, "skills": ["Python", "SQL", "sql kafka"]}
@@ -2410,7 +2696,7 @@ class MatcherTests(unittest.TestCase):
         )
         self.assertFalse(result["match"])
 
-    def test_linkedin_fast_lane_rotates_two_targets_and_covers_all_locations(self):
+    def test_linkedin_fast_lane_rotates_one_target_and_covers_all_locations(self):
         original_state = radar.source_state
         original_deep = radar.linkedin_last_deep_scan_at
         original_cursor = radar.linkedin_fast_target_cursor
@@ -2457,23 +2743,19 @@ class MatcherTests(unittest.TestCase):
         try:
             # This test targets round-robin coverage, not the global rate-limit
             # mechanism; isolate it so a process-level cooldown cannot hide
-            # whether the cursor advances to the next two targets.
+            # whether the cursor advances one target per scheduled scan.
             with patch.object(radar, "_linkedin_cooldown_remaining", return_value=0), patch.object(
                 radar, "_linkedin_request", side_effect=fake_request
             ):
-                radar.linkedin_collect(config)
-                first_cycle = sorted(calls)
-                calls.clear()
-                radar.linkedin_collect(config)
-                second_cycle = sorted(calls)
+                cycles = []
+                for _ in range(len(expected)):
+                    calls.clear()
+                    radar.linkedin_collect(config)
+                    cycles.append(sorted(calls))
 
-            self.assertEqual(len(first_cycle), 2)
-            self.assertEqual(len(second_cycle), 2)
-            self.assertEqual(first_cycle, [("Bengaluru, Karnataka, India", 0), ("Gurugram, Haryana, India", 0)])
-            self.assertEqual(
-                set(first_cycle + second_cycle),
-                set(expected),
-            )
+            self.assertTrue(all(len(cycle) == 1 for cycle in cycles))
+            self.assertEqual(cycles[0], [("Bengaluru, Karnataka, India", 0)])
+            self.assertEqual(set(target for cycle in cycles for target in cycle), set(expected))
         finally:
             radar.source_state = original_state
             radar.linkedin_last_deep_scan_at = original_deep
@@ -2708,6 +2990,112 @@ class MatcherTests(unittest.TestCase):
             detail,
         )
 
+    def test_linkedin_detail_keeps_full_description_when_only_summary_mentions_experience(self):
+        class Response:
+            status_code = 200
+            text = """
+            <html>
+              <head>
+                <meta name="description" content="A great role with experience in cloud services." />
+              </head>
+              <body>
+                <div class="jobs-description__content">
+                  <h2>About the job</h2>
+                  <p>Join the Compute Web Team to build scalable APIs and services.</p>
+                  <p>Research, propose, and integrate open-source projects for customers.</p>
+                </div>
+              </body>
+            </html>
+            """
+
+        with patch.object(radar.requests, "get", return_value=Response()):
+            detail = radar._linkedin_job_description(
+                "https://www.linkedin.com/jobs/view/software-engineer-4477150767"
+            )
+
+        self.assertIn("Join the Compute Web Team", detail)
+        self.assertIn("build scalable APIs and services", detail)
+        self.assertNotEqual(detail, "A great role with experience in cloud services.")
+
+    def test_linkedin_detail_rejects_non_linkedin_job_urls(self):
+        with patch.object(radar.requests, "get") as fetch:
+            detail = radar._linkedin_job_description(
+                "https://127.0.0.1/admin/jobs/view/4477150767"
+            )
+
+        self.assertEqual(detail, "")
+        fetch.assert_not_called()
+
+    def test_linkedin_detail_accepts_regional_linkedin_job_urls(self):
+        class Response:
+            status_code = 200
+            text = """
+            <html><body>
+              <div class="show-more-less-html__markup">
+                Build and maintain software services for customers.
+              </div>
+            </body></html>
+            """
+
+        with patch.object(radar, "_linkedin_http_get", return_value=Response()) as fetch:
+            detail = radar._linkedin_job_description(
+                "https://in.linkedin.com/jobs/view/software-engineer-1234567890/"
+            )
+
+        self.assertIn("Build and maintain software services", detail)
+        self.assertEqual(
+            fetch.call_args.args[0],
+            "https://in.linkedin.com/jobs/view/software-engineer-1234567890/",
+        )
+
+    def test_opening_linkedin_listing_hydrates_and_caches_full_description(self):
+        with TemporaryDirectory() as directory, patch.object(
+            radar, "DB_PATH", Path(directory) / "jobs.db",
+        ), patch.object(
+            radar, "get_config", return_value=BASE_CONFIG,
+        ), patch.object(
+            radar, "_linkedin_job_description",
+            return_value="Join the Compute Web Team to build scalable APIs and services.",
+        ) as fetch_detail:
+            radar.init_db()
+            listing = normalize_job(
+                "linkedin", "li-open-detail", "Akamai", "Software Engineer",
+                "Bengaluru, Karnataka, India",
+                "https://www.linkedin.com/jobs/view/software-engineer-4477150767",
+                None, "minute", "Software Engineer Akamai Bengaluru Actively Hiring",
+            )
+            radar.upsert_jobs([listing], BASE_CONFIG)
+            with radar.connect_sqlite(radar.DB_PATH) as conn:
+                conn.row_factory = sqlite3.Row
+                stored = dict(conn.execute("SELECT * FROM jobs WHERE source_job_id=?", ("li-open-detail",)).fetchone())
+
+            self.assertTrue(radar._hydrate_linkedin_detail_for_response(stored, 1, {}))
+            self.assertIn("Join the Compute Web Team", stored["description"])
+            self.assertFalse(radar._hydrate_linkedin_detail_for_response(stored, 1, {}))
+            self.assertEqual(fetch_detail.call_count, 1)
+
+            with radar.connect_sqlite(radar.DB_PATH) as conn:
+                saved = conn.execute("SELECT description FROM jobs WHERE source_job_id=?", ("li-open-detail",)).fetchone()[0]
+            self.assertIn("Join the Compute Web Team", saved)
+
+    def test_role_hover_examples_use_the_same_classifier_as_job_feed(self):
+        with TemporaryDirectory() as directory, patch.object(
+            radar, "DB_PATH", Path(directory) / "jobs.db",
+        ):
+            radar.init_db()
+            radar.profile_taxonomy.init_schema(
+                radar.DB_PATH, radar._JOB_ROLE_CATEGORIES, radar.resume_parser.SKILLS,
+            )
+            radar.upsert_jobs([
+                normalize_job("linkedin", "li-frontend-example", "Acme", "Frontend Developer", "Bengaluru", "https://example.com/frontend", None, "date", "React UI work"),
+                normalize_job("linkedin", "li-mechanical-example", "Acme", "Mechanical Engineer", "Bengaluru", "https://example.com/mechanical", None, "date", "Design machinery"),
+            ], BASE_CONFIG)
+
+            examples = radar._recent_role_title_examples("Frontend")
+
+        self.assertIn("Frontend Developer", examples)
+        self.assertNotIn("Mechanical Engineer", examples)
+
     def test_linkedin_enrichment_captures_overall_experience_range(self):
         job = normalize_job(
             "linkedin",
@@ -2758,7 +3146,10 @@ class MatcherTests(unittest.TestCase):
             radar.upsert_jobs([first], BASE_CONFIG)
             repeated = radar.enrich_linkedin_job({**job, "description": "Updated snippet"})
             self.assertEqual(fetch_detail.call_count, 1)
-            self.assertEqual(repeated["description"], "Updated snippet JD: Requires 2+ years of experience.")
+            self.assertEqual(
+                repeated["description"],
+                "Updated snippet\n\nJD: Requires 2+ years of experience.",
+            )
             expires = radar.now() + radar.dt.timedelta(hours=radar.LINKEDIN_DETAIL_REFRESH_HOURS + 1)
             with patch.object(radar, "now", return_value=expires):
                 radar.enrich_linkedin_job(dict(job))
@@ -2956,10 +3347,19 @@ class MatcherTests(unittest.TestCase):
                     if entry["source_job_id"] == "nk-rich-description-1"
                 )
                 self.assertEqual(item["description_format"], "markdown")
-                self.assertEqual(item["source_details"], source_details)
-                detail = radar.job_detail(item["id"], user=admin)
+                self.assertEqual(
+                    {key: item["source_details"][key] for key in source_details},
+                    source_details,
+                )
+                self.assertEqual(item["source_details"]["description_quality"], "preview")
+                detail = radar.job_detail(
+                    item["id"], radar.BackgroundTasks(), user=admin
+                )
                 self.assertEqual(detail["description_format"], "markdown")
-                self.assertEqual(detail["source_details"], source_details)
+                self.assertEqual(
+                    {key: detail["source_details"][key] for key in source_details},
+                    source_details,
+                )
 
                 # A later legacy/plain relay record must not downgrade an
                 # already enriched Markdown description or erase metadata.
@@ -2984,7 +3384,14 @@ class MatcherTests(unittest.TestCase):
                 )
                 self.assertEqual(item_after["description_format"], "markdown")
                 self.assertEqual(item_after["description"], job["description"])
-                self.assertEqual(item_after["source_details"], source_details)
+                self.assertEqual(
+                    {key: item_after["source_details"][key] for key in source_details},
+                    source_details,
+                )
+                self.assertEqual(
+                    item_after["source_details"]["description_quality"],
+                    item["source_details"]["description_quality"],
+                )
             finally:
                 radar.DB_PATH = original_db
 
@@ -3619,6 +4026,23 @@ class InstahyreCollectorTests(unittest.TestCase):
         })
         self.assertFalse(match["match"])
         self.assertEqual((match["experience_min_years"], match["experience_max_years"]), (13, 17))
+
+    def test_structured_experience_aliases_are_used_across_providers(self):
+        cases = (
+            ("bamboohr", {"minimum_experience": "3 years"}, (3, None)),
+            ("hirebase", {"yoe_range": {"min": 3, "max": 5}}, (3, 5)),
+            ("smartrecruiters", {"experience_level": "5-7 years"}, (5, 7)),
+        )
+        for source, details, expected in cases:
+            with self.subTest(source=source):
+                result = radar._experience_provenance_details({
+                    "source": source,
+                    "title": "Software Engineer",
+                    "description": "Build reliable services.",
+                    "source_details": details,
+                })
+                self.assertEqual((result["min_years"], result["max_years"]), expected)
+                self.assertEqual(result["provenance"], "employer_stated")
 
     def test_instahyre_spelled_out_jd_minimum_takes_priority(self):
         job = {

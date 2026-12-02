@@ -10,6 +10,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -269,9 +270,17 @@ def normalize_provider_job(item: dict[str, Any]) -> dict[str, Any] | None:
                 labels.append(label)
     location_text = "; ".join(labels) or str(item.get("location_raw") or item.get("location_type") or "Unspecified").strip()
 
-    description = item.get("description")
-    from bs4 import BeautifulSoup
-    description = BeautifulSoup(str(description or ""), "html.parser").get_text(" ", strip=True)[:30_000]
+    description = str(item.get("description") or "").strip()[:30_000]
+    description_format = "html" if re.search(
+        r"(?is)<(?:p|div|ul|ol|li|br|h[1-6]|section|article|strong|b)\b", description
+    ) else "plain"
+    key_skills = next((
+        item.get(field) for field in ("key_skills", "skill_names", "skills", "all_skills")
+        if isinstance(item.get(field), (list, str)) and item.get(field)
+    ), [])
+    minimum_experience = item.get("minimum_experience")
+    if minimum_experience is None:
+        minimum_experience = item.get("minimumExperience")
     provider = str(item.get("job_board") or "unknown").strip().lower()
     posted_at, precision = parse_posted_at(item.get("date_posted"))
     source_details = {
@@ -286,6 +295,10 @@ def normalize_provider_job(item: dict[str, Any]) -> dict[str, Any] | None:
         "location_type": item.get("location_type"),
         "experience_level": item.get("experience_level"),
         "yoe_range": item.get("yoe_range"),
+        "minimum_experience": minimum_experience,
+        "experience_min_years": item.get("experience_min_years"),
+        "experience_max_years": item.get("experience_max_years"),
+        "key_skills": key_skills,
         "salary_range": item.get("salary_range"),
         "requirements_summary": item.get("requirements_summary"),
     }
@@ -299,6 +312,7 @@ def normalize_provider_job(item: dict[str, Any]) -> dict[str, Any] | None:
         "posted_at": posted_at,
         "posted_precision": precision,
         "description": description,
+        "description_format": description_format,
         "source_details": source_details,
     }
 

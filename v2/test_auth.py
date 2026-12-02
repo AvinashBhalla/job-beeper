@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from cryptography.fernet import Fernet
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -31,11 +31,11 @@ class AuthPersistenceTests(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def test_auth_schema_is_additive_to_existing_job_data(self):
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute("CREATE TABLE jobs (id INTEGER PRIMARY KEY, title TEXT NOT NULL)")
             conn.execute("INSERT INTO jobs (title) VALUES ('Existing job')")
         auth.init_auth_schema(self.db_path)
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             self.assertEqual(conn.execute("SELECT title FROM jobs").fetchone()[0], "Existing job")
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         self.assertTrue({"users", "sessions", "login_attempts", "login_account_attempts"}.issubset(tables))
@@ -49,8 +49,20 @@ class AuthPersistenceTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(lambda _: attempt_create(), range(2)))
         self.assertEqual(sum(result is not None for result in results), 1)
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM users WHERE role='admin'").fetchone()[0], 1)
+
+    def test_local_admin_passwords_require_twelve_characters(self):
+        with self.assertRaisesRegex(ValueError, "at least 12 characters"):
+            auth.create_first_admin(self.db_path, "short-admin@example.com", "short")
+        with self.assertRaisesRegex(ValueError, "at least 12 characters"):
+            auth.create_user(self.db_path, "short-admin@example.com", "short", role="admin")
+
+        admin = auth.create_first_admin(
+            self.db_path, "admin@example.com", "correct horse battery staple"
+        )
+        with self.assertRaisesRegex(ValueError, "at least 12 characters"):
+            auth.set_admin_password(self.db_path, admin["email"], "short")
 
     def test_email_is_normalized_and_duplicate_accounts_are_rejected(self):
         user = auth.create_user(self.db_path, "  Person@Example.COM ", "correct horse battery staple")
@@ -60,7 +72,7 @@ class AuthPersistenceTests(unittest.TestCase):
 
     def test_password_is_argon2id_hashed_and_verified(self):
         auth.create_user(self.db_path, "person@example.com", "correct horse battery staple")
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             stored_hash = conn.execute("SELECT password_hash FROM users").fetchone()[0]
         self.assertNotEqual(stored_hash, "correct horse battery staple")
         self.assertTrue(stored_hash.startswith("$argon2id$"))
@@ -83,7 +95,7 @@ class AuthPersistenceTests(unittest.TestCase):
         user = auth.create_user(self.db_path, "person@example.com", "correct horse battery staple")
         session_token, csrf_token, expires_at = auth.create_session(self.db_path, user["id"])
         self.assertTrue(expires_at)
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             row = conn.execute("SELECT token_hash, csrf_token_hash FROM sessions").fetchone()
         self.assertNotEqual(row[0], session_token)
         self.assertNotEqual(row[1], csrf_token)
@@ -108,7 +120,7 @@ class AuthPersistenceTests(unittest.TestCase):
     def test_disabled_user_cannot_reuse_an_existing_session(self):
         user = auth.create_user(self.db_path, "person@example.com", "correct horse battery staple")
         session_token, _, _ = auth.create_session(self.db_path, user["id"])
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute("UPDATE users SET status='disabled' WHERE id=?", (user["id"],))
         self.assertIsNone(auth.get_session_user(self.db_path, session_token))
 
@@ -117,10 +129,21 @@ class AuthPersistenceTests(unittest.TestCase):
         for _ in range(5):
             self.assertFalse(auth.begin_login_attempt(self.db_path, *identity))
         self.assertTrue(auth.begin_login_attempt(self.db_path, *identity))
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             stored_key = conn.execute("SELECT email_key_hash FROM login_attempts").fetchone()[0]
         self.assertNotEqual(stored_key, identity[0])
         self.assertEqual(len(stored_key), 64)
+
+    def test_user_action_limits_are_persistent_and_reset_each_window(self):
+        user = auth.create_user(self.db_path, "limited@example.com", "valid member password")
+        user_id = user["id"]
+        with patch("v2.auth.time.time", return_value=120):
+            self.assertTrue(auth.consume_user_action(self.db_path, user_id, "profile_import", 2, 60))
+            self.assertTrue(auth.consume_user_action(self.db_path, user_id, "profile_import", 2, 60))
+            self.assertFalse(auth.consume_user_action(self.db_path, user_id, "profile_import", 2, 60))
+            self.assertTrue(auth.consume_user_action(self.db_path, user_id, "taxonomy_suggestion", 2, 60))
+        with patch("v2.auth.time.time", return_value=180):
+            self.assertTrue(auth.consume_user_action(self.db_path, user_id, "profile_import", 2, 60))
 
     def test_account_level_login_limit_cannot_be_bypassed_by_rotating_ips(self):
         email = "target@example.com"
@@ -196,6 +219,12 @@ class AuthApiTests(unittest.TestCase):
     def login(self, email="user@example.com", password="another correct horse battery staple"):
         return self.client.post("/api/auth/login", json={"email": email, "password": password})
 
+    def admin_login(self):
+        return self.client.post(
+            "/api/admin/auth/login",
+            json={"email": "admin@example.com", "password": "correct horse battery staple"},
+        )
+
     def test_login_uses_configured_public_origin_behind_tls_termination(self):
         with patch.dict(os.environ, {"JOB_BEEPER_PUBLIC_ORIGIN": "https://jobs.example"}):
             response = self.client.post(
@@ -204,6 +233,24 @@ class AuthApiTests(unittest.TestCase):
                 headers={"Origin": "https://jobs.example"},
             )
         self.assertEqual(response.status_code, 200)
+
+    def test_security_headers_are_present_on_public_pages_and_api_responses(self):
+        for response in (
+            self.client.get("/admin/login"),
+            self.client.get("/api/auth/google/status"),
+        ):
+            self.assertEqual(response.headers.get("content-security-policy"),
+                             "base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'")
+            self.assertEqual(response.headers.get("x-content-type-options"), "nosniff")
+            self.assertEqual(response.headers.get("x-frame-options"), "DENY")
+
+    def test_radar_database_initialization_creates_profile_taxonomy_schema(self):
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            tables = {
+                row[0]
+                for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+        self.assertIn("profile_role_title_mappings", tables)
 
     def test_login_rejects_cross_origin_browser_submission(self):
         cross_origin = self.client.post(
@@ -290,6 +337,37 @@ class AuthApiTests(unittest.TestCase):
         limited = self.client.post("/api/auth/login", json={"email": "user@example.com", "password": "another correct horse battery staple"})
         self.assertEqual(limited.status_code, 429)
 
+    def test_member_catalog_suggestions_return_retry_after_when_quota_is_exhausted(self):
+        self.assertEqual(self.login().status_code, 200)
+        csrf = self.client.cookies.get("job_beeper_csrf")
+        with patch.object(auth, "consume_user_action", return_value=False) as consume:
+            response = self.client.post(
+                "/api/profile-taxonomy/requests",
+                json={"kind": "role", "label": "Cloud Support Engineer"},
+                headers={"X-CSRF-Token": csrf},
+            )
+        self.assertEqual(response.status_code, 429)
+        retry_after = int(response.headers["retry-after"])
+        self.assertGreaterEqual(retry_after, 1)
+        self.assertLessEqual(retry_after, 3600)
+        self.assertEqual(consume.call_args.args[2:], ("taxonomy_suggestion", 30, 3600))
+
+    def test_member_resume_import_returns_retry_after_when_quota_is_exhausted(self):
+        from v2 import candidate_profile
+
+        candidate_profile.ensure_profile(self.db_path, self.user["id"], required=True)
+        self.assertEqual(self.login().status_code, 200)
+        csrf = self.client.cookies.get("job_beeper_csrf")
+        with patch.object(auth, "consume_user_action", return_value=False) as consume:
+            response = self.client.post(
+                "/api/onboarding/resume",
+                files={"file": ("resume.pdf", b"bounded fixture", "application/pdf")},
+                headers={"X-CSRF-Token": csrf},
+            )
+        self.assertEqual(response.status_code, 429)
+        self.assertIn("retry-after", response.headers)
+        self.assertEqual(consume.call_args.args[2:], ("profile_import", 20, 3600))
+
     def test_successful_login_clears_failed_attempt_counter(self):
         for _ in range(4):
             self.client.post("/api/auth/login", json={"email": "user@example.com", "password": "incorrect password value"})
@@ -316,7 +394,7 @@ class AuthApiTests(unittest.TestCase):
             radar, "RUNTIME_CONFIG_PATH", runtime_config
         ):
             radar.init_db()
-        with sqlite3.connect(uninitialized_db) as conn:
+        with closing(sqlite3.connect(uninitialized_db)) as conn, conn:
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         self.assertTrue({
             "users", "sessions", "login_attempts", "login_account_attempts",
@@ -342,7 +420,7 @@ class AuthApiTests(unittest.TestCase):
         with patch.dict(os.environ, env, clear=False):
             self.assertEqual(
                 self.client.post(
-                    "/api/auth/login",
+                    "/api/admin/auth/login",
                     json={"email": "admin@example.com", "password": "correct horse battery staple"},
                 ).status_code,
                 200,
@@ -391,6 +469,9 @@ class AuthApiTests(unittest.TestCase):
             if route.path in {
                 "/api/auth/login", "/api/auth/google/status",
                 "/api/auth/google/start", "/api/auth/google/callback",
+                "/api/admin/auth/login", "/api/auth/signup",
+                "/api/auth/password-reset/request", "/api/auth/password-reset/confirm",
+                "/api/auth/clerk/config", "/api/posthog/config",
             }:
                 self.assertNotIn(radar.require_admin, dependency_calls, route.path)
             elif route.path == "/api/telegram/webhook":
@@ -403,10 +484,17 @@ class AuthApiTests(unittest.TestCase):
                 self.assertNotIn(radar.require_authenticated, dependency_calls, route.path)
                 self.assertNotIn(radar.require_admin, dependency_calls, route.path)
             elif route.path in {"/api/auth/me", "/api/auth/logout"}:
-                self.assertIn(radar.get_current_user, dependency_calls, route.path)
+                self.assertIn(radar.require_authenticated, dependency_calls, route.path)
             elif route.path in {
-                "/api/preferences", "/api/preferences/resume", "/api/telegram/status", "/api/telegram/link", "/api/notifications/settings", "/api/jobs", "/api/daily-summary", "/api/jobs/{job_id}",
-                "/api/applications", "/api/applications/{application_id}", "/api/applications/import",
+                "/api/preferences", "/api/preferences/resume", "/api/preferences/linkedin",
+                "/api/onboarding", "/api/onboarding/phone-countries", "/api/onboarding/validate-phone",
+                "/api/onboarding/skip", "/api/onboarding/resume", "/api/onboarding/linkedin",
+                "/api/onboarding/complete", "/api/profile-taxonomy/options",
+                "/api/profile-taxonomy/requests", "/api/profile-taxonomy/role-title-phrases",
+                "/api/profile-taxonomy/role-title-suggestions", "/api/notifications/settings",
+                "/api/telegram/status", "/api/telegram/link", "/api/jobs", "/api/daily-summary",
+                "/api/jobs/{job_id}", "/api/applications", "/api/applications/{application_id}",
+                "/api/applications/import", "/api/hiring-posts", "/api/job-locations",
             }:
                 self.assertIn(radar.require_authenticated, dependency_calls, route.path)
             else:
@@ -449,7 +537,7 @@ class AuthApiTests(unittest.TestCase):
             else:
                 self.assertEqual(response.status_code, 403, f"user {method} {path}: {response.status_code}")
 
-    def test_user_preferences_require_authentication_and_role_location_onboarding(self):
+    def test_user_preferences_require_role_and_work_mode_but_not_location_onboarding(self):
         self.assertEqual(self.client.get("/api/preferences").status_code, 401)
         self.assertEqual(self.login().status_code, 200)
         initial = self.client.get("/api/preferences")
@@ -457,18 +545,18 @@ class AuthApiTests(unittest.TestCase):
         self.assertFalse(initial.json()["preferences"]["onboarding_complete"])
         csrf = self.client.cookies.get("job_beeper_csrf")
         missing_role = self.client.put(
-            "/api/preferences", json={"locations": ["Bengaluru"]},
+            "/api/preferences", json={"locations": ["Bengaluru"], "work_modes": ["Hybrid"]},
             headers={"X-CSRF-Token": csrf},
         )
         self.assertEqual(missing_role.status_code, 422)
-        missing_location = self.client.put(
+        missing_work_mode = self.client.put(
             "/api/preferences", json={"target_roles": ["Python Developer"]},
             headers={"X-CSRF-Token": csrf},
         )
-        self.assertEqual(missing_location.status_code, 422)
+        self.assertEqual(missing_work_mode.status_code, 422)
         saved = self.client.put(
             "/api/preferences",
-            json={"target_roles": ["Python Developer"], "locations": ["Bengaluru"]},
+            json={"target_roles": ["Python Developer"], "locations": [], "work_modes": ["Hybrid"]},
             headers={"X-CSRF-Token": csrf},
         )
         self.assertEqual(saved.status_code, 200)
@@ -479,7 +567,7 @@ class AuthApiTests(unittest.TestCase):
             "target_roles": ["Software Engineer"], "locations": ["Gurugram"]
         }):
             self.assertEqual(
-                self.login("admin@example.com", "correct horse battery staple").status_code,
+                self.admin_login().status_code,
                 200,
             )
             csrf = self.client.cookies.get("job_beeper_csrf")
@@ -507,7 +595,7 @@ class AuthApiTests(unittest.TestCase):
             "match_threshold": 68,
             "source_enabled": {"naukri": True},
         }):
-            self.assertEqual(self.login("admin@example.com", "correct horse battery staple").status_code, 200)
+            self.assertEqual(self.admin_login().status_code, 200)
             response = self.client.get("/api/preferences")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["preferences"]["target_roles"], ["Software Engineer"])
@@ -516,7 +604,7 @@ class AuthApiTests(unittest.TestCase):
 
     def test_admin_can_read_legacy_config_after_session_login(self):
         with patch.object(radar, "get_config", return_value={"target_roles": ["software engineer"]}):
-            response = self.client.post("/api/auth/login", json={"email": "admin@example.com", "password": "correct horse battery staple"})
+            response = self.admin_login()
             self.assertEqual(response.status_code, 200)
             config = self.client.get("/api/config")
         self.assertEqual(config.status_code, 200)
@@ -524,7 +612,7 @@ class AuthApiTests(unittest.TestCase):
 
     def test_admin_state_changing_legacy_route_requires_csrf(self):
         with patch.object(radar, "get_config", return_value={"target_roles": []}), patch.object(radar, "save_config", return_value={"target_roles": []}), patch.object(radar, "refresh_job_evaluations"), patch.object(radar, "refresh_notification_decisions"):
-            self.assertEqual(self.client.post("/api/auth/login", json={"email": "admin@example.com", "password": "correct horse battery staple"}).status_code, 200)
+            self.assertEqual(self.admin_login().status_code, 200)
             denied = self.client.put("/api/config", json={}, headers={})
             self.assertEqual(denied.status_code, 403)
             csrf = self.client.cookies.get("job_beeper_csrf")
@@ -561,7 +649,7 @@ class AuthAdminCliTests(unittest.TestCase):
         self.assertIn("already exists", output.getvalue().lower())
         with patch.dict(os.environ, {"JOB_RADAR_DB": str(self.db_path), "JOB_RADAR_CONFIG_PATH": str(self.config_path)}), patch("getpass.getpass", side_effect=["another correct horse battery staple", "another correct horse battery staple"]), redirect_stdout(io.StringIO()):
             self.assertEqual(auth_admin.main(["create-user", "--email", "user@example.com"]), 0)
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             roles = dict(conn.execute("SELECT email, role FROM users"))
             admin_preferences_row = conn.execute(
                 "SELECT preferences_json FROM user_preferences WHERE user_id=(SELECT id FROM users WHERE email='admin@example.com')"

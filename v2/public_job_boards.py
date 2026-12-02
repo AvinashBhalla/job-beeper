@@ -57,7 +57,10 @@ ORACLE_API = "/hcmRestApi/resources/latest/recruitingCEJobRequisition"
 ZOHO_OPENINGS = "/recruit/v2/public/Job_Openings"
 PEOPLESTRONG_API = "/api/cp/rest/altone/cp"
 PEOPLESTRONG_JOB = rf"/job/detail/({TENANT})"
-EIGHTFOLD_TENANTS = {"app.eightfold.ai": "volkscience.com"}
+EIGHTFOLD_TENANTS = {
+    "app.eightfold.ai": "volkscience.com",
+    "paypal.eightfold.ai": "paypal.com",
+}
 EIGHTFOLD_JOB = r"/careers/job/(\d{1,18})(?:-[^/]+)?"
 JIBE_SITES = {
     "www.pepsicojobs.com": ("/main/jobs", "India"),

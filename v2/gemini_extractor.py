@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import sqlite3
+import time
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Callable
@@ -212,35 +213,72 @@ def _call_gemini(
         "company": str(job.get("company") or "")[:200],
         "description": description,
     }
-    response = requests.post(
-        f"{API_ROOT}/{model}:generateContent",
-        headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-        json={
-            "contents": [{
-                "role": "user",
-                "parts": [{
-                    "text": PROMPT_PREFIX + json.dumps(
-                        job_data, ensure_ascii=False
-                    )
+    prompt = PROMPT_PREFIX + json.dumps(job_data, ensure_ascii=False)
+    endpoint = f"{API_ROOT}/{model}:generateContent"
+    trace_id = llm_router.new_ai_trace_id()
+    started = time.monotonic()
+    try:
+        response = requests.post(
+            endpoint,
+            headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+            json={
+                "contents": [{
+                    "role": "user",
+                    "parts": [{"text": prompt}],
                 }],
-            }],
-            "generationConfig": {
-                "responseMimeType": "application/json",
-                "responseSchema": RESPONSE_SCHEMA,
-                "maxOutputTokens": 700,
+                "generationConfig": {
+                    "responseMimeType": "application/json",
+                    "responseSchema": RESPONSE_SCHEMA,
+                    "maxOutputTokens": 700,
+                },
             },
-        },
-        timeout=(5, 20),
-    )
+            timeout=(5, 20),
+        )
+    except requests.Timeout:
+        llm_router.capture_ai_generation(
+            provider="gemini", model=model, trace_id=trace_id,
+            input_messages=[{"role": "user", "content": prompt}],
+            request_url=endpoint, latency_seconds=time.monotonic() - started,
+            error_code="timeout",
+        )
+        raise
+    except requests.RequestException:
+        llm_router.capture_ai_generation(
+            provider="gemini", model=model, trace_id=trace_id,
+            input_messages=[{"role": "user", "content": prompt}],
+            request_url=endpoint, latency_seconds=time.monotonic() - started,
+            error_code="request_failed",
+        )
+        raise
+
+    latency_seconds = time.monotonic() - started
     if response.status_code >= 400:
         # Do not log the request, response body, or key.
+        llm_router.capture_ai_generation(
+            provider="gemini", model=model, trace_id=trace_id,
+            input_messages=[{"role": "user", "content": prompt}],
+            request_url=endpoint, latency_seconds=latency_seconds,
+            http_status=response.status_code, error_code=f"http_{response.status_code}",
+        )
         raise RuntimeError(f"gemini_http_{response.status_code}")
     try:
         data = response.json()
         text = data["candidates"][0]["content"]["parts"][0]["text"]
         parsed = json.loads(text)
     except (ValueError, KeyError, IndexError, TypeError):
+        llm_router.capture_ai_generation(
+            provider="gemini", model=model, trace_id=trace_id,
+            input_messages=[{"role": "user", "content": prompt}],
+            request_url=endpoint, latency_seconds=latency_seconds,
+            http_status=response.status_code, error_code="invalid_model_json",
+        )
         raise ValueError("invalid_model_json") from None
+    llm_router.capture_ai_generation(
+        provider="gemini", model=model, trace_id=trace_id,
+        input_messages=[{"role": "user", "content": prompt}],
+        request_url=endpoint, latency_seconds=latency_seconds,
+        response_data=data, output=text, http_status=response.status_code,
+    )
     return _validate_result(parsed, description)
 
 

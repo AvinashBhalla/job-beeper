@@ -225,7 +225,7 @@ def _queue_new_matches(
         LEFT JOIN google_alerts_gmail_opportunities go
           ON go.user_id=? AND go.canonical_opportunity_id=j.canonical_opportunity_id
         JOIN user_job_evaluations e ON e.job_id=j.id AND e.user_id=?
-        WHERE e.match=1 AND e.score>=? AND e.preference_fingerprint=?
+        WHERE e.match=1 AND e.alertable=1 AND e.score>=? AND e.preference_fingerprint=?
           AND {ALERT_EXPERIENCE_READY_SQL}
           AND COALESCE(j.source_initial_baseline,0)=0
           AND (j.source_owner_user_id IS NULL OR j.source_owner_user_id=?)
@@ -246,7 +246,9 @@ def _queue_new_matches(
     return max(0, int(cursor.rowcount))
 
 
-def _claim_one(db_path: Path) -> dict[str, Any] | None:
+def _claim_one(
+    db_path: Path, excluded_chat_id: str | None = None
+) -> dict[str, Any] | None:
     stamp = _stamp()
     with DB_LOCK, _connect(Path(db_path)) as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -278,9 +280,11 @@ def _claim_one(db_path: Path) -> dict[str, Any] | None:
           JOIN jobs j ON j.id=l.candidate_job_id
           JOIN user_job_evaluations e ON e.user_id=l.user_id AND e.job_id=j.id
           WHERE (l.status='queued' OR (l.status='failed' AND l.next_attempt_at IS NOT NULL AND l.next_attempt_at<=?))
+            AND e.alertable=1
             AND {ALERT_EXPERIENCE_READY_SQL}
             AND COALESCE(j.source_initial_baseline,0)=0
             AND (j.source_owner_user_id IS NULL OR j.source_owner_user_id=l.user_id)
+            AND (? IS NULL OR t.chat_id<>?)
             AND (l.backlog_override=0 OR COALESCE(s.gmail_backfill_paused,0)=0)
             AND (
               (l.backlog_override=0 AND j.discovered_at>=s.enabled_at)
@@ -300,7 +304,7 @@ def _claim_one(db_path: Path) -> dict[str, Any] | None:
               WHERE nl.canonical_opportunity_id=l.canonical_opportunity_id
                 AND COALESCE(nl.baseline_suppressed,0)=1
             )
-          ORDER BY l.created_at,l.id LIMIT 1""", (stamp,)).fetchone()
+ORDER BY l.created_at,l.id LIMIT 1""", (stamp, excluded_chat_id, excluded_chat_id)).fetchone()
         if row is None:
             return None
         conn.execute("UPDATE user_notification_ledger SET status='sending',claimed_at=?,attempt_count=attempt_count+1,updated_at=? WHERE id=?", (stamp, stamp, row["id"]))
@@ -320,7 +324,7 @@ def _still_deliverable(
     with _connect(Path(db_path)) as conn:
         row = conn.execute(f"""SELECT l.user_id,l.canonical_opportunity_id,
           l.backlog_override,s.gmail_backfill_paused,s.enabled_at,t.chat_id,j.discovered_at,
-          j.source_owner_user_id,e.preference_fingerprint,e.match,e.score,p.preferences_json,
+          j.source_owner_user_id,e.preference_fingerprint,e.match,e.score,e.alertable,p.preferences_json,
           {ALERT_EXPERIENCE_COLUMNS}
           FROM user_notification_ledger l
           JOIN user_notification_settings s ON s.user_id=l.user_id AND s.enabled=1
@@ -360,6 +364,7 @@ def _still_deliverable(
             not row["enabled_at"] or row["discovered_at"] < row["enabled_at"]
         ))
         or not bool(row["match"])
+        or not bool(row["alertable"])
     ):
         return False
     try:
@@ -390,7 +395,12 @@ def _still_deliverable(
     return row["discovered_at"] >= fresh_after
 
 
-def dispatch(db_path: Path, limit: int = 20, matcher_rules_version: int = 3) -> int:
+def dispatch(
+    db_path: Path,
+    limit: int = 20,
+    matcher_rules_version: int = 3,
+    excluded_chat_id: str | None = None,
+) -> int:
     from v2.telegram import format_notification
 
     token = os.getenv("JOB_RADAR_TELEGRAM_BOT_TOKEN", "")
@@ -407,6 +417,21 @@ def dispatch(db_path: Path, limit: int = 20, matcher_rules_version: int = 3) -> 
         ).fetchall()
         if not active:
             return 0
+        if excluded_chat_id:
+            # When the legacy admin delivery is active, it owns this recipient.
+            # A second per-user send to the same Telegram chat duplicates every
+            # eligible job even though each ledger is internally idempotent.
+            conn.execute(
+                """UPDATE user_notification_ledger
+                   SET status='cancelled',claimed_at=NULL,updated_at=?,
+                       last_error='duplicate_global_recipient'
+                   WHERE status IN ('queued','failed')
+                     AND user_id IN (SELECT user_id FROM user_notification_settings
+                                     WHERE enabled=1 AND enabled_at IS NOT NULL)
+                     AND user_id IN (SELECT user_id FROM user_telegram_chats
+                                     WHERE chat_type='private' AND chat_id=?)""",
+                (_stamp(), str(excluded_chat_id)),
+            )
         for setting in active:
             _queue_new_matches(
                 conn, int(setting["user_id"]), setting["enabled_at"],
@@ -415,7 +440,7 @@ def dispatch(db_path: Path, limit: int = 20, matcher_rules_version: int = 3) -> 
 
     sent = 0
     for _ in range(batch_limit):
-        item = _claim_one(db_path)
+        item = _claim_one(db_path, excluded_chat_id)
         if item is None:
             break
         if not _still_deliverable(db_path, item, matcher_rules_version):

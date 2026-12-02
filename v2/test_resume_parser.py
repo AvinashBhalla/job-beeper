@@ -10,8 +10,9 @@ from docx import Document
 
 from v2.resume_parser import (
     MAX_DOCX_ENTRIES, MAX_DOCX_UNCOMPRESSED_BYTES, MAX_EXTRACTED_CHARS,
-    MAX_PDF_PAGES, MAX_RESUME_BYTES, ResumeParseError, parse_resume,
+    MAX_PDF_PAGES, MAX_RESUME_BYTES, ResumeParseError, _extract_positions, parse_resume,
 )
+from datetime import date
 
 
 def make_docx(text: str) -> bytes:
@@ -49,11 +50,13 @@ class ResumeParserTests(unittest.TestCase):
         )
         result = parse_resume("candidate.docx", content)
         suggestions = result["suggestions"]
-        self.assertIn("Python Developer", suggestions["target_roles"])
+        self.assertIn("Engineering", suggestions["target_roles"])
+        self.assertIn("Backend", suggestions["target_roles"])
         self.assertIn("Python", suggestions["skills"])
-        self.assertIn("Bengaluru", suggestions["locations"])
-        self.assertEqual(suggestions["candidate_experience_years"], 4.0)
-        self.assertTrue(suggestions["remote_only"])
+        self.assertEqual(suggestions["locations"], [])
+        self.assertIsNone(suggestions["candidate_experience_years"])
+        self.assertFalse(suggestions["remote_only"])
+        self.assertEqual(suggestions["work_modes"], [])
         self.assertTrue(result["requires_confirmation"])
 
     def test_pdf_extracts_text(self):
@@ -65,8 +68,8 @@ class ResumeParserTests(unittest.TestCase):
             pages = [Page()]
         with patch("v2.resume_parser.PdfReader", return_value=Reader()):
             result = parse_resume("candidate.pdf", make_pdf("ignored"))
-        self.assertIn("QA Engineer", result["suggestions"]["target_roles"])
-        self.assertIn("Pune", result["suggestions"]["locations"])
+        self.assertIn("QA & Testing", result["suggestions"]["target_roles"])
+        self.assertEqual(result["suggestions"]["locations"], [])
 
     def test_injection_like_text_is_not_executed_or_mapped_as_preferences(self):
         content = make_docx(
@@ -74,7 +77,7 @@ class ResumeParserTests(unittest.TestCase):
             "Python Developer. Bengaluru."
         )
         result = parse_resume("candidate.docx", content)
-        self.assertEqual(result["suggestions"]["target_roles"], ["Python Developer"])
+        self.assertEqual(result["suggestions"]["target_roles"], ["Engineering"])
         self.assertNotIn("admin", str(result["suggestions"]).lower())
 
     def test_missing_fields_are_reported_not_invented(self):
@@ -108,9 +111,68 @@ class ResumeParserTests(unittest.TestCase):
         stream = io.BytesIO()
         document.save(stream)
         suggestions = parse_resume("candidate.docx", stream.getvalue())["suggestions"]
-        self.assertIn("QA Engineer", suggestions["target_roles"])
-        self.assertIn("Chennai", suggestions["locations"])
+        self.assertIn("QA & Testing", suggestions["target_roles"])
+        self.assertEqual(suggestions["locations"], [])
         self.assertIn("Playwright", suggestions["skills"])
+
+    def test_extracts_experience_roles_locations_and_deduplicated_timeline(self):
+        text = """Experience
+Undergraduate Research Assistant June 2020 - Present
+Texas A&M University College Station, TX
+Information T echnology Support Specialist Sep. 2018 - Present
+Southwestern University Georgetown, TX
+Artificial Intelligence Research Assistant May 2019 - July 2019
+Southwestern University Georgetown, TX
+Projects
+Software Engineer 2010 - 2012
+"""
+        positions, years = _extract_positions(text, today=date(2026, 11, 1))
+        self.assertEqual(len(positions), 3)
+        self.assertEqual(positions[1]["title"], "Information Technology Support Specialist")
+        self.assertEqual(positions[0]["location"], "College Station, TX")
+        self.assertEqual(positions[1]["company"], "Southwestern University")
+        self.assertEqual(years, 8.2)
+
+    def test_extracts_taxonomy_role_category_without_returning_history_or_locations(self):
+        content = make_docx(
+            "Experience\nResearch Assistant May 2020 - Present\n"
+            "Texas A&M University College Station, TX\nProjects"
+        )
+        suggestions = parse_resume("candidate.docx", content)["suggestions"]
+        self.assertIn("Research", suggestions["target_roles"])
+        self.assertEqual(suggestions["locations"], [])
+        self.assertIsNone(suggestions["candidate_experience_years"])
+        self.assertEqual(suggestions["profile_details"], {})
+
+    def test_parsed_name_uses_readable_case_and_phone_is_preserved_for_review(self):
+        result = parse_resume(
+            "candidate.docx",
+            make_docx("AVINASH BHALLA\n+1 202-555-0100\nBackend Engineer."),
+        )
+        self.assertEqual(result["suggestions"]["name"], "Avinash Bhalla")
+        self.assertEqual(result["suggestions"]["phone"], "+1 202-555-0100")
+
+    def test_parses_international_mobile_with_indian_country_code_and_spaced_digits(self):
+        result = parse_resume(
+            "candidate.docx",
+            make_docx("AVINASH BHALLA\nGurugram, Haryana | +91 79882 64729 | avinash@example.com"),
+        )
+        self.assertEqual(result["suggestions"]["phone"], "+91 79882 64729")
+
+    def test_custom_role_suggestions_must_match_an_existing_taxonomy_label(self):
+        content = make_docx("Experience\nClimate Tech Analyst 2021 - 2023\nProjects")
+        result = parse_resume("candidate.docx", content, extra_roles=("Climate Tech", "Not Mentioned"))
+        self.assertIn("Climate Tech", result["suggestions"]["target_roles"])
+        self.assertNotIn("Climate Tech Analyst", result["suggestions"]["target_roles"])
+        self.assertNotIn("Not Mentioned", result["suggestions"]["target_roles"])
+
+    def test_dated_job_titles_take_precedence_over_role_terms_elsewhere(self):
+        content = make_docx(
+            "Experience\nBackend Engineer Jan 2021 - Present\n"
+            "Supported marketing, design, research, and security projects.\nProjects"
+        )
+        suggestions = parse_resume("candidate.docx", content)["suggestions"]
+        self.assertEqual(suggestions["target_roles"], ["Backend", "Engineering"])
 
     def test_pdf_page_limit_is_enforced_before_text_extraction(self):
         class Reader:

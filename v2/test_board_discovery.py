@@ -2,6 +2,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -44,6 +45,45 @@ class ATSBoardPatternTests(unittest.TestCase):
         ):
             with self.subTest(url=url):
                 self.assertIsNone(board_discovery.detect_ats_board(url))
+
+    def test_job_links_resolve_to_stable_employer_board_urls(self):
+        examples = {
+            "https://nvidia.wd5.myworkdayjobs.com/en-US/NVIDIAExternalCareerSite/job/Engineer/R123?source=share":
+                ("workday", "nvidia:NVIDIAExternalCareerSite", "https://nvidia.wd5.myworkdayjobs.com/NVIDIAExternalCareerSite"),
+            "https://nvidia.wd5.myworkdayjobs.com/en-us/NVIDIAExternalCareerSite/job/Engineer/R123":
+                ("workday", "nvidia:NVIDIAExternalCareerSite", "https://nvidia.wd5.myworkdayjobs.com/NVIDIAExternalCareerSite"),
+            "https://job-boards.greenhouse.io/stripe/jobs/12345?gh_src=share":
+                ("greenhouse", "stripe", "https://job-boards.greenhouse.io/stripe"),
+            "https://jobs.ashbyhq.com/posthog/12345?ref=share":
+                ("ashby", "posthog", "https://jobs.ashbyhq.com/posthog"),
+            "https://jobs.eu.lever.co/palantir/12345?lever-source=share":
+                ("lever", "palantir", "https://jobs.eu.lever.co/palantir"),
+            "https://jobs.smartrecruiters.com/BoschGroup/12345-engineer":
+                ("smartrecruiters", "BoschGroup", "https://jobs.smartrecruiters.com/BoschGroup"),
+            "https://apply.workable.com/huggingface/j/ABC123/#details":
+                ("workable", "huggingface", "https://apply.workable.com/huggingface"),
+            "https://arvind.darwinbox.in/ms/candidatev2/main/careers/jobDetails/12345":
+                ("darwinbox", "main", "https://arvind.darwinbox.in/ms/candidatev2/main/careers"),
+        }
+        for url, expected in examples.items():
+            with self.subTest(url=url):
+                board = board_discovery.detect_ats_board(url)
+                self.assertIsNotNone(board)
+                self.assertEqual((board["provider"], board["board_key"], board["board_url"]), expected)
+
+    def test_paypal_eightfold_job_link_keeps_tenant_check_and_canonical_root(self):
+        url = "https://paypal.eightfold.ai/careers/job/274923420765?domain=paypal.com&utm_source=share#details"
+        board = board_discovery.detect_ats_board(url)
+        self.assertEqual((board["provider"], board["board_key"], board["board_url"]), (
+            "eightfold", "paypal.eightfold.ai", "https://paypal.eightfold.ai/careers/search",
+        ))
+        for invalid in (
+            url.replace("domain=paypal.com", "domain=another.example"),
+            url.replace("paypal.eightfold.ai", "paypal.eightfold.ai.evil.example"),
+            url.replace("https://", "http://"),
+        ):
+            with self.subTest(url=invalid):
+                self.assertIsNone(board_discovery.detect_ats_board(invalid))
 
     def test_keka_portal_resolver_rejects_unsafe_and_ambiguous_paths(self):
         for url in (
@@ -130,7 +170,7 @@ class BoardDiscoveryApiTests(unittest.TestCase):
             radar.init_db()
         auth.create_user(self.db_path, "discovery-admin@example.com", "a sufficiently strong test password", role="admin")
         self.client = TestClient(radar.app, base_url="https://testserver")
-        login = self.client.post("/api/auth/login", json={
+        login = self.client.post("/api/admin/auth/login", json={
             "email": "discovery-admin@example.com",
             "password": "a sufficiently strong test password",
         })
@@ -142,6 +182,46 @@ class BoardDiscoveryApiTests(unittest.TestCase):
         self.config_patch.stop()
         self.db_patch.stop()
         self.temp_dir.cleanup()
+
+    def test_pasted_employer_url_is_trimmed_verified_and_activated_once(self):
+        url = "https://paypal.eightfold.ai/careers/job/274923420765?utm_source=test#details"
+        with patch.object(radar.board_discovery, "_public_https_url", side_effect=lambda value: value), patch.object(
+            radar.board_discovery, "probe_public_board", return_value={
+                "provider": "eightfold", "verified": True, "http_status": 200,
+                "jobs_observed": 2, "verification_method": "public_board_endpoint_probe",
+            },
+        ), patch.object(radar, "refresh_job_evaluations"), patch.object(
+            radar, "refresh_notification_decisions"
+        ), patch.object(radar, "refresh_configured_user_evaluations"):
+            first = self.client.post("/api/discovery/boards/add-url", json={"url": url},
+                                     headers={"X-CSRF-Token": self.csrf})
+            self.assertEqual(first.status_code, 200, first.text)
+            second = self.client.post("/api/discovery/boards/add-url", json={"url": url},
+                                      headers={"X-CSRF-Token": self.csrf})
+        self.assertEqual(second.status_code, 200, second.text)
+        self.assertEqual(first.json()["board_id"], second.json()["board_id"])
+        self.assertEqual(first.json()["board_url"], "https://paypal.eightfold.ai/careers/search")
+        self.assertEqual(first.json()["review_status"], "active")
+        self.assertEqual(len(radar.get_config()["eightfold_boards"]), 1)
+        self.assertEqual(len(self.client.get("/api/discovery/boards").json()["boards"]), 1)
+
+    def test_pasted_eightfold_url_preserves_tenant_validation(self):
+        endpoint = "/api/discovery/boards/add-url"
+        valid = "https://paypal.eightfold.ai/careers?domain=paypal.com&utm_source=share"
+        invalid = "https://paypal.eightfold.ai/careers?domain=another.example"
+        with patch.object(radar.board_discovery, "_public_https_url", side_effect=lambda value: value), patch.object(
+            radar.board_discovery, "probe_public_board", return_value={
+                "provider": "eightfold", "verified": True, "http_status": 200,
+                "jobs_observed": 2, "verification_method": "public_board_endpoint_probe",
+            },
+        ), patch.object(radar, "refresh_job_evaluations"), patch.object(
+            radar, "refresh_notification_decisions"
+        ), patch.object(radar, "refresh_configured_user_evaluations"):
+            accepted = self.client.post(endpoint, json={"url": valid}, headers={"X-CSRF-Token": self.csrf})
+            rejected = self.client.post(endpoint, json={"url": invalid}, headers={"X-CSRF-Token": self.csrf})
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+        self.assertEqual(rejected.status_code, 422, rejected.text)
+        self.assertEqual(len(radar.get_config()["eightfold_boards"]), 1)
 
     def test_board_scheduler_status_is_admin_only_and_reports_persisted_due_times(self):
         config = radar.get_config()
@@ -165,6 +245,33 @@ class BoardDiscoveryApiTests(unittest.TestCase):
             self.assertIn(denied.status_code, {401, 403})
         finally:
             anonymous.close()
+
+    def test_scheduler_settings_preserve_board_pause_across_platform_toggle(self):
+        config = radar.get_config()
+        config["source_enabled"]["greenhouse"] = True
+        config["greenhouse_boards"] = [{"token": "alpha", "company": "Alpha"}]
+        radar.save_config(config)
+        endpoint = "/api/discovery/scheduler/settings"
+        headers = {"X-CSRF-Token": self.csrf}
+
+        def change(**settings):
+            response = self.client.patch(
+                endpoint, json={"source": "greenhouse", **settings}, headers=headers,
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            return next(board for board in response.json()["configured_boards"] if board["board_key"] == "alpha")
+
+        board = change(board_key="alpha", enabled=False, poll_seconds=300)
+        self.assertFalse(board["enabled"])
+        self.assertEqual(board["poll_override_seconds"], 300)
+        self.assertFalse(change(enabled=False)["is_active"])
+        self.assertFalse(change(enabled=True)["is_active"])
+        board = change(board_key="alpha", enabled=True, poll_seconds=None)
+        self.assertTrue(board["is_active"])
+        self.assertIsNone(board["poll_override_seconds"])
+        self.assertEqual(self.client.patch(
+            endpoint, json={"source": "greenhouse", "enabled": False},
+        ).status_code, 403)
 
     def test_admin_can_scan_and_review_discovered_board_without_enabling_source(self):
         fake_result = {
@@ -229,7 +336,7 @@ class BoardDiscoveryApiTests(unittest.TestCase):
 
     def _insert_verified_greenhouse_board(self, company="Acme", token="acme", domain="acme.example"):
         timestamp = radar.iso(radar.now())
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute("""INSERT INTO employer_companies
                 (company_name,domain,website_url,careers_url,discovery_status,created_at,updated_at)
                 VALUES(?,?,?,?,?,?,?)""",
@@ -258,7 +365,7 @@ class BoardDiscoveryApiTests(unittest.TestCase):
         config = radar.get_config()
         self.assertTrue(config["source_enabled"]["greenhouse"])
         self.assertIn({"token": "acme", "company": "Acme", "registry_id": board_id}, config["greenhouse_boards"])
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             row = conn.execute("SELECT review_status,baseline_pending FROM ats_board_registry WHERE id=?", (board_id,)).fetchone()
         self.assertEqual(row, ("active", 1))
         schedule = self.client.get("/api/discovery/scheduler/status").json()
@@ -288,7 +395,7 @@ class BoardDiscoveryApiTests(unittest.TestCase):
     def test_verified_keka_board_activation_maps_registry_to_public_careers_url(self):
         timestamp = radar.iso(radar.now())
         careers_url = "https://bridgestone1.keka.com/careers"
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute("""INSERT INTO employer_companies
                 (company_name,domain,website_url,careers_url,discovery_status,created_at,updated_at)
                 VALUES(?,?,?,?,?,?,?)""",
@@ -334,7 +441,7 @@ class BoardDiscoveryApiTests(unittest.TestCase):
         self.assertTrue(response.json()["source_enabled"])
         config = radar.get_config()
         self.assertEqual([item["registry_id"] for item in config["greenhouse_boards"]], [second_id])
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             first = conn.execute("SELECT review_status,baseline_pending FROM ats_board_registry WHERE id=?", (first_id,)).fetchone()
             second = conn.execute("SELECT review_status,baseline_pending FROM ats_board_registry WHERE id=?", (second_id,)).fetchone()
         self.assertEqual(first, ("verified", 0))
@@ -374,7 +481,7 @@ class BoardDiscoveryApiTests(unittest.TestCase):
 
     def test_unverified_board_cannot_be_activated(self):
         board_id = self._insert_verified_greenhouse_board()
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute("UPDATE ats_board_registry SET review_status='discovered' WHERE id=?", (board_id,))
         response = self.client.post(
             f"/api/discovery/boards/{board_id}/activate",
@@ -386,7 +493,7 @@ class BoardDiscoveryApiTests(unittest.TestCase):
     def test_new_board_baseline_suppresses_only_jobs_attached_to_that_registry_row(self):
         board_id = self._insert_verified_greenhouse_board()
         timestamp = radar.iso(radar.now())
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute("UPDATE ats_board_registry SET review_status='active',baseline_pending=1 WHERE id=?", (board_id,))
             conn.execute("""INSERT INTO canonical_opportunities
                 (company_norm,title_norm,location_norm,representative_job_id,first_seen_at,last_seen_at)
@@ -402,7 +509,7 @@ class BoardDiscoveryApiTests(unittest.TestCase):
             conn.commit()
         suppressed = radar.suppress_activated_board_inventory("greenhouse")
         self.assertEqual(suppressed, 1)
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             job = conn.execute("SELECT source_initial_baseline FROM jobs WHERE source_job_id='gh-acme-1'").fetchone()
             ledger = conn.execute("SELECT status,baseline_suppressed,candidate_job_id FROM notification_ledger WHERE canonical_opportunity_id=?", (canonical_id,)).fetchone()
             baseline_pending = conn.execute("SELECT baseline_pending FROM ats_board_registry WHERE id=?", (board_id,)).fetchone()[0]
@@ -413,7 +520,7 @@ class BoardDiscoveryApiTests(unittest.TestCase):
     def test_new_board_baseline_suppresses_pending_ledger_without_candidate(self):
         board_id = self._insert_verified_greenhouse_board()
         timestamp = radar.iso(radar.now())
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute("UPDATE ats_board_registry SET review_status='active',baseline_pending=1 WHERE id=?", (board_id,))
             conn.execute("""INSERT INTO canonical_opportunities
                 (company_norm,title_norm,location_norm,representative_job_id,first_seen_at,last_seen_at)
@@ -435,7 +542,7 @@ class BoardDiscoveryApiTests(unittest.TestCase):
 
         self.assertEqual(radar.suppress_activated_board_inventory("greenhouse"), 1)
         radar.refresh_notification_decisions({**radar.get_config(), "notifications_enabled": True})
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             ledger = conn.execute(
                 "SELECT status,baseline_suppressed,candidate_job_id FROM notification_ledger WHERE canonical_opportunity_id=?",
                 (canonical_id,),
@@ -446,7 +553,7 @@ class BoardDiscoveryApiTests(unittest.TestCase):
         board_id = self._insert_verified_greenhouse_board()
         earlier = radar.iso(radar.now() - radar.dt.timedelta(hours=1))
         current = radar.iso(radar.now())
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute("UPDATE ats_board_registry SET review_status='active',baseline_pending=1 WHERE id=?", (board_id,))
             conn.execute("""INSERT INTO canonical_opportunities
                 (company_norm,title_norm,location_norm,representative_job_id,first_seen_at,last_seen_at)
@@ -465,7 +572,7 @@ class BoardDiscoveryApiTests(unittest.TestCase):
                 VALUES(?,'pending',NULL,?,?)""", (canonical_id,earlier,current))
             conn.commit()
         self.assertEqual(radar.suppress_activated_board_inventory("greenhouse"), 1)
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             ledger = conn.execute(
                 "SELECT status,baseline_suppressed,candidate_job_id FROM notification_ledger WHERE canonical_opportunity_id=?",
                 (canonical_id,),
@@ -578,7 +685,7 @@ class PublicATSCollectorTests(unittest.TestCase):
             db_path = Path(temp_dir) / "jobs.sqlite3"
             fetched_at = radar.iso(radar.now())
             import json as json_lib
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 conn.execute("""CREATE TABLE jobs (
                     source TEXT NOT NULL,
                     source_job_id TEXT NOT NULL,
@@ -644,7 +751,7 @@ class PublicATSCollectorTests(unittest.TestCase):
             db_path = Path(temp_dir) / "jobs.sqlite3"
             expired_at = radar.iso(radar.now() - radar.dt.timedelta(days=8))
             import json as json_lib
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 conn.execute("""CREATE TABLE jobs (
                     source TEXT NOT NULL,
                     source_job_id TEXT NOT NULL,
@@ -714,7 +821,7 @@ class PublicATSCollectorTests(unittest.TestCase):
             db_path = Path(temp_dir) / "jobs.sqlite3"
             fetched_at = radar.iso(radar.now())
             import json as json_lib
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 conn.execute("""CREATE TABLE jobs (
                     source TEXT NOT NULL,
                     source_job_id TEXT NOT NULL,

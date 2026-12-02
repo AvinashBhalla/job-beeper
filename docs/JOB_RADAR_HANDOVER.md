@@ -1,3 +1,10 @@
+## 2026-11-28 — local dev 8001 LinkedIn detail and description display
+
+- The active local dev instance is `http://127.0.0.1:8001`, running the `codex/job-feed-filters` working tree. The screenshot at port 8002 shows a separate instance and was not updated by this change.
+- LinkedIn detail hydration is now limited to one candidate per scan and is skipped while the shared LinkedIn cooldown is active. Listings carry an explicit `rate_limited` detail status and retry countdown instead of being mislabeled `unavailable`; a 429 does not create a false detail-fetch timestamp.
+- The member inspector labels pending LinkedIn content as a description status and does not present card text as the full JD. Existing HTML description bodies are converted through a safe tag allowlist to Markdown, including when older records have an incorrect format flag.
+- Dev validation: local 8001 returned `/health` HTTP 200 after the reload; the served page references the new versioned JS asset; Python and JavaScript syntax checks passed. No LinkedIn fetch was performed, so a live JD remains subject to the provider cooldown. No production deployment or database migration occurred.
+
 ## CURRENT SOURCE OF TRUTH — 20 November 2026, P0 production acceptance
 
 **Latest direct production audit:** [Production acceptance report](PRODUCTION_ACCEPTANCE_2026-11-20.md). Release dda6d57 is confirmed running; 10 active schedules are linked 10/10; SQLite quick_check=ok; duplicate source IDs=0; local daily backup checksums 11/11 pass. Known degradation: Workday 24/24 HTTP 429 with 63 consecutive host failures and 60-minute cooldown; LinkedIn 6/17 HTTP 429; Keka 1 HTTP 429 and 2 failed pages; Naukri 287/287 expected stale-feed failures while publisher remains intentionally paused. Member site/API origin is not yet proven to use this VM's database; per-user notification settings/ledger currently have zero rows. Do not claim full member E2E acceptance until the sanitized member API-origin capture is reviewed.
