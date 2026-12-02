@@ -19,6 +19,12 @@ preferences, and profile remain authoritative. New Clerk users are created as
 members and enter the existing profile onboarding flow. Clerk metadata never
 grants administrator access.
 
+On the development dashboard, Clerk sign-in appears in the authentication card
+at `/dashboard/` after the development publishable key and exact browser origin
+are configured. The Clerk component handles its own password recovery; the
+separate local password-reset form is for local-password accounts and requires
+the SMTP configuration documented in `PASSWORD_RESET_SETUP.md`.
+
 Clerk is the only sign-in interface. Local password and Google authentication
 handlers remain on the server for existing signed sessions, but are not shown
 as sign-in choices. Configure the Clerk development key in the development

@@ -145,6 +145,16 @@ def init_auth_schema(db_path: Path) -> None:
             CREATE INDEX IF NOT EXISTS idx_google_oauth_identities_user
                 ON google_oauth_identities(user_id);
 
+            CREATE TABLE IF NOT EXISTS clerk_identities (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                subject TEXT NOT NULL UNIQUE,
+                email_at_link TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_clerk_identities_user
+                ON clerk_identities(user_id);
+
             CREATE TABLE IF NOT EXISTS google_oauth_states (
                 state_hash TEXT PRIMARY KEY,
                 nonce TEXT NOT NULL,
@@ -303,6 +313,103 @@ def create_or_link_google_user(db_path: Path, email: str, subject: str) -> dict[
             return _safe_user(row)
     except sqlite3.IntegrityError as exc:
         raise ValueError("This Google identity is already linked to another account.") from exc
+
+
+def get_clerk_user(
+    db_path: Path,
+    *,
+    subject: str,
+    email: str,
+    email_verified: bool,
+) -> dict[str, Any] | None:
+    """Return an active local account already linked to a verified Clerk identity."""
+    normalized_email = _normalize_email(email)
+    if not email_verified:
+        raise ValueError("A verified Clerk email is required.")
+    if not isinstance(subject, str) or not subject.strip() or len(subject) > 255:
+        raise ValueError("Clerk identity is invalid.")
+
+    with DB_LOCK, _connect(Path(db_path)) as conn:
+        row = conn.execute(
+            """SELECT u.id,u.email,u.role,u.status,ci.email_at_link
+               FROM clerk_identities ci JOIN users u ON u.id=ci.user_id
+               WHERE ci.subject=?""",
+            (subject.strip(),),
+        ).fetchone()
+    if row is None or str(row["email_at_link"]).strip().lower() != normalized_email:
+        return None
+    if row["status"] != "active":
+        raise ValueError("This account is disabled.")
+    return _safe_user(row)
+
+
+def resolve_clerk_user(
+    db_path: Path,
+    *,
+    subject: str,
+    email: str,
+    email_verified: bool,
+) -> tuple[dict[str, Any], bool]:
+    """Link a verified Clerk identity or create a member account, never an admin."""
+    normalized_email = _normalize_email(email)
+    if not email_verified:
+        raise ValueError("A verified Clerk email is required.")
+    normalized_subject = subject.strip() if isinstance(subject, str) else ""
+    if not normalized_subject or len(normalized_subject) > 255:
+        raise ValueError("Clerk identity is invalid.")
+
+    timestamp = _utc_iso()
+    try:
+        with DB_LOCK, _connect(Path(db_path)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            identity = conn.execute(
+                "SELECT user_id FROM clerk_identities WHERE subject=?",
+                (normalized_subject,),
+            ).fetchone()
+            if identity:
+                row = conn.execute(
+                    "SELECT id,email,role,status FROM users WHERE id=?",
+                    (int(identity["user_id"]),),
+                ).fetchone()
+                if row is None or row["status"] != "active":
+                    raise ValueError("This Clerk identity is not linked to an active account.")
+                conn.execute(
+                    "UPDATE clerk_identities SET email_at_link=? WHERE subject=?",
+                    (normalized_email, normalized_subject),
+                )
+                return _safe_user(row), False
+
+            existing = conn.execute(
+                "SELECT id,email,role,status FROM users WHERE email_normalized=?",
+                (normalized_email,),
+            ).fetchone()
+            if existing and existing["status"] != "active":
+                raise ValueError("This account is disabled.")
+            created = existing is None
+            if existing:
+                user_id = int(existing["id"])
+                row = existing
+            else:
+                password_hash = _PASSWORD_HASHER.hash(secrets.token_urlsafe(48))
+                cursor = conn.execute(
+                    """INSERT INTO users
+                       (email,email_normalized,password_hash,role,status,created_at,updated_at)
+                       VALUES (?,?,?,'user','active',?,?)""",
+                    (normalized_email, normalized_email, password_hash, timestamp, timestamp),
+                )
+                user_id = int(cursor.lastrowid)
+                row = conn.execute(
+                    "SELECT id,email,role,status FROM users WHERE id=?", (user_id,)
+                ).fetchone()
+
+            conn.execute(
+                """INSERT INTO clerk_identities(user_id,subject,email_at_link,created_at)
+                   VALUES (?,?,?,?)""",
+                (user_id, normalized_subject, normalized_email, timestamp),
+            )
+            return _safe_user(row), created
+    except sqlite3.IntegrityError as exc:
+        raise ValueError("This Clerk identity is already linked to another account.") from exc
 
 
 def verify_user(db_path: Path, email: str, password: str) -> dict[str, Any] | None:
