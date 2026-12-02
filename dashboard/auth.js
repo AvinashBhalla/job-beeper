@@ -1,4 +1,4 @@
-/* Same-origin cookie-session client for the Job Beeper dashboard. */
+/* Same-origin Clerk and cookie-session client for the dashboard. */
 (function (root, factory) {
   const api = factory();
   if (typeof module === 'object' && module.exports) module.exports = api;
@@ -123,6 +123,15 @@
         if (response.status === 401) {
           if (typeof onLogin === 'function') onLogin();
           return { access: 'login' };
+        }
+        if (response.status === 403) {
+          const denied = await response.clone().json().catch(() => ({}));
+          if (denied?.detail?.code === 'admin_login_required') {
+            if (locationRef && locationRef.pathname !== '/admin/login') {
+              locationRef.assign('/admin/login');
+            }
+            return { access: 'admin-login' };
+          }
         }
         if (!response.ok) throw new Error(`Session verification failed (${response.status}).`);
         const payload = await response.json();

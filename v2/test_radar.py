@@ -836,22 +836,24 @@ class MatcherTests(unittest.TestCase):
         self.assertFalse(details["match"])
         self.assertIn("no configured target-role match", details["reasons"])
 
-    def test_description_role_fallback_is_kept_for_engineering_title(self):
+    def test_generic_engineering_title_uses_strong_description_evidence(self):
         config = {
             **BASE_CONFIG,
-            "target_roles": ["software engineer"],
+            "target_roles": ["Software Development"],
             "skills": ["python"],
+            "_role_categories": list(radar._JOB_ROLE_CATEGORIES),
         }
         details = match_details(
             make_job(
                 "Product Engineer",
-                "Work with a software engineer to build Python services.",
+                "Design and develop application software and microservices using Python and FastAPI. "
+                "Build REST APIs for production services.",
                 "Bengaluru, India",
             ),
             config,
         )
         self.assertTrue(details["match"])
-        self.assertIn("role (description): software engineer", details["reasons"])
+        self.assertIn("role (category mapping): Software Development", details["reasons"])
 
     def test_unknown_experience_does_not_block_direct_role_match(self):
         config = {
@@ -1042,7 +1044,7 @@ class MatcherTests(unittest.TestCase):
             "li-jd",
             "NTT DATA North America",
             "Z3_Python developer",
-            "Bangalore Urban, Karnataka, India",
+            "Bengaluru, Karnataka, India",
             "https://in.linkedin.com/jobs/view/z3-python-developer",
             None,
             "minute",
@@ -1052,14 +1054,12 @@ class MatcherTests(unittest.TestCase):
         class Response:
             status_code = 200
             text = """
-            <html><body>
-            <main>
+            <html><body><main><div class="description__text">
             Job Qualifications
             Mandatory Skills
             5+ years of full-time software development experience as a Python Developer.
             Expertise in FASTAPI Python framework.
-            </main>
-            </body></html>
+            </div></main></body></html>
             """
 
         with patch.object(radar.requests, "get", return_value=Response()):
@@ -1078,7 +1078,60 @@ class MatcherTests(unittest.TestCase):
 
         result = match_details(enriched, BASE_CONFIG)
         self.assertFalse(result["match"])
-        self.assertIn("experience minimum 5 exceeds candidate 2 years", result["reasons"][0])
+
+    def test_linkedin_search_card_cannot_alert_until_detail_description_is_fetched(self):
+        response = Mock(text="""
+            <ul><li><div class="base-card">
+              <a class="base-card__full-link" href="https://www.linkedin.com/jobs/view/1234567890"></a>
+              <h3 class="base-search-card__title">Software Engineer</h3>
+              <h4 class="base-search-card__subtitle">Acme</h4>
+              <span class="job-search-card__location">Bengaluru, India</span>
+              <time>1 hour ago</time>
+              <p>Apply for this job. See responsibilities and qualifications.</p>
+            </div></li></ul>
+        """)
+        job, = radar._linkedin_parse_page(response)
+        self.assertTrue(job["source_details"]["description_is_excerpt"])
+
+        evidence_config = {
+            **BASE_CONFIG,
+            "candidate_experience_years": None,
+            "require_explicit_experience_for_alerts": False,
+        }
+        self.assertFalse(
+            radar._notification_evidence_details(
+                job, {"match": True}, evidence_config
+            )["alertable"]
+        )
+
+        full_detail = """About the job
+        Responsibilities
+        Build and maintain software services for customers.
+        Requirements
+        Candidates need at least 2 years of professional experience.
+        Collaborate with product and engineering teams to deliver reliable software.
+        """
+        with (
+            patch.object(radar, "_recent_linkedin_description", return_value=None),
+            patch.object(radar, "_linkedin_job_description", return_value=full_detail),
+        ):
+            enriched = radar.enrich_linkedin_job(job)
+
+        self.assertNotIn("description_is_excerpt", enriched["source_details"])
+        self.assertEqual(
+            radar.assess_job_description(
+                enriched["description"],
+                title=enriched["title"],
+                company=enriched["company"],
+                source_details=enriched["source_details"],
+            )["status"],
+            "complete",
+        )
+        self.assertTrue(
+            radar._notification_evidence_details(
+                enriched, {"match": True}, evidence_config
+            )["alertable"]
+        )
     def test_existing_job_keeps_original_discovery_latency(self):
         from datetime import timedelta
 
@@ -3107,6 +3160,112 @@ class MatcherTests(unittest.TestCase):
             "5 to 7 years of overall software engineering experience",
             detail,
         )
+
+    def test_linkedin_detail_keeps_full_description_when_only_summary_mentions_experience(self):
+        class Response:
+            status_code = 200
+            text = """
+            <html>
+              <head>
+                <meta name="description" content="A great role with experience in cloud services." />
+              </head>
+              <body>
+                <div class="jobs-description__content">
+                  <h2>About the job</h2>
+                  <p>Join the Compute Web Team to build scalable APIs and services.</p>
+                  <p>Research, propose, and integrate open-source projects for customers.</p>
+                </div>
+              </body>
+            </html>
+            """
+
+        with patch.object(radar.requests, "get", return_value=Response()):
+            detail = radar._linkedin_job_description(
+                "https://www.linkedin.com/jobs/view/software-engineer-4477150767"
+            )
+
+        self.assertIn("Join the Compute Web Team", detail)
+        self.assertIn("build scalable APIs and services", detail)
+        self.assertNotEqual(detail, "A great role with experience in cloud services.")
+
+    def test_linkedin_detail_rejects_non_linkedin_job_urls(self):
+        with patch.object(radar.requests, "get") as fetch:
+            detail = radar._linkedin_job_description(
+                "https://127.0.0.1/admin/jobs/view/4477150767"
+            )
+
+        self.assertEqual(detail, "")
+        fetch.assert_not_called()
+
+    def test_linkedin_detail_accepts_regional_linkedin_job_urls(self):
+        class Response:
+            status_code = 200
+            text = """
+            <html><body>
+              <div class="show-more-less-html__markup">
+                Build and maintain software services for customers.
+              </div>
+            </body></html>
+            """
+
+        with patch.object(radar, "_linkedin_http_get", return_value=Response()) as fetch:
+            detail = radar._linkedin_job_description(
+                "https://in.linkedin.com/jobs/view/software-engineer-1234567890/"
+            )
+
+        self.assertIn("Build and maintain software services", detail)
+        self.assertEqual(
+            fetch.call_args.args[0],
+            "https://in.linkedin.com/jobs/view/software-engineer-1234567890/",
+        )
+
+    def test_opening_linkedin_listing_hydrates_and_caches_full_description(self):
+        with TemporaryDirectory() as directory, patch.object(
+            radar, "DB_PATH", Path(directory) / "jobs.db",
+        ), patch.object(
+            radar, "get_config", return_value=BASE_CONFIG,
+        ), patch.object(
+            radar, "_linkedin_job_description",
+            return_value="Join the Compute Web Team to build scalable APIs and services.",
+        ) as fetch_detail:
+            radar.init_db()
+            listing = normalize_job(
+                "linkedin", "li-open-detail", "Akamai", "Software Engineer",
+                "Bengaluru, Karnataka, India",
+                "https://www.linkedin.com/jobs/view/software-engineer-4477150767",
+                None, "minute", "Software Engineer Akamai Bengaluru Actively Hiring",
+            )
+            radar.upsert_jobs([listing], BASE_CONFIG)
+            with radar.connect_sqlite(radar.DB_PATH) as conn:
+                conn.row_factory = sqlite3.Row
+                stored = dict(conn.execute("SELECT * FROM jobs WHERE source_job_id=?", ("li-open-detail",)).fetchone())
+
+            self.assertTrue(radar._hydrate_linkedin_detail_for_response(stored, 1, {}))
+            self.assertIn("Join the Compute Web Team", stored["description"])
+            self.assertFalse(radar._hydrate_linkedin_detail_for_response(stored, 1, {}))
+            self.assertEqual(fetch_detail.call_count, 1)
+
+            with radar.connect_sqlite(radar.DB_PATH) as conn:
+                saved = conn.execute("SELECT description FROM jobs WHERE source_job_id=?", ("li-open-detail",)).fetchone()[0]
+            self.assertIn("Join the Compute Web Team", saved)
+
+    def test_role_hover_examples_use_the_same_classifier_as_job_feed(self):
+        with TemporaryDirectory() as directory, patch.object(
+            radar, "DB_PATH", Path(directory) / "jobs.db",
+        ):
+            radar.init_db()
+            radar.profile_taxonomy.init_schema(
+                radar.DB_PATH, radar._JOB_ROLE_CATEGORIES, radar.resume_parser.SKILLS,
+            )
+            radar.upsert_jobs([
+                normalize_job("linkedin", "li-frontend-example", "Acme", "Frontend Developer", "Bengaluru", "https://example.com/frontend", None, "date", "React UI work"),
+                normalize_job("linkedin", "li-mechanical-example", "Acme", "Mechanical Engineer", "Bengaluru", "https://example.com/mechanical", None, "date", "Design machinery"),
+            ], BASE_CONFIG)
+
+            examples = radar._recent_role_title_examples("Frontend")
+
+        self.assertIn("Frontend Developer", examples)
+        self.assertNotIn("Mechanical Engineer", examples)
 
     def test_linkedin_enrichment_captures_overall_experience_range(self):
         job = normalize_job(

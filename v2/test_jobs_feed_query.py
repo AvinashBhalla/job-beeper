@@ -21,6 +21,9 @@ class JobsFeedQueryTests(TestCase):
         database.start()
         self.addCleanup(database.stop)
         radar.init_db()
+        profile_taxonomy.init_schema(
+            db_path, radar._JOB_ROLE_CATEGORIES, radar.resume_parser.SKILLS,
+        )
         self.member = auth.create_user(db_path, "member@example.com", "member-password-long")
         recent = radar.iso(radar.now() - timedelta(hours=1))
         old = radar.iso(radar.now() - timedelta(days=4))

@@ -335,7 +335,11 @@
             <small class="jb-onboarding__field-error" data-field-error="resume_reviewed" role="alert" hidden></small>
           </section>
           <footer class="jb-onboarding__footer">
-            <span class="jb-onboarding__spacer"></span>
+            <div class="jb-onboarding__footer-nav" data-footer-nav hidden>
+              <button class="jb-onboarding__button" data-action="back" type="button">Previous</button>
+              <button class="jb-onboarding__cancel" data-action="cancel" type="button">Cancel setup</button>
+              <button class="jb-onboarding__button jb-onboarding__button--primary" data-action="next" type="button">Continue</button>
+            </div>
             <button class="jb-onboarding__button jb-onboarding__button--primary" data-action="submit" type="submit" hidden>Save profile and continue</button>
           </footer>
         </form>
@@ -917,12 +921,11 @@
         if (index === step) item.setAttribute('aria-current', 'step'); else item.removeAttribute('aria-current');
         item.classList.toggle('is-complete', index < step);
       });
-      const backButton = root.querySelector('[data-action="back"]');
-      const nextButton = root.querySelector('[data-action="next"]');
-      const submitButton = root.querySelector('[data-action="submit"]');
-      if (backButton) backButton.hidden = step === 0;
-      if (nextButton) nextButton.hidden = step === 2;
-      if (submitButton) submitButton.hidden = step !== 2;
+      root.querySelectorAll('[data-action="back"]').forEach((button) => { button.hidden = step === 0; });
+      root.querySelectorAll('[data-action="next"]').forEach((button) => { button.hidden = step === 2; });
+      root.querySelectorAll('[data-action="submit"]').forEach((button) => { button.hidden = step !== 2; });
+      const footerNav = root.querySelector('[data-footer-nav]');
+      if (footerNav) footerNav.hidden = step !== 1;
       showMessage('');
       if (step === 2) updateReview();
       if (focusHeading) root.querySelector(`[data-panel="${step}"] h2`).focus?.();
@@ -1106,13 +1109,13 @@
       if (action === 'linkedin-help') { openLinkedInGuide(event.target.closest('button')); return; }
       if (action === 'back') goTo(Math.max(0, state.step - 1));
       if (action === 'cancel') {
-        const cancelButton = root.querySelector('[data-action="cancel"]');
-        cancelButton.disabled = true;
+        const cancelButtons = [...root.querySelectorAll('[data-action="cancel"]')];
+        cancelButtons.forEach((button) => { button.disabled = true; });
         try {
           if (typeof onCancel !== 'function') throw new Error('Sign-in could not be opened. Please try again.');
           await onCancel();
         } catch (error) {
-          cancelButton.disabled = false;
+          cancelButtons.forEach((button) => { button.disabled = false; });
           showMessage(error?.message || 'Could not cancel setup. Please try again.');
         }
         return;
@@ -1266,14 +1269,17 @@
     const closePickersOnOutsidePointer = (event) => {
       Object.entries(pickers).forEach(([key, picker]) => {
         const field = root.querySelector(`[data-list="${key}"]`);
-        if (field?.contains(event.target)) return;
         if (picker.opened) {
+          const activePickerControls = field?.querySelectorAll(
+            '.jb-onboarding__picker-search, [data-picker-options], [data-picker-context], [data-request-panel]'
+          ) || [];
+          if ([...activePickerControls].some((control) => control.contains(event.target))) return;
           picker.opened = false;
           picker.controller?.abort();
           updatePicker(key);
         }
         const requestPanel = field?.querySelector('[data-request-panel]');
-        if (requestPanel) requestPanel.hidden = true;
+        if (requestPanel && !field?.contains(event.target)) requestPanel.hidden = true;
       });
     };
     document.addEventListener('pointerdown', closePickersOnOutsidePointer, true);

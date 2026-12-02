@@ -72,6 +72,7 @@
   const tagInputs = {};
   const dropdowns = {};
   const activeDropdownInstances = [];
+  const linkedinDetailRequests = new Set();
   let jobsFeedRequest;
   let nextJobsPage;
   let jobsSearchTimer;
@@ -1011,13 +1012,110 @@
     if (!container || !input) return null;
 
     let tags = [...initialTags];
+    let roleTitleAnchor = null;
+    let roleTitleActive = '';
+    let suppressRoleTitleFocus = false;
+    const roleTitleCache = new Map();
+    const roleTitlePopover = roleTitleHelp ? document.createElement('section') : null;
+    if (roleTitlePopover) {
+      roleTitlePopover.className = 'role-title-popover';
+      roleTitlePopover.setAttribute('role', 'dialog');
+      roleTitlePopover.setAttribute('aria-label', 'Job title phrases for this category');
+      roleTitlePopover.hidden = true;
+      roleTitlePopover.style.width = 'min(360px, calc(100vw - 24px))';
+      container.appendChild(roleTitlePopover);
+    }
+
+    function closeRoleTitlePopover() {
+      if (!roleTitlePopover) return;
+      roleTitleAnchor?.setAttribute('aria-expanded', 'false');
+      roleTitlePopover.hidden = true;
+      roleTitleAnchor = null;
+      roleTitleActive = '';
+    }
+
+    function positionRoleTitlePopover(anchor) {
+      if (!roleTitlePopover || !anchor) return;
+      const anchorRect = anchor.getBoundingClientRect();
+      const containerRect = container.getBoundingClientRect();
+      const panelRect = roleTitlePopover.getBoundingClientRect();
+      const width = Math.min(panelRect.width || 360, 360, window.innerWidth - 24);
+      const left = Math.max(0, Math.min(
+        anchorRect.left - containerRect.left,
+        window.innerWidth - width - 12 - containerRect.left,
+      ));
+      let top = anchorRect.bottom - containerRect.top + 6;
+      if (anchorRect.bottom + panelRect.height > window.innerHeight - 12) {
+        top = anchorRect.top - containerRect.top - panelRect.height - 6;
+      }
+      roleTitlePopover.style.left = `${left}px`;
+      roleTitlePopover.style.top = `${Math.max(0, top)}px`;
+      roleTitlePopover.style.width = `${width}px`;
+    }
+
+    function renderRoleTitlePhrases(data, loading = false, error = '') {
+      if (!roleTitlePopover) return;
+      const titles = Array.isArray(data?.titles) ? data.titles : [];
+      const examples = Array.isArray(data?.automatic_examples) ? data.automatic_examples : [];
+      const suggestions = Array.isArray(data?.your_suggestions) ? data.your_suggestions : [];
+      const titleRows = titles.map(title => `<li>${esc(title)}<small>Shared title phrase</small></li>`).join('');
+      const exampleRows = examples.map(title => `<li>${esc(title)}<small>Recent job classified here automatically</small></li>`).join('');
+      const suggestionRows = suggestions.map(item => {
+        const stateText = item.status === 'pending' ? 'Active for you · awaiting admin review'
+          : item.status === 'rejected' ? 'Active for you · not added globally'
+            : 'Active for you · approved globally';
+        return `<li>${esc(item.title)}<small>${stateText}</small></li>`;
+      }).join('');
+      const status = loading ? '<p class="role-title-status" role="status">Loading title phrases…</p>'
+        : error ? `<p class="role-title-status" role="status">${esc(error)}</p>`
+          : (!titleRows && !exampleRows ? '<p class="role-title-status">No mapped or recent title examples yet. Automatic category matching still applies.</p>' : '');
+      roleTitlePopover.innerHTML = `
+        <header><strong>${esc(roleTitleActive)}</strong><button type="button" data-role-title-close aria-label="Close title phrases">&times;</button></header>
+        <p class="role-title-intro">Shared title phrases and recent jobs classified in this category</p>
+        ${status}
+        <ul class="role-title-list">${titleRows}${exampleRows}${suggestionRows}</ul>
+        <form class="role-title-suggest-form">
+          <label for="roleTitleSuggestInput">Missing a matching title?</label>
+          <div><input id="roleTitleSuggestInput" class="number-field-input" type="text" maxlength="120" placeholder="e.g. Platform Engineer" required><button class="btn-pill btn-pill-primary" type="submit">Add title</button></div>
+          <small>Your title applies to your matches right away. Admin review is only needed to share it with everyone.</small>
+        </form>`;
+      if (!roleTitlePopover.hidden && roleTitleAnchor) positionRoleTitlePopover(roleTitleAnchor);
+    }
+
+    async function showRoleTitlePopover(anchor) {
+      if (!roleTitlePopover || !anchor) return;
+      const category = anchor.dataset.roleTitle || '';
+      if (!category) return;
+      if (roleTitleAnchor && roleTitleAnchor !== anchor) roleTitleAnchor.setAttribute('aria-expanded', 'false');
+      roleTitleAnchor = anchor;
+      roleTitleActive = category;
+      anchor.setAttribute('aria-expanded', 'true');
+      roleTitlePopover.hidden = false;
+      const cached = roleTitleCache.get(category);
+      renderRoleTitlePhrases(cached || {}, !cached);
+      positionRoleTitlePopover(anchor);
+      if (cached) return;
+      try {
+        const params = new URLSearchParams({ category });
+        const response = await authClient.request(`/profile-taxonomy/role-title-phrases?${params}`, { cache: 'no-store' });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.detail || 'Title phrases could not be loaded.');
+        roleTitleCache.set(category, data);
+        if (roleTitleActive === category && roleTitleAnchor === anchor) renderRoleTitlePhrases(data);
+      } catch (error) {
+        if (roleTitleActive === category && roleTitleAnchor === anchor) renderRoleTitlePhrases(null, false, error.message || 'Title phrases could not be loaded.');
+      }
+    }
 
     function renderTags() {
+      closeRoleTitlePopover();
       container.querySelectorAll('.tag-chip-item').forEach(el => el.remove());
       tags.forEach((tag, idx) => {
         const chip = document.createElement('span');
-        chip.className = 'tag-chip-item';
-        chip.innerHTML = `${esc(tag)} <span class="tag-chip-remove" data-index="${idx}" aria-label="Remove ${esc(tag)}">&times;</span>`;
+        chip.className = `tag-chip-item${roleTitleHelp ? ' role-title-chip' : ''}`;
+        chip.innerHTML = roleTitleHelp
+          ? `<button type="button" class="role-title-trigger" data-role-title="${esc(tag)}" aria-haspopup="dialog" aria-expanded="false">${esc(tag)}</button><button type="button" class="tag-chip-remove" data-index="${idx}" aria-label="Remove ${esc(tag)}">&times;</button>`
+          : `${esc(tag)} <button type="button" class="tag-chip-remove" data-index="${idx}" aria-label="Remove ${esc(tag)}">&times;</button>`;
         container.insertBefore(chip, input);
       });
       container.dispatchEvent(new CustomEvent('tag-input-change', { bubbles: true, detail: { tags: [...tags] } }));
@@ -1027,8 +1125,9 @@
       return [...container.querySelectorAll('.tag-chip-item')]
         .map(chip => {
           const label = chip.cloneNode(true);
-          label.querySelectorAll('.tag-chip-remove').forEach(remove => remove.remove());
-          return label.textContent.trim();
+          const roleLabel = label.querySelector('.role-title-trigger')?.textContent || '';
+          label.querySelectorAll('.tag-chip-remove, .role-title-trigger').forEach(remove => remove.remove());
+          return roleLabel.trim() || label.textContent.trim();
         })
         .filter(Boolean);
     }
@@ -1068,6 +1167,15 @@
     });
 
     container.addEventListener('click', e => {
+      const roleTrigger = e.target.closest('.role-title-trigger');
+      if (roleTrigger) {
+        e.preventDefault();
+        e.stopPropagation();
+        void showRoleTitlePopover(roleTrigger);
+        return;
+      }
+      if (roleTitlePopover?.contains(e.target)) return;
+      if (roleTitlePopover && e.target.closest('.tag-text-input') === input) closeRoleTitlePopover();
       const removeBtn = e.target.closest('.tag-chip-remove');
       if (removeBtn) {
         e.stopPropagation();
@@ -1076,6 +1184,65 @@
         input.focus();
       }
     });
+
+    if (roleTitlePopover) {
+      container.addEventListener('pointerover', event => {
+        const trigger = event.target.closest('.role-title-trigger');
+        if (event.pointerType === 'touch' || !trigger || trigger.contains(event.relatedTarget)) return;
+        void showRoleTitlePopover(trigger);
+      });
+      container.addEventListener('focusin', event => {
+        const trigger = event.target.closest('.role-title-trigger');
+        if (trigger && !suppressRoleTitleFocus) void showRoleTitlePopover(trigger);
+      });
+      container.addEventListener('pointerleave', closeRoleTitlePopover);
+      document.addEventListener('pointerdown', event => {
+        if (!container.contains(event.target)) closeRoleTitlePopover();
+      });
+      document.addEventListener('keydown', event => {
+        if (event.key === 'Escape' && !roleTitlePopover.hidden) {
+          const anchor = roleTitleAnchor;
+          closeRoleTitlePopover();
+          if (anchor) {
+            suppressRoleTitleFocus = true;
+            anchor.focus();
+            setTimeout(() => { suppressRoleTitleFocus = false; }, 0);
+          }
+        }
+      });
+      window.addEventListener('resize', closeRoleTitlePopover);
+      window.addEventListener('scroll', closeRoleTitlePopover, true);
+      roleTitlePopover.addEventListener('click', event => {
+        if (event.target.closest('[data-role-title-close]')) closeRoleTitlePopover();
+      });
+      roleTitlePopover.addEventListener('submit', async event => {
+        if (!event.target.matches('.role-title-suggest-form')) return;
+        event.preventDefault();
+        const form = event.target;
+        const field = form.querySelector('input');
+        const button = form.querySelector('button[type="submit"]');
+        const title = field?.value.trim() || '';
+        if (!title) { field?.focus(); return; }
+        if (button) button.disabled = true;
+        try {
+          const response = await authClient.request('/profile-taxonomy/role-title-suggestions', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ category: roleTitleActive, title }),
+          });
+          const data = await response.json().catch(() => ({}));
+          if (!response.ok) throw new Error(data.detail || 'Title suggestion could not be saved.');
+          roleTitleCache.delete(roleTitleActive);
+          showToast(data.suggestion?.already_global
+            ? 'That title is already shared for this category.'
+            : 'Title added to your matching and sent to admin for review.', data.suggestion?.already_global ? 'info' : 'success');
+          if (roleTitleAnchor) await showRoleTitlePopover(roleTitleAnchor);
+        } catch (error) {
+          renderRoleTitlePhrases(roleTitleCache.get(roleTitleActive) || {}, false, error.message || 'Title suggestion could not be saved.');
+        } finally {
+          if (button?.isConnected) button.disabled = false;
+        }
+      });
+    }
 
     renderTags();
 
@@ -2015,6 +2182,7 @@
     renderSourceDetails(job);
 
     const descEl = $('inspDescription');
+    const descTitleEl = $('inspDescriptionTitle');
     if (descEl) {
       const sourceDescription = job.description || 'The source did not expose a full description in this scan. Use the Apply Direct link to view the complete posting.';
       const description = getDisplayJobDescription(job, sourceDescription);
@@ -2024,6 +2192,50 @@
         descEl.innerHTML = renderMarkdownDescription(description);
       } else {
         descEl.replaceChildren(renderPlainJobDescription(description));
+      }
+
+      const jobId = String(job.id);
+      if (job.source === 'linkedin' && !/\bJD:\s*\S/i.test(job.description || '')) {
+        descEl.setAttribute('aria-busy', 'true');
+        if (!linkedinDetailRequests.has(jobId)) {
+          linkedinDetailRequests.add(jobId);
+          void (async () => {
+            try {
+              const response = await authClient.request(`/jobs/${encodeURIComponent(jobId)}`, { cache: 'no-store' });
+              if (!response.ok) throw new Error('LinkedIn details could not be loaded.');
+              const detailedJob = normalizeJob(await response.json());
+              if (!detailedJob || !/\bJD:\s*\S/i.test(detailedJob.description || '')) {
+                if (detailedJob?.source_details?.linkedin_detail_fetch_status === 'rate_limited') {
+                  const seconds = Number(detailedJob.source_details.linkedin_detail_retry_after_seconds);
+                  const retryMessage = Number.isFinite(seconds) && seconds > 0
+                    ? `Try again in about ${Math.ceil(seconds / 60)} minutes, or open Apply Direct.`
+                    : 'Try again later, or open Apply Direct.';
+                  if (state.selectedJobId === jobId && descEl.isConnected) {
+                    descEl.removeAttribute('aria-busy');
+                    if (descTitleEl) descTitleEl.textContent = 'LinkedIn Description Status';
+                    descEl.textContent = `LinkedIn is temporarily limiting access to the full job description. The data received so far does not include the full JD. ${retryMessage} Open Apply Direct to read the original posting.`;
+                  }
+                  return;
+                }
+                throw new Error('LinkedIn did not return the full job description.');
+              }
+
+              const index = state.jobs.findIndex(item => item.id === jobId);
+              if (index >= 0) state.jobs[index] = detailedJob;
+              if (state.selectedJobId === jobId) showJobInspector(detailedJob, false);
+            } catch (_error) {
+              if (state.selectedJobId === jobId && descEl.isConnected) {
+                descEl.removeAttribute('aria-busy');
+                if (descTitleEl) descTitleEl.textContent = 'LinkedIn Description Status';
+                descEl.textContent = 'The full LinkedIn description could not be loaded. Open Apply Direct to read the original posting.';
+              }
+            } finally {
+              linkedinDetailRequests.delete(jobId);
+            }
+          })();
+        }
+      } else {
+        descEl.removeAttribute('aria-busy');
       }
     }
 
@@ -5264,7 +5476,8 @@
       signedOut = true;
       if (window.Clerk?.session) await window.Clerk.signOut();
       // Reload clears in-memory job data and stops all dashboard polling timers.
-      window.location.reload();
+      if (adminAuthOnly) window.location.replace('/admin/login');
+      else window.location.reload();
     } catch (_error) {
       showToast('Authentication service unavailable. Please try again.', 'error');
     } finally {

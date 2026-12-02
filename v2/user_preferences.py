@@ -421,5 +421,19 @@ def preferences_fingerprint(preferences: dict[str, Any], matcher_rules_version: 
         "preferences": {key: preferences.get(key, PREFERENCE_DEFAULTS[key]) for key in sorted(_ALLOWED_FIELDS)},
         "matcher_rules_version": int(matcher_rules_version),
     }
+    # Runtime role-title aliases are loaded from the taxonomy tables and are
+    # intentionally not persisted as editable user preferences. They still
+    # affect the user's match results, so include them in that user's cache key.
+    matching_context = {
+        key: preferences[key]
+        for key in (
+            "_role_categories",
+            "_role_title_mappings",
+            "_personal_role_title_aliases",
+        )
+        if key in preferences
+    }
+    if matching_context:
+        payload["role_matching_context"] = matching_context
     serialized = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(serialized).hexdigest()

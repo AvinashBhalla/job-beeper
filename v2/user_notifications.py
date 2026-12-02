@@ -225,7 +225,7 @@ def _queue_new_matches(
         LEFT JOIN google_alerts_gmail_opportunities go
           ON go.user_id=? AND go.canonical_opportunity_id=j.canonical_opportunity_id
         JOIN user_job_evaluations e ON e.job_id=j.id AND e.user_id=?
-        WHERE e.match=1 AND e.score>=? AND e.preference_fingerprint=?
+        WHERE e.match=1 AND e.alertable=1 AND e.score>=? AND e.preference_fingerprint=?
           AND {ALERT_EXPERIENCE_READY_SQL}
           AND COALESCE(j.source_initial_baseline,0)=0
           AND (j.source_owner_user_id IS NULL OR j.source_owner_user_id=?)
@@ -281,6 +281,7 @@ def _claim_one(
           JOIN jobs j ON j.id=l.candidate_job_id
           JOIN user_job_evaluations e ON e.user_id=l.user_id AND e.job_id=j.id
           WHERE (l.status='queued' OR (l.status='failed' AND l.next_attempt_at IS NOT NULL AND l.next_attempt_at<=?))
+            AND e.alertable=1
             AND {ALERT_EXPERIENCE_READY_SQL}
             AND COALESCE(j.source_initial_baseline,0)=0
             AND (j.source_owner_user_id IS NULL OR j.source_owner_user_id=l.user_id)
@@ -324,7 +325,7 @@ def _still_deliverable(
     with _connect(Path(db_path)) as conn:
         row = conn.execute(f"""SELECT l.user_id,l.canonical_opportunity_id,
           l.backlog_override,s.gmail_backfill_paused,s.enabled_at,t.chat_id,j.discovered_at,
-          j.source_owner_user_id,e.preference_fingerprint,e.match,e.score,p.preferences_json,
+          j.source_owner_user_id,e.preference_fingerprint,e.match,e.score,e.alertable,p.preferences_json,
           {ALERT_EXPERIENCE_COLUMNS}
           FROM user_notification_ledger l
           JOIN user_notification_settings s ON s.user_id=l.user_id AND s.enabled=1
@@ -364,6 +365,7 @@ def _still_deliverable(
             not row["enabled_at"] or row["discovered_at"] < row["enabled_at"]
         ))
         or not bool(row["match"])
+        or not bool(row["alertable"])
     ):
         return False
     try:

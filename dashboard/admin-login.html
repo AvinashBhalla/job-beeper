@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Administrator sign in — Break-up</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/dashboard/styles.css?v=admin_local_auth_v1">
+</head>
+<body>
+  <main class="auth-gate" aria-label="Administrator sign in">
+    <section class="auth-card admin-login-card">
+      <p class="admin-login-brand">BREAK-UP <span>ADMIN</span></p>
+      <h1>Administrator sign in</h1>
+      <p class="auth-description">Use your administrator account to manage job categories and system settings.</p>
+      <form id="adminLoginForm" class="auth-form">
+        <label for="adminEmail">Email address</label>
+        <input id="adminEmail" name="email" type="email" autocomplete="username" maxlength="254" required autofocus>
+        <label for="adminPassword">Password</label>
+        <input id="adminPassword" name="password" type="password" autocomplete="current-password" minlength="1" maxlength="1024" required>
+        <button class="btn-pill btn-pill-primary" id="adminLoginButton" type="submit">Sign in</button>
+        <p class="auth-status" id="adminLoginStatus" role="status" aria-live="polite"></p>
+      </form>
+      <a class="admin-member-link" href="/">Back to member sign in</a>
+    </section>
+  </main>
+  <script src="/dashboard/admin-login.js?v=admin_local_auth_v1"></script>
+</body>
+</html>

@@ -32,6 +32,13 @@
 
 ---
 
+## 2026-11-28 — local dev 8001 LinkedIn detail handling
+
+- Port 8001 is the current local dev checkout (`codex/job-feed-filters`); port 8002 is a separate instance and was not changed.
+- LinkedIn JD requests are capped at one candidate per scan and suppressed during a known 429 cooldown. The detail state now distinguishes `rate_limited` from a failed/unavailable request and includes a retry countdown. Do not attempt to bypass the provider cooldown.
+- The dashboard no longer labels a LinkedIn listing preview as the full job description. Legacy HTML descriptions are formatted as safe Markdown using text extraction and an allowlist; raw source markup is not injected into the page.
+- The local 8001 server reloaded and returned HTTP 200; JS/Python syntax checks passed. No live LinkedIn detail request or production deployment occurred. Confirm a subsequent new listing after the cooldown to assess source-returned JD quality.
+
 # Job Radar V2 — Knowledge Transfer
 
 ## 2026-12-01 — Public job feeds and portal access research

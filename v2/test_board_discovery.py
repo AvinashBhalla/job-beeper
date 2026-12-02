@@ -2,6 +2,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -169,7 +170,7 @@ class BoardDiscoveryApiTests(unittest.TestCase):
             radar.init_db()
         auth.create_user(self.db_path, "discovery-admin@example.com", "a sufficiently strong test password", role="admin")
         self.client = TestClient(radar.app, base_url="https://testserver")
-        login = self.client.post("/api/auth/login", json={
+        login = self.client.post("/api/admin/auth/login", json={
             "email": "discovery-admin@example.com",
             "password": "a sufficiently strong test password",
         })
@@ -335,7 +336,7 @@ class BoardDiscoveryApiTests(unittest.TestCase):
 
     def _insert_verified_greenhouse_board(self, company="Acme", token="acme", domain="acme.example"):
         timestamp = radar.iso(radar.now())
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute("""INSERT INTO employer_companies
                 (company_name,domain,website_url,careers_url,discovery_status,created_at,updated_at)
                 VALUES(?,?,?,?,?,?,?)""",
@@ -364,7 +365,7 @@ class BoardDiscoveryApiTests(unittest.TestCase):
         config = radar.get_config()
         self.assertTrue(config["source_enabled"]["greenhouse"])
         self.assertIn({"token": "acme", "company": "Acme", "registry_id": board_id}, config["greenhouse_boards"])
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             row = conn.execute("SELECT review_status,baseline_pending FROM ats_board_registry WHERE id=?", (board_id,)).fetchone()
         self.assertEqual(row, ("active", 1))
         schedule = self.client.get("/api/discovery/scheduler/status").json()
@@ -394,7 +395,7 @@ class BoardDiscoveryApiTests(unittest.TestCase):
     def test_verified_keka_board_activation_maps_registry_to_public_careers_url(self):
         timestamp = radar.iso(radar.now())
         careers_url = "https://bridgestone1.keka.com/careers"
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute("""INSERT INTO employer_companies
                 (company_name,domain,website_url,careers_url,discovery_status,created_at,updated_at)
                 VALUES(?,?,?,?,?,?,?)""",
@@ -440,7 +441,7 @@ class BoardDiscoveryApiTests(unittest.TestCase):
         self.assertTrue(response.json()["source_enabled"])
         config = radar.get_config()
         self.assertEqual([item["registry_id"] for item in config["greenhouse_boards"]], [second_id])
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             first = conn.execute("SELECT review_status,baseline_pending FROM ats_board_registry WHERE id=?", (first_id,)).fetchone()
             second = conn.execute("SELECT review_status,baseline_pending FROM ats_board_registry WHERE id=?", (second_id,)).fetchone()
         self.assertEqual(first, ("verified", 0))
@@ -480,7 +481,7 @@ class BoardDiscoveryApiTests(unittest.TestCase):
 
     def test_unverified_board_cannot_be_activated(self):
         board_id = self._insert_verified_greenhouse_board()
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute("UPDATE ats_board_registry SET review_status='discovered' WHERE id=?", (board_id,))
         response = self.client.post(
             f"/api/discovery/boards/{board_id}/activate",
@@ -492,7 +493,7 @@ class BoardDiscoveryApiTests(unittest.TestCase):
     def test_new_board_baseline_suppresses_only_jobs_attached_to_that_registry_row(self):
         board_id = self._insert_verified_greenhouse_board()
         timestamp = radar.iso(radar.now())
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute("UPDATE ats_board_registry SET review_status='active',baseline_pending=1 WHERE id=?", (board_id,))
             conn.execute("""INSERT INTO canonical_opportunities
                 (company_norm,title_norm,location_norm,representative_job_id,first_seen_at,last_seen_at)
@@ -508,7 +509,7 @@ class BoardDiscoveryApiTests(unittest.TestCase):
             conn.commit()
         suppressed = radar.suppress_activated_board_inventory("greenhouse")
         self.assertEqual(suppressed, 1)
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             job = conn.execute("SELECT source_initial_baseline FROM jobs WHERE source_job_id='gh-acme-1'").fetchone()
             ledger = conn.execute("SELECT status,baseline_suppressed,candidate_job_id FROM notification_ledger WHERE canonical_opportunity_id=?", (canonical_id,)).fetchone()
             baseline_pending = conn.execute("SELECT baseline_pending FROM ats_board_registry WHERE id=?", (board_id,)).fetchone()[0]
@@ -519,7 +520,7 @@ class BoardDiscoveryApiTests(unittest.TestCase):
     def test_new_board_baseline_suppresses_pending_ledger_without_candidate(self):
         board_id = self._insert_verified_greenhouse_board()
         timestamp = radar.iso(radar.now())
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute("UPDATE ats_board_registry SET review_status='active',baseline_pending=1 WHERE id=?", (board_id,))
             conn.execute("""INSERT INTO canonical_opportunities
                 (company_norm,title_norm,location_norm,representative_job_id,first_seen_at,last_seen_at)
@@ -541,7 +542,7 @@ class BoardDiscoveryApiTests(unittest.TestCase):
 
         self.assertEqual(radar.suppress_activated_board_inventory("greenhouse"), 1)
         radar.refresh_notification_decisions({**radar.get_config(), "notifications_enabled": True})
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             ledger = conn.execute(
                 "SELECT status,baseline_suppressed,candidate_job_id FROM notification_ledger WHERE canonical_opportunity_id=?",
                 (canonical_id,),
@@ -552,7 +553,7 @@ class BoardDiscoveryApiTests(unittest.TestCase):
         board_id = self._insert_verified_greenhouse_board()
         earlier = radar.iso(radar.now() - radar.dt.timedelta(hours=1))
         current = radar.iso(radar.now())
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute("UPDATE ats_board_registry SET review_status='active',baseline_pending=1 WHERE id=?", (board_id,))
             conn.execute("""INSERT INTO canonical_opportunities
                 (company_norm,title_norm,location_norm,representative_job_id,first_seen_at,last_seen_at)
@@ -571,7 +572,7 @@ class BoardDiscoveryApiTests(unittest.TestCase):
                 VALUES(?,'pending',NULL,?,?)""", (canonical_id,earlier,current))
             conn.commit()
         self.assertEqual(radar.suppress_activated_board_inventory("greenhouse"), 1)
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             ledger = conn.execute(
                 "SELECT status,baseline_suppressed,candidate_job_id FROM notification_ledger WHERE canonical_opportunity_id=?",
                 (canonical_id,),
@@ -684,7 +685,7 @@ class PublicATSCollectorTests(unittest.TestCase):
             db_path = Path(temp_dir) / "jobs.sqlite3"
             fetched_at = radar.iso(radar.now())
             import json as json_lib
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 conn.execute("""CREATE TABLE jobs (
                     source TEXT NOT NULL,
                     source_job_id TEXT NOT NULL,
@@ -750,7 +751,7 @@ class PublicATSCollectorTests(unittest.TestCase):
             db_path = Path(temp_dir) / "jobs.sqlite3"
             expired_at = radar.iso(radar.now() - radar.dt.timedelta(days=8))
             import json as json_lib
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 conn.execute("""CREATE TABLE jobs (
                     source TEXT NOT NULL,
                     source_job_id TEXT NOT NULL,
@@ -820,7 +821,7 @@ class PublicATSCollectorTests(unittest.TestCase):
             db_path = Path(temp_dir) / "jobs.sqlite3"
             fetched_at = radar.iso(radar.now())
             import json as json_lib
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 conn.execute("""CREATE TABLE jobs (
                     source TEXT NOT NULL,
                     source_job_id TEXT NOT NULL,

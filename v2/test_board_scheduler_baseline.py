@@ -4,6 +4,7 @@ from __future__ import annotations
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -58,7 +59,7 @@ class PerBoardBaselineTests(unittest.TestCase):
             "greenhouse", "alpha",
         )
         self.assertEqual(suppressed, 1)
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute("SELECT source_job_id,source_initial_baseline,source_details_json,canonical_opportunity_id FROM jobs ORDER BY source_job_id").fetchall()
             by_id = {row["source_job_id"]: row for row in rows}
@@ -90,7 +91,7 @@ class PerBoardBaselineTests(unittest.TestCase):
         radar.upsert_jobs([job], config)
         radar.refresh_job_evaluations(config)
         radar.refresh_notification_decisions(config)
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             job_row = conn.execute(
                 "SELECT id,canonical_opportunity_id FROM jobs WHERE source_job_id='greenhouse-alpha-old'"
             ).fetchone()
@@ -106,7 +107,7 @@ class PerBoardBaselineTests(unittest.TestCase):
 
         suppressed = radar.suppress_initial_board_snapshot_alerts("greenhouse", "alpha")
         self.assertEqual(suppressed, 1)
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             baseline = conn.execute(
                 "SELECT source_initial_baseline FROM jobs WHERE id=?", (job_id,)
             ).fetchone()[0]

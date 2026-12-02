@@ -4,6 +4,7 @@ from __future__ import annotations
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -56,7 +57,7 @@ class UserApplicationsApiTests(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def _job_id(self, source_job_id: str) -> int:
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             return int(conn.execute(
                 "SELECT id FROM jobs WHERE source_job_id=?", (source_job_id,)
             ).fetchone()[0])
@@ -182,7 +183,7 @@ class UserApplicationsApiTests(unittest.TestCase):
                 headers={"X-CSRF-Token": csrf},
             )
             self.assertEqual(response.status_code, 201, response.text)
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute("UPDATE canonical_opportunities SET identity_version=1")
             conn.commit()
 
@@ -190,7 +191,7 @@ class UserApplicationsApiTests(unittest.TestCase):
         user_applications.reconcile_canonical_ids(self.db_path)
         records = self.client.get("/api/applications").json()["applications"]
         self.assertEqual(len(records), 2)
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             mismatches = conn.execute("""SELECT COUNT(*) FROM user_applications a
                 JOIN jobs j ON j.id=a.job_id
                 WHERE a.canonical_opportunity_id<>j.canonical_opportunity_id""").fetchone()[0]
@@ -208,7 +209,7 @@ class UserApplicationsApiTests(unittest.TestCase):
         )
         self.assertEqual(first.status_code, 201)
         self.assertEqual(second.status_code, 201)
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             canonical_id = conn.execute(
                 "SELECT canonical_opportunity_id FROM jobs WHERE id=?", (self.qa_job_id,)
             ).fetchone()[0]

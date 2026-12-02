@@ -202,6 +202,32 @@ def init_schema(db_path: str | Path, role_categories: Iterable[str], resume_skil
         conn.execute("CREATE INDEX IF NOT EXISTS idx_profile_taxonomy_lookup ON profile_taxonomy_items(kind, enabled, level, normalized_label)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_profile_taxonomy_parent ON profile_taxonomy_items(kind, parent_id, enabled, normalized_label)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_profile_taxonomy_path ON profile_taxonomy_items(kind, path)")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS profile_role_title_mappings (
+              id TEXT PRIMARY KEY,
+              category_id TEXT NOT NULL REFERENCES profile_taxonomy_items(id),
+              title TEXT NOT NULL,
+              normalized_title TEXT NOT NULL UNIQUE,
+              created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_profile_role_title_mappings_category ON profile_role_title_mappings(category_id, normalized_title)")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS profile_role_title_suggestions (
+              id TEXT PRIMARY KEY,
+              user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+              category_id TEXT NOT NULL REFERENCES profile_taxonomy_items(id) ON DELETE CASCADE,
+              title TEXT NOT NULL,
+              normalized_title TEXT NOT NULL,
+              status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected')),
+              submitted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              reviewed_at TEXT,
+              reviewed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+              UNIQUE(user_id, category_id, normalized_title)
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_profile_role_title_suggestions_queue ON profile_role_title_suggestions(status, submitted_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_profile_role_title_suggestions_user ON profile_role_title_suggestions(user_id, category_id, normalized_title)")
         conn.execute("CREATE TABLE IF NOT EXISTS profile_taxonomy_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         conn.execute("""
             CREATE TABLE IF NOT EXISTS profile_taxonomy_requests (
@@ -375,6 +401,219 @@ def list_enabled_labels(db_path: str | Path, kind: str, limit: int = 2000) -> li
     except Exception:
         pass
     return list(_BUILTIN_LABELS.get(kind, ()))[:bounded_limit]
+
+
+def list_role_title_mappings(db_path: str | Path) -> dict[str, list[dict[str, Any]]]:
+    with connect_sqlite(db_path) as conn:
+        categories = conn.execute(
+            "SELECT id,label,enabled FROM profile_taxonomy_items WHERE kind='role' ORDER BY enabled DESC,builtin DESC,normalized_label"
+        ).fetchall()
+        mappings = conn.execute("""
+            SELECT m.id,m.title,t.id,t.label,t.enabled
+            FROM profile_role_title_mappings m
+            JOIN profile_taxonomy_items t ON t.id=m.category_id AND t.kind='role'
+            ORDER BY t.normalized_label,m.normalized_title
+        """).fetchall()
+    return {
+        "categories": [{"id": row[0], "label": row[1], "enabled": bool(row[2])} for row in categories],
+        "mappings": [{"id": row[0], "title": row[1], "category_id": row[2],
+                      "category": row[3], "enabled": bool(row[4])} for row in mappings],
+    }
+
+
+def list_enabled_role_title_mappings(db_path: str | Path) -> list[dict[str, str]]:
+    with connect_sqlite(db_path) as conn:
+        rows = conn.execute("""
+            SELECT m.title,t.label
+            FROM profile_role_title_mappings m
+            JOIN profile_taxonomy_items t ON t.id=m.category_id AND t.kind='role' AND t.enabled=1
+            ORDER BY length(m.normalized_title) DESC,m.normalized_title
+        """).fetchall()
+    return [{"title": row[0], "category": row[1]} for row in rows]
+
+
+def add_role_title_mapping(db_path: str | Path, category_id: str, title: object) -> dict[str, Any]:
+    clean = _clean_label(title)
+    normalized = _normalize(clean)
+    if not normalized:
+        raise ValueError("Enter a job title phrase to map.")
+    with DB_LOCK, connect_sqlite(db_path) as conn:
+        category = conn.execute(
+            "SELECT label FROM profile_taxonomy_items WHERE id=? AND kind='role' AND enabled=1",
+            (category_id,),
+        ).fetchone()
+        if not category:
+            raise ValueError("Choose an enabled job category.")
+        try:
+            conn.execute(
+                "INSERT INTO profile_role_title_mappings(id,category_id,title,normalized_title) VALUES(?,?,?,?)",
+                (f"role-title:{uuid.uuid4().hex}", category_id, clean, normalized),
+            )
+        except sqlite3.IntegrityError as exc:
+            existing = conn.execute(
+                "SELECT t.label FROM profile_role_title_mappings m JOIN profile_taxonomy_items t ON t.id=m.category_id WHERE m.normalized_title=?",
+                (normalized,),
+            ).fetchone()
+            if existing:
+                raise ValueError(f"That title phrase is already mapped to {existing[0]}.") from exc
+            raise ValueError("Title mapping could not be saved. Check the selected category.") from exc
+        row = conn.execute(
+            "SELECT id,title,category_id FROM profile_role_title_mappings WHERE normalized_title=?",
+            (normalized,),
+        ).fetchone()
+    return {"id": row[0], "title": row[1], "category_id": row[2], "category": category[0], "enabled": True}
+
+
+def delete_role_title_mapping(db_path: str | Path, mapping_id: str) -> bool:
+    with DB_LOCK, connect_sqlite(db_path) as conn:
+        cursor = conn.execute("DELETE FROM profile_role_title_mappings WHERE id=?", (mapping_id,))
+        return cursor.rowcount > 0
+
+
+def list_role_title_phrases(db_path: str | Path, category: str, user_id: int) -> dict[str, Any] | None:
+    with connect_sqlite(db_path) as conn:
+        category_row = conn.execute(
+            "SELECT id,label FROM profile_taxonomy_items WHERE kind='role' AND enabled=1 AND (id=? OR normalized_label=?) LIMIT 1",
+            (category, _normalize(category)),
+        ).fetchone()
+        if not category_row:
+            return None
+        category_id = category_row[0]
+        mappings = conn.execute(
+            "SELECT title FROM profile_role_title_mappings WHERE category_id=? ORDER BY normalized_title",
+            (category_id,),
+        ).fetchall()
+        suggestions = conn.execute("""
+            SELECT title,status,submitted_at
+            FROM profile_role_title_suggestions
+            WHERE user_id=? AND category_id=?
+            ORDER BY normalized_title
+        """, (int(user_id), category_id)).fetchall()
+    return {
+        "category": {"id": category_row[0], "label": category_row[1]},
+        "titles": [row[0] for row in mappings],
+        "your_suggestions": [
+            {"title": row[0], "status": row[1], "submitted_at": row[2]}
+            for row in suggestions
+        ],
+    }
+
+
+def list_user_role_title_suggestions(db_path: str | Path, user_id: int) -> list[dict[str, str]]:
+    """Return personal title aliases; review status never disables member matching."""
+    with connect_sqlite(db_path) as conn:
+        rows = conn.execute("""
+            SELECT s.title,t.label,s.status
+            FROM profile_role_title_suggestions s
+            JOIN profile_taxonomy_items t ON t.id=s.category_id AND t.kind='role' AND t.enabled=1
+            WHERE s.user_id=?
+            ORDER BY length(s.normalized_title) DESC,s.normalized_title
+        """, (int(user_id),)).fetchall()
+    return [{"title": row[0], "category": row[1], "status": row[2]} for row in rows]
+
+
+def submit_role_title_suggestion(
+    db_path: str | Path, user_id: int, category_id: str, title: object,
+) -> dict[str, Any]:
+    clean = _clean_label(title)
+    normalized = _normalize(clean)
+    if not normalized:
+        raise ValueError("Enter a job title phrase.")
+    with DB_LOCK, connect_sqlite(db_path) as conn:
+        category = conn.execute(
+            "SELECT label FROM profile_taxonomy_items WHERE id=? AND kind='role' AND enabled=1",
+            (category_id,),
+        ).fetchone()
+        if not category:
+            raise ValueError("Choose an enabled job category.")
+        global_mapping = conn.execute(
+            "SELECT category_id FROM profile_role_title_mappings WHERE normalized_title=?",
+            (normalized,),
+        ).fetchone()
+        if global_mapping and global_mapping[0] == category_id:
+            return {"title": clean, "category": category[0], "status": "global", "already_global": True}
+
+        pending_count = conn.execute(
+            "SELECT COUNT(*) FROM profile_role_title_suggestions WHERE user_id=? AND status='pending'",
+            (int(user_id),),
+        ).fetchone()[0]
+        existing = conn.execute("""
+            SELECT id,status FROM profile_role_title_suggestions
+            WHERE user_id=? AND category_id=? AND normalized_title=?
+        """, (int(user_id), category_id, normalized)).fetchone()
+        if existing and existing[1] == "pending":
+            return {"id": existing[0], "title": clean, "category": category[0], "status": "pending", "duplicate": True}
+        if pending_count >= 50 and (not existing or existing[1] != "pending"):
+            raise ValueError("You have reached the limit of 50 pending title suggestions.")
+        if existing:
+            conn.execute("""
+                UPDATE profile_role_title_suggestions
+                SET title=?,status='pending',submitted_at=CURRENT_TIMESTAMP,reviewed_at=NULL,reviewed_by=NULL
+                WHERE id=?
+            """, (clean, existing[0]))
+            suggestion_id = existing[0]
+        else:
+            suggestion_id = f"role-title-suggestion:{uuid.uuid4().hex}"
+            conn.execute("""
+                INSERT INTO profile_role_title_suggestions(id,user_id,category_id,title,normalized_title)
+                VALUES(?,?,?,?,?)
+            """, (suggestion_id, int(user_id), category_id, clean, normalized))
+    return {"id": suggestion_id, "title": clean, "category": category[0], "status": "pending", "duplicate": False}
+
+
+def list_role_title_suggestions(db_path: str | Path, limit: int = 100) -> list[dict[str, Any]]:
+    bounded_limit = max(1, min(int(limit), 200))
+    with connect_sqlite(db_path) as conn:
+        rows = conn.execute("""
+            SELECT s.id,s.title,t.id,t.label,u.email,s.submitted_at
+            FROM profile_role_title_suggestions s
+            JOIN profile_taxonomy_items t ON t.id=s.category_id AND t.kind='role'
+            JOIN users u ON u.id=s.user_id
+            WHERE s.status='pending'
+            ORDER BY s.submitted_at,s.id LIMIT ?
+        """, (bounded_limit,)).fetchall()
+    return [{"id": row[0], "title": row[1], "category_id": row[2], "category": row[3],
+             "email": row[4], "submitted_at": row[5]} for row in rows]
+
+
+def review_role_title_suggestion(
+    db_path: str | Path, suggestion_id: str, reviewer_id: int, *, approve: bool,
+) -> dict[str, Any] | None:
+    with DB_LOCK, connect_sqlite(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("""
+            SELECT s.category_id,s.title,s.normalized_title,s.status,t.label,t.enabled
+            FROM profile_role_title_suggestions s
+            JOIN profile_taxonomy_items t ON t.id=s.category_id AND t.kind='role'
+            WHERE s.id=?
+        """, (suggestion_id,)).fetchone()
+        if not row:
+            return None
+        if row[3] != "pending":
+            raise ValueError("This title suggestion has already been reviewed.")
+        if approve:
+            if not row[5]:
+                raise ValueError("Enable this category before approving its title phrase.")
+            existing = conn.execute(
+                "SELECT category_id FROM profile_role_title_mappings WHERE normalized_title=?",
+                (row[2],),
+            ).fetchone()
+            if existing and existing[0] != row[0]:
+                mapped = conn.execute(
+                    "SELECT label FROM profile_taxonomy_items WHERE id=?", (existing[0],)
+                ).fetchone()
+                raise ValueError(f"That title phrase is already mapped to {mapped[0]}.")
+            if not existing:
+                conn.execute(
+                    "INSERT INTO profile_role_title_mappings(id,category_id,title,normalized_title) VALUES(?,?,?,?)",
+                    (f"role-title:{uuid.uuid4().hex}", row[0], row[1], row[2]),
+                )
+        status = "approved" if approve else "rejected"
+        conn.execute("""
+            UPDATE profile_role_title_suggestions
+            SET status=?,reviewed_at=CURRENT_TIMESTAMP,reviewed_by=? WHERE id=?
+        """, (status, int(reviewer_id), suggestion_id))
+    return {"id": suggestion_id, "title": row[1], "category": row[4], "status": status}
 
 
 def list_admin_items(db_path: str | Path, kind: str, q: str = "", parent_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:

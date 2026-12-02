@@ -34,7 +34,7 @@ class DashboardAuthContractTests(unittest.TestCase):
         self.assertIn("setAuthPanel(clerkEnabled ? 'authClerkPanel' : 'authLoginPanel')", source)
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for the dashboard auth-client contract test")
-    def test_auth_client_sends_cookie_credentials_and_csrf_without_bearer_tokens(self):
+    def test_auth_client_supports_cookie_and_clerk_bearer_sessions(self):
         script = r"""
 const assert = require('assert');
 const { createClient, resolveApiBase } = require('./dashboard/auth.js');
@@ -94,7 +94,27 @@ const { createClient, resolveApiBase } = require('./dashboard/auth.js');
   assert.deepStrictEqual(JSON.parse(calls[6].options.body), { accepted: true, disclosure_version: '2026-11-22-v2' });
   assert.strictEqual(client.formatErrorDetail([{ type: 'missing', loc: ['body', 'accepted'], msg: 'Field required' }]), 'accepted: Field required');
   assert.strictEqual(client.formatErrorDetail('Consent required.'), 'Consent required.');
-  console.log('cookie auth client contract passed');
+  const clerkCalls = [];
+  const clerkClient = createClient({
+    apiBase: '/api',
+    documentRef: { cookie: '' },
+    locationRef: { origin: 'http://127.0.0.1:8001' },
+    fetchImpl: async (url, options) => {
+      clerkCalls.push({ url, options });
+      return { ok: true, status: 200, json: async () => ({ user: { id: 9, email: 'member@example.com', role: 'user' } }) };
+    },
+  });
+  clerkClient.setTokenProvider(async () => 'clerk-session-token');
+  await clerkClient.currentUser();
+  assert.strictEqual(clerkCalls[0].options.headers.Authorization, 'Bearer clerk-session-token');
+  await clerkClient.request('/preferences', { method: 'PUT', body: { skills: ['Python'] } });
+  assert.strictEqual(clerkCalls[1].options.credentials, 'same-origin');
+  assert.strictEqual(clerkCalls[1].options.headers.Authorization, 'Bearer clerk-session-token');
+  await clerkClient.requestPasswordReset('member@example.com');
+  await clerkClient.confirmPasswordReset('reset-token', 'new-password');
+  assert.strictEqual(clerkCalls[2].url, '/api/auth/password-reset/request');
+  assert.strictEqual(clerkCalls[3].url, '/api/auth/password-reset/confirm');
+  console.log('cookie and Clerk auth client contract passed');
 })().catch(error => { console.error(error); process.exit(1); });
 """
         result = subprocess.run(
@@ -105,7 +125,7 @@ const { createClient, resolveApiBase } = require('./dashboard/auth.js');
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("cookie auth client contract passed", result.stdout)
+        self.assertIn("cookie and Clerk auth client contract passed", result.stdout)
 
     def test_gmail_connect_requires_explicit_data_use_confirmation(self):
         parser = DashboardAuthMarkupParser()

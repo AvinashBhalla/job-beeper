@@ -178,8 +178,8 @@ body.onboarding-required { height: auto; min-height: 100vh; overflow-x: clip; ov
 .jb-onboarding__review dd { margin: 5px 0 0; overflow-wrap: anywhere; }
 .jb-onboarding__confirm { display: flex; align-items: flex-start; gap: 9px; margin-top: 18px; cursor: pointer; }
 .jb-onboarding__confirm input { flex: 0 0 auto; margin-top: 3px; }
-.jb-onboarding__footer { display: flex; align-items: center; gap: 10px; margin-top: 18px; padding-top: 12px; border-top: 1px solid var(--jb-border); }
-.jb-onboarding__spacer { flex: 1; }
+.jb-onboarding__footer { display: flex; align-items: center; justify-content: flex-end; gap: 10px; margin-top: 18px; padding-top: 0; border-top: 0; }
+.jb-onboarding__footer-nav { display: flex; align-items: center; justify-content: flex-end; gap: 10px; width: 100%; }
 
 @media (max-width: 760px) {
   .jb-onboarding__mode-card { grid-template-columns: minmax(0, 1fr); }
@@ -202,7 +202,8 @@ body.onboarding-required { height: auto; min-height: 100vh; overflow-x: clip; ov
   .jb-onboarding__upload > .jb-onboarding__button { justify-self: stretch; }
   .jb-onboarding__file { justify-self: stretch; justify-content: center; }
   .jb-onboarding__footer { position: sticky; bottom: 0; margin: 16px -15px -15px; padding: 10px 15px; background: var(--jb-bg); }
-  .jb-onboarding__footer .jb-onboarding__button { flex: 1; }
+  .jb-onboarding__footer-nav { flex-wrap: wrap; }
+  .jb-onboarding__footer-nav .jb-onboarding__button { flex: 1; }
 }
 
 @media (prefers-reduced-motion: reduce) {

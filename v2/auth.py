@@ -13,9 +13,10 @@ from typing import Any
 
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError
-from v2.sqlite_store import ClosingSQLiteConnection
+from v2.sqlite_store import DB_LOCK, SQLITE_BUSY_TIMEOUT_MS, ClosingSQLiteConnection
 
 PASSWORD_MIN_LENGTH = 12
+ADMIN_PASSWORD_MIN_LENGTH = 12
 PASSWORD_MAX_BYTES = 1024
 SESSION_TTL_SECONDS = 7 * 24 * 60 * 60
 LOGIN_WINDOW_SECONDS = 15 * 60
@@ -27,10 +28,10 @@ _DUMMY_PASSWORD_HASH = _PASSWORD_HASHER.hash(secrets.token_urlsafe(32))
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(db_path), timeout=10, factory=ClosingSQLiteConnection)
+    conn = sqlite3.connect(str(db_path), timeout=SQLITE_BUSY_TIMEOUT_MS / 1000, factory=ClosingSQLiteConnection)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA busy_timeout = 10000")
+    conn.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
     return conn
 
 
@@ -56,6 +57,12 @@ def _validate_password(password: str) -> None:
         raise ValueError("Password must be at least 12 characters and no more than 1024 UTF-8 bytes.")
 
 
+def _validate_admin_password(password: str) -> None:
+    _validate_password(password)
+    if len(password) < ADMIN_PASSWORD_MIN_LENGTH:
+        raise ValueError("Administrator passwords must be at least 12 characters.")
+
+
 def _token_hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
@@ -73,7 +80,7 @@ def init_auth_schema(db_path: Path) -> None:
     """Create auth tables and indexes without altering existing application data."""
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with _connect(path) as conn:
+    with DB_LOCK, _connect(path) as conn:
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS users (
@@ -119,6 +126,15 @@ def init_auth_schema(db_path: Path) -> None:
                 updated_at REAL NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS user_action_rate_limits (
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                action TEXT NOT NULL,
+                window_started_at INTEGER NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+                updated_at REAL NOT NULL,
+                PRIMARY KEY (user_id, action)
+            );
+
             CREATE TABLE IF NOT EXISTS google_oauth_identities (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -154,7 +170,7 @@ def create_user(
     timestamp = _utc_iso()
     password_hash = _PASSWORD_HASHER.hash(password)
     try:
-        with _connect(Path(db_path)) as conn:
+        with DB_LOCK, _connect(Path(db_path)) as conn:
             cursor = conn.execute(
                 """INSERT INTO users
                    (email, email_normalized, password_hash, role, status, created_at, updated_at)
@@ -176,7 +192,7 @@ def create_first_admin(db_path: Path, email: str, password: str) -> dict[str, An
     timestamp = _utc_iso()
     password_hash = _PASSWORD_HASHER.hash(password)
     try:
-        with _connect(Path(db_path)) as conn:
+        with DB_LOCK, _connect(Path(db_path)) as conn:
             conn.execute("BEGIN IMMEDIATE")
             admin_count = conn.execute(
                 "SELECT COUNT(*) FROM users WHERE role='admin'"
@@ -197,6 +213,40 @@ def create_first_admin(db_path: Path, email: str, password: str) -> dict[str, An
     return _safe_user(row)
 
 
+def set_admin_password(db_path: Path, email: str, password: str) -> dict[str, Any]:
+    """Set a local password for an active administrator and revoke existing sessions."""
+    normalized_email = _normalize_email(email)
+    _validate_admin_password(password)
+    password_hash = _PASSWORD_HASHER.hash(password)
+    timestamp = _utc_iso()
+    now = time.time()
+    with DB_LOCK, _connect(Path(db_path)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT id,email,role,status FROM users WHERE email_normalized=?",
+            (normalized_email,),
+        ).fetchone()
+        if row is None or row["role"] != "admin" or row["status"] != "active":
+            raise ValueError("An active administrator account was not found.")
+        user_id = int(row["id"])
+        conn.execute(
+            "UPDATE users SET password_hash=?,updated_at=? WHERE id=?",
+            (password_hash, timestamp, user_id),
+        )
+        conn.execute(
+            "UPDATE sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL",
+            (timestamp, user_id),
+        )
+        conn.execute(
+            "UPDATE password_reset_tokens SET used_at=? WHERE user_id=? AND used_at IS NULL",
+            (now, user_id),
+        )
+        updated = conn.execute(
+            "SELECT id,email,role,status FROM users WHERE id=?", (user_id,)
+        ).fetchone()
+    return _safe_user(updated)
+
+
 def create_or_link_google_user(db_path: Path, email: str, subject: str) -> dict[str, Any]:
     """Link a verified Google identity or create a normal user, never an admin."""
     normalized_email = _normalize_email(email)
@@ -205,7 +255,7 @@ def create_or_link_google_user(db_path: Path, email: str, subject: str) -> dict[
 
     timestamp = _utc_iso()
     try:
-        with _connect(Path(db_path)) as conn:
+        with DB_LOCK, _connect(Path(db_path)) as conn:
             conn.execute("BEGIN IMMEDIATE")
             identity = conn.execute(
                 "SELECT user_id FROM google_oauth_identities WHERE subject=?",
@@ -262,7 +312,7 @@ def verify_user(db_path: Path, email: str, password: str) -> dict[str, Any] | No
     except ValueError:
         normalized_email = "invalid-email"
 
-    with _connect(Path(db_path)) as conn:
+    with DB_LOCK, _connect(Path(db_path)) as conn:
         row = conn.execute(
             "SELECT id, email, password_hash, role, status FROM users WHERE email_normalized=?",
             (normalized_email,),
@@ -290,7 +340,7 @@ def create_session(
     now = time.time()
     expires_at = now + ttl_seconds
     created_at = _utc_iso(now)
-    with _connect(Path(db_path)) as conn:
+    with DB_LOCK, _connect(Path(db_path)) as conn:
         user = conn.execute(
             "SELECT id FROM users WHERE id=? AND status='active'", (user_id,)
         ).fetchone()
@@ -308,7 +358,7 @@ def create_session(
 def get_session_user(db_path: Path, session_token: str) -> dict[str, Any] | None:
     if not isinstance(session_token, str) or not session_token:
         return None
-    with _connect(Path(db_path)) as conn:
+    with DB_LOCK, _connect(Path(db_path)) as conn:
         row = conn.execute(
             """SELECT u.id, u.email, u.role, u.status
                FROM sessions s JOIN users u ON u.id=s.user_id
@@ -322,7 +372,7 @@ def get_session_user(db_path: Path, session_token: str) -> dict[str, Any] | None
 def revoke_session(db_path: Path, session_token: str) -> bool:
     if not isinstance(session_token, str) or not session_token:
         return False
-    with _connect(Path(db_path)) as conn:
+    with DB_LOCK, _connect(Path(db_path)) as conn:
         cursor = conn.execute(
             "UPDATE sessions SET revoked_at=? WHERE token_hash=? AND revoked_at IS NULL",
             (_utc_iso(), _token_hash(session_token)),
@@ -335,7 +385,7 @@ def validate_csrf(db_path: Path, session_token: str, csrf_token: str) -> bool:
         return False
     if not isinstance(csrf_token, str) or not csrf_token:
         return False
-    with _connect(Path(db_path)) as conn:
+    with DB_LOCK, _connect(Path(db_path)) as conn:
         row = conn.execute(
             """SELECT s.csrf_token_hash
                FROM sessions s JOIN users u ON u.id=s.user_id
@@ -360,7 +410,7 @@ def _rate_limit_identity(email: str, client_ip: str) -> tuple[str, str]:
 def check_login_rate_limit(db_path: Path, email: str, client_ip: str) -> bool:
     email_key_hash, ip_hash = _rate_limit_identity(email, client_ip)
     now = time.time()
-    with _connect(Path(db_path)) as conn:
+    with DB_LOCK, _connect(Path(db_path)) as conn:
         pair_row = conn.execute(
             """SELECT window_started_at, failed_attempts FROM login_attempts
                WHERE email_key_hash=? AND ip_hash=?""",
@@ -387,7 +437,7 @@ def check_login_rate_limit(db_path: Path, email: str, client_ip: str) -> bool:
 def record_login_attempt(db_path: Path, email: str, client_ip: str, success: bool) -> None:
     email_key_hash, ip_hash = _rate_limit_identity(email, client_ip)
     now = time.time()
-    with _connect(Path(db_path)) as conn:
+    with DB_LOCK, _connect(Path(db_path)) as conn:
         if success:
             # A successful account login clears failed attempts across all source IPs.
             conn.execute("DELETE FROM login_attempts WHERE email_key_hash=?", (email_key_hash,))
@@ -448,7 +498,7 @@ def begin_login_attempt(db_path: Path, email: str, client_ip: str) -> bool:
     """
     email_key_hash, ip_hash = _rate_limit_identity(email, client_ip)
     now = time.time()
-    with _connect(Path(db_path)) as conn:
+    with DB_LOCK, _connect(Path(db_path)) as conn:
         conn.execute("BEGIN IMMEDIATE")
         pair_row = conn.execute(
             """SELECT window_started_at, failed_attempts FROM login_attempts
@@ -504,3 +554,45 @@ def begin_login_attempt(db_path: Path, email: str, client_ip: str) -> bool:
                 (email_key_hash, now, now),
             )
     return False
+
+
+def consume_user_action(
+    db_path: Path,
+    user_id: int,
+    action: str,
+    limit: int,
+    window_seconds: int,
+) -> bool:
+    """Atomically consume one per-user action quota in a fixed time window."""
+    if not isinstance(user_id, int) or user_id <= 0:
+        raise ValueError("A valid user ID is required for action throttling.")
+    if not isinstance(action, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", action):
+        raise ValueError("A valid action name is required for throttling.")
+    if not isinstance(limit, int) or not 1 <= limit <= 10000:
+        raise ValueError("The action limit must be between 1 and 10000.")
+    if not isinstance(window_seconds, int) or not 1 <= window_seconds <= 86400:
+        raise ValueError("The action window must be between 1 and 86400 seconds.")
+
+    now = time.time()
+    window_start = int(now // window_seconds) * window_seconds
+    with DB_LOCK, _connect(Path(db_path)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            """INSERT INTO user_action_rate_limits
+                   (user_id, action, window_started_at, attempts, updated_at)
+               VALUES (?, ?, ?, 1, ?)
+               ON CONFLICT(user_id, action) DO UPDATE SET
+                   attempts=CASE
+                       WHEN user_action_rate_limits.window_started_at=excluded.window_started_at
+                       THEN MIN(user_action_rate_limits.attempts+1, ?)
+                       ELSE 1
+                   END,
+                   window_started_at=excluded.window_started_at,
+                   updated_at=excluded.updated_at""",
+            (user_id, action, window_start, now, limit + 1),
+        )
+        row = conn.execute(
+            "SELECT attempts FROM user_action_rate_limits WHERE user_id=? AND action=?",
+            (user_id, action),
+        ).fetchone()
+    return bool(row and int(row["attempts"]) <= limit)

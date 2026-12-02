@@ -22,7 +22,7 @@ import uuid
 import warnings
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, quote, unquote, urljoin, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlsplit, urlunsplit
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from zoneinfo import ZoneInfo
 
@@ -49,6 +49,7 @@ from v2.job_requirements import (
     split_location_values,
     valid_location_option,
 )
+from v2.job_description_quality import assess_job_description
 from v2 import (
     ats_directory, auth, board_discovery, board_scheduler, candidate_profile,
     clerk_auth, company_watch_manifest, global_ats_discovery, google_oauth,
@@ -210,6 +211,23 @@ app = FastAPI(
     openapi_url=None,
 )
 
+
+@app.exception_handler(sqlite3.OperationalError)
+async def handle_sqlite_operational_error(request: Request, exc: sqlite3.OperationalError):
+    message = str(exc).lower()
+    if "locked" in message or "busy" in message:
+        log.warning("SQLite write contention request_path=%s", request.url.path)
+        return JSONResponse(
+            {"detail": "Sign-in or save is temporarily busy. Please retry shortly."},
+            status_code=503,
+            headers={"Retry-After": "2"},
+        )
+    log.error("SQLite operational failure request_path=%s", request.url.path)
+    return JSONResponse(
+        {"detail": "A database operation failed."},
+        status_code=500,
+    )
+
 if posthog_client is not None:
     app.add_middleware(SafePosthogExceptionMiddleware, client=posthog_client)
     app.add_middleware(
@@ -229,6 +247,11 @@ def browser_posthog_config(response: Response):
     if config is None:
         return {"enabled": False}
     return {"enabled": True, "token": config[0], "host": config[1]}
+
+if posthog_client is not None:
+    app.add_middleware(SafePosthogExceptionMiddleware, client=posthog_client)
+    app.add_middleware(PosthogASGIMiddleware, client=posthog_client, capture_exceptions=False, capture_tracing_headers=False)
+
 
 cors_origins = [
     origin.strip()
@@ -1193,9 +1216,14 @@ def normalize_job(
             # Keep the discovery time authoritative rather than showing a future post.
             posted_at = None
             posted_precision = "unknown"
-    if str(description_format).lower() == "html":
+    raw_description = str(description or "")
+    contains_html = bool(re.search(
+        r"(?is)<(?:p|div|ul|ol|li|br|h[1-6]|section|article|strong|b)\b",
+        html_lib.unescape(raw_description),
+    ))
+    if str(description_format).lower() == "html" or contains_html:
         description = description_to_markdown(
-            BeautifulSoup(html_lib.unescape(description or ""), "html.parser")
+            BeautifulSoup(html_lib.unescape(raw_description), "html.parser")
         )
         description_format = "markdown" if description else "plain"
     details = dict(source_details) if isinstance(source_details, dict) else {}
@@ -1883,6 +1911,7 @@ def init_db() -> None:
     google_alerts_gmail.init_schema(DB_PATH)
     user_notifications.init_schema(DB_PATH)
     user_applications.init_schema(DB_PATH)
+    profile_taxonomy.init_schema(DB_PATH, _JOB_ROLE_CATEGORIES, resume_parser.SKILLS)
     board_scheduler.init_schema(str(DB_PATH))
     global_ats_discovery.init_schema(str(DB_PATH))
     user_preferences.migrate_first_admin_preferences(DB_PATH, get_config())
@@ -1891,7 +1920,7 @@ def init_db() -> None:
 # Bump when _experience_provenance_details() parsing rules change. Existing
 # rows are migrated with version 1 because their persisted values were produced
 # by the current parser before the unchanged-text reuse optimization.
-EXPERIENCE_EXTRACTION_VERSION = 5
+EXPERIENCE_EXTRACTION_VERSION = 6
 
 
 def upsert_jobs(
@@ -1974,16 +2003,85 @@ def upsert_jobs(
             ).fetchone()
             if existing:
                 public_board_job = j["source"] in public_job_boards.LABELS
-                has_structured_details = public_board_job or j["source"] == "instahyre"
-                if j["source"] == "instahyre":
-                    previous_details = _job_source_details({"source_details_json": existing[15]})
-                    j["source_details"] = {**previous_details, **_job_source_details(j)}
-                    source_details_json = json.dumps(j["source_details"], ensure_ascii=False, sort_keys=True)
-                    if previous_details.get("instahyre_detail_verified") and not (
-                        isinstance(source_details, dict) and source_details.get("instahyre_detail_verified")
-                    ):
-                        incoming_description = j["description"] = str(existing[5] or "")
-                        incoming_description_format = j["description_format"] = str(existing[6] or "plain")
+                previous_details = _job_source_details({"source_details_json": existing[15]})
+                incoming_details = _job_source_details(j)
+                existing_description = str(existing[5] or "")
+                existing_format = str(existing[6] or "plain")
+                existing_quality = assess_job_description(
+                    existing_description,
+                    title=str(existing[11] or ""),
+                    company=str(j.get("company") or ""),
+                    source_details=previous_details,
+                )
+                incoming_quality = assess_job_description(
+                    incoming_description,
+                    title=str(j.get("title") or ""),
+                    company=str(j.get("company") or ""),
+                    source_details=incoming_details,
+                )
+                quality_rank = {"missing": 0, "preview": 1, "complete": 2}
+                update_description = (
+                    quality_rank[incoming_quality["status"]] > quality_rank[existing_quality["status"]]
+                    or (
+                        quality_rank[incoming_quality["status"]] == quality_rank[existing_quality["status"]]
+                        and len(incoming_description) > len(existing_description)
+                        and not (
+                            existing_format == "markdown"
+                            and incoming_description_format != "markdown"
+                        )
+                    )
+                )
+                # A provider's lightweight poll often contains only a card
+                # teaser. Keep the previous body and metadata unless the new
+                # observation has stronger description evidence.
+                if not update_description:
+                    incoming_description = existing_description
+                    incoming_description_format = existing_format
+                    j["description"] = existing_description
+                    j["description_format"] = existing_format
+
+                merged_details = {**previous_details, **incoming_details}
+                excerpt_flag = (
+                    incoming_details.get("description_is_excerpt")
+                    if update_description and "description_is_excerpt" in incoming_details
+                    else previous_details.get("description_is_excerpt")
+                )
+                if excerpt_flag is None:
+                    merged_details.pop("description_is_excerpt", None)
+                else:
+                    merged_details["description_is_excerpt"] = excerpt_flag
+                complete_flag = (
+                    incoming_details.get("description_complete")
+                    if update_description and "description_complete" in incoming_details
+                    else previous_details.get("description_complete")
+                )
+                if complete_flag is None:
+                    merged_details.pop("description_complete", None)
+                else:
+                    merged_details["description_complete"] = complete_flag
+
+                # Instahyre detail pages are explicitly verified; a later
+                # listing-only observation must not erase that verified body.
+                if j["source"] == "instahyre" and previous_details.get("instahyre_detail_verified") and not incoming_details.get("instahyre_detail_verified"):
+                    merged_details["instahyre_detail_verified"] = True
+                    incoming_description = j["description"] = existing_description
+                    incoming_description_format = j["description_format"] = existing_format
+                    update_description = False
+
+                selected_description = incoming_description if update_description else existing_description
+                selected_details = merged_details
+                selected_quality = assess_job_description(
+                    selected_description,
+                    title=str(j.get("title") or existing[11] or ""),
+                    company=str(j.get("company") or ""),
+                    source_details=selected_details,
+                )
+                selected_details["description_quality"] = selected_quality["status"]
+                selected_details["description_quality_reason"] = selected_quality["reason"]
+                selected_details["description_word_count"] = selected_quality["word_count"]
+                j["source_details"] = selected_details
+                source_details_json = json.dumps(selected_details, ensure_ascii=False, sort_keys=True)
+                has_structured_details = bool(previous_details or incoming_details)
                 incoming_owner_id = j.get("source_owner_user_id")
                 existing_owner_id = existing[13]
                 if existing_owner_id != incoming_owner_id:
@@ -2013,6 +2111,7 @@ def upsert_jobs(
                 # result. Reuse the persisted extraction when both title and
                 # description inputs are identical. A fresh verified Gemini
                 # result is still evaluated even when the text is unchanged.
+                extraction_version_changed = int(existing[12] or 0) != EXPERIENCE_EXTRACTION_VERSION
                 experience_inputs_unchanged = (
                     incoming_description == str(existing[5] or "")
                     and incoming_description_format == str(existing[6] or "plain")
@@ -2071,12 +2170,15 @@ def upsert_jobs(
                     experience_rank.get(str(j["experience_provenance"]), 0),
                     confidence_rank.get(str(j["experience_confidence"]), 0),
                 )
-                if incoming_experience_rank < existing_experience_rank:
+                if incoming_experience_rank < existing_experience_rank and not extraction_version_changed:
                     j["experience_min_years"] = existing[7]
                     j["experience_max_years"] = existing[8]
                     j["experience_provenance"] = existing[9]
                     j["experience_confidence"] = existing[10]
-                if j["source"] != "instahyre" or j["experience_provenance"] not in {"description", "employer_stated"}:
+                if (
+                    not extraction_version_changed
+                    and (j["source"] != "instahyre" or j["experience_provenance"] not in {"description", "employer_stated"})
+                ):
                     if j["experience_min_years"] is None:
                         j["experience_min_years"] = existing[7]
                     if j["experience_max_years"] is None:
@@ -2166,21 +2268,6 @@ def upsert_jobs(
                     _assign_canonical(conn, int(existing[0]))
                 mark_initial_baseline(int(existing[0]), str(j["source"]))
 
-                existing_description = str(existing[5] or "")
-                existing_format = str(existing[6] or "plain")
-                update_description = (
-                    (
-                        incoming_description_format == "markdown"
-                        and (
-                            existing_format != "markdown"
-                            or incoming_description != existing_description
-                        )
-                    )
-                    or (
-                        existing_format != "markdown"
-                        and len(incoming_description) > len(existing_description)
-                    )
-                )
                 next_description = (
                     incoming_description if update_description else existing_description
                 )
@@ -2454,6 +2541,7 @@ def _config_fingerprint(config: dict[str, Any]) -> str:
             "max_experience_years",
             "match_threshold",
             "notifications_enabled",
+            "require_explicit_experience_for_alerts",
         )
     }
     payload = {
@@ -2580,6 +2668,7 @@ def _persist_user_job_evaluation(
     job_id: int,
     preferences: dict[str, Any],
 ) -> dict[str, Any]:
+    preferences = _with_user_role_title_context(user_id, preferences)
     job = _job_for_canonical(conn, job_id)
     if not job:
         raise ValueError(f"Job {job_id} does not exist")
@@ -2588,16 +2677,17 @@ def _persist_user_job_evaluation(
     fingerprint = user_preferences.preferences_fingerprint(
         preferences, MATCHER_RULES_VERSION
     )
-    # These legacy alertability fields are admin-policy metadata only.
-    # Member delivery uses user_notifications with explicit opt-in, a
-    # user-scoped ledger and a separately linked private Telegram chat.
-    alertability_reasons = ["member alerts use separate per-user opt-in and delivery policy"]
+    # Opt-in and destination checks remain in user_notifications. Persist the
+    # source-evidence gate separately so partial listings cannot enter a
+    # member's notification queue.
+    notification_quality = _notification_evidence_details(job, details, preferences)
+    alertability_reasons = notification_quality["reasons"]
     conn.execute(
         """INSERT INTO user_job_evaluations (
                user_id, job_id, preference_fingerprint, evaluated_at, match, score,
                reasons_json, experience_min_years, experience_max_years,
                alertable, alertability_reasons_json
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(user_id, job_id) DO UPDATE SET
                preference_fingerprint=excluded.preference_fingerprint,
                evaluated_at=excluded.evaluated_at,
@@ -2606,16 +2696,42 @@ def _persist_user_job_evaluation(
                reasons_json=excluded.reasons_json,
                experience_min_years=excluded.experience_min_years,
                experience_max_years=excluded.experience_max_years,
-               alertable=0,
+               alertable=excluded.alertable,
                alertability_reasons_json=excluded.alertability_reasons_json""",
         (
             user_id, job_id, fingerprint, evaluated_at, int(details["match"]),
             int(details["score"]), json.dumps(details["reasons"], ensure_ascii=False),
             details["experience_min_years"], details["experience_max_years"],
+            int(notification_quality["alertable"]),
             json.dumps(alertability_reasons),
         ),
     )
-    return {**details, "evaluated_at": evaluated_at, "preference_fingerprint": fingerprint}
+    return {
+        **details,
+        "alertable": notification_quality["alertable"],
+        "alertability_reasons": alertability_reasons,
+        "evaluated_at": evaluated_at,
+        "preference_fingerprint": fingerprint,
+    }
+
+
+def _with_user_role_title_context(user_id: int, preferences: dict[str, Any]) -> dict[str, Any]:
+    if "_personal_role_title_aliases" in preferences:
+        return preferences
+    try:
+        categories = _supported_feed_role_categories()
+        mappings = profile_taxonomy.list_enabled_role_title_mappings(DB_PATH)
+        personal_aliases = profile_taxonomy.list_user_role_title_suggestions(DB_PATH, user_id)
+    except sqlite3.Error:
+        categories = list(_JOB_ROLE_CATEGORIES)
+        mappings = []
+        personal_aliases = []
+    return {
+        **preferences,
+        "_role_categories": categories,
+        "_role_title_mappings": mappings,
+        "_personal_role_title_aliases": personal_aliases,
+    }
 
 
 def refresh_user_job_evaluations(
@@ -2623,6 +2739,7 @@ def refresh_user_job_evaluations(
     preferences: dict[str, Any],
     job_ids: list[int] | None = None,
 ) -> int:
+    preferences = _with_user_role_title_context(user_id, preferences)
     if not user_preferences.preferences_complete(preferences):
         return 0
     if job_ids and len(job_ids) > 500:
@@ -4148,7 +4265,7 @@ def _experience_provenance_details(job: dict[str, Any]) -> dict[str, Any]:
         r"|\bwork\s+experience\b"
         r"|\bexperience\b[^.!?]{0,80}\b(?:required|minimum|at\s+least)\b"
         r"|\b(?:minimum|at\s+least|required|requires?)\b[^.!?]{0,100}\bexperience\b"
-        r"|(?:\b\d+(?:\.\d+)?|\(\d{1,2}\))\s*\+?\s*(?:years?|yrs?)\s+of\s+experience\b",
+        r"|(?:\b\d+(?:\.\d+)?|\(\d{1,2}\))\s*\+?\s*(?:years?|yrs?)\s+(?:of\s+)?experience\b",
         description,
         re.I,
     ))
@@ -4164,9 +4281,26 @@ def _experience_provenance_details(job: dict[str, Any]) -> dict[str, Any]:
         if 0 <= low <= 60:
             return {"min_years": low, "max_years": None, "provenance": "description", "confidence": "medium"}
 
+    def explicit_bound(value: Any) -> float | None:
+        if type(value) in {int, float}:
+            return float(value)
+        if isinstance(value, str):
+            if re.fullmatch(r"\s*\d{1,2}(?:\.\d+)?\s*", value):
+                return float(value.strip())
+            parsed_low, parsed_high = extract_experience(value)
+            if parsed_low is not None and parsed_low == parsed_high:
+                return parsed_low
+        return None
+
     details = _job_source_details(job)
-    low, high = details.get("experience_min_years"), details.get("experience_max_years")
-    if type(low) in {int, float} and type(high) in {int, float} and 0 <= low <= high <= 60:
+    low = explicit_bound(details.get("experience_min_years"))
+    high = explicit_bound(details.get("experience_max_years"))
+    if (
+        (type(low) in {int, float} or type(high) in {int, float})
+        and (low is None or 0 <= low <= 60)
+        and (high is None or 0 <= high <= 60)
+        and (low is None or high is None or low <= high)
+    ):
         return {"min_years": low, "max_years": high, "provenance": "employer_stated", "confidence": "high"}
     for key, value in (("minimum_experience", details.get("minimum_experience")),
                        ("experience_level", details.get("experience_level"))):
@@ -4208,13 +4342,27 @@ def _clean_detail_text(value: str) -> str:
     return description_to_text(value)
 
 
-def _linkedin_job_description(url: str) -> str:
+def _linkedin_job_description(url: str, *, title: str = "", company: str = "") -> str:
+    parsed_url = urlsplit((url or "").strip())
+    host = (parsed_url.hostname or "").lower().rstrip(".")
+    if (
+        parsed_url.scheme != "https"
+        or not (host == "linkedin.com" or host.endswith(".linkedin.com"))
+        or parsed_url.port not in {None, 443}
+        or parsed_url.username is not None
+        or parsed_url.password is not None
+    ):
+        return ""
+
     job_id = _linkedin_job_id(url)
     endpoints = []
+    if url:
+        # Regional job pages can serve the full posting even when LinkedIn's
+        # guest API on www.linkedin.com is throttled or returns only a stub.
+        # Preserve the validated regional host and request the page first.
+        endpoints.append(urlunsplit(("https", host, parsed_url.path, "", "")))
     if job_id:
         endpoints.append(f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{job_id}")
-    if url:
-        endpoints.append(url)
 
     for endpoint in endpoints:
         try:
@@ -4222,6 +4370,7 @@ def _linkedin_job_description(url: str) -> str:
                 endpoint,
                 headers={**UA, "Accept": "text/html,application/xhtml+xml"},
                 timeout=10,
+                allow_redirects=False,
             )
             if response.status_code != 200:
                 continue
@@ -4234,9 +4383,8 @@ def _linkedin_job_description(url: str) -> str:
             continue
 
         soup = BeautifulSoup(response.text, "html.parser")
-        page_text = soup.get_text(" ", strip=True)
-        labeled_experience = extract_linkedin_labeled_experience(page_text)
         candidates: list[str] = []
+        detail_body_candidates: list[str] = []
 
         # Prefer JSON-LD JobPosting descriptions when available. This is
         # independent of LinkedIn's frequently changing CSS classes.
@@ -4267,27 +4415,28 @@ def _linkedin_job_description(url: str) -> str:
                     )
                 )
                 if is_job_posting and item.get("description"):
-                    candidates.append(
-                        _clean_detail_text(str(item["description"]))
-                    )
+                    detail_text = _clean_detail_text(str(item["description"]))
+                    candidates.append(detail_text)
+                    detail_body_candidates.append(detail_text)
 
                 for value in item.values():
                     if isinstance(value, (dict, list)):
                         stack.append(value)
 
-        selectors = (
+        detail_body_selectors = (
             "div.show-more-less-html__markup",
             "div.description__text",
+            "div.jobs-description__content",
             "section.show-more-less-html",
             "div.decorated-job-posting__details",
-            "main",
-            "[class*='description']",
         )
-        for selector in selectors:
+        for selector in (*detail_body_selectors, "[class*='description']"):
             for node in soup.select(selector):
                 text = _clean_detail_text(str(node))
                 if text:
                     candidates.append(text)
+                    if selector in detail_body_selectors:
+                        detail_body_candidates.append(text)
 
         # Meta fallbacks help when LinkedIn changes its rendered description
         # markup but still publishes a description summary.
@@ -4320,6 +4469,22 @@ def _linkedin_job_description(url: str) -> str:
                 if extract_linkedin_labeled_experience(selected) != labeled_experience:
                     selected = f"{label}. {selected}"
             return selected[:MAX_JOB_DESCRIPTION_CHARS]
+
+        # Keep short text taken directly from LinkedIn's JobPosting payload or
+        # description container so the expanded view can show what the source
+        # actually provided. assess_job_description still labels it preview or
+        # incomplete, which keeps it out of notifications until more evidence
+        # is available. Meta/OG snippets and recommendation-card text never
+        # qualify for this fallback.
+        short_details = [
+            text for text in dict.fromkeys(detail_body_candidates)
+            if len(text.strip()) >= 20
+            and assess_job_description(
+                text, title=title, company=company
+            )["reason"] not in {"search_result_preview", "source_placeholder"}
+        ]
+        if short_details:
+            return max(short_details, key=len)[:20000]
 
     return ""
 
@@ -4409,6 +4574,89 @@ def enrich_linkedin_job(job: dict[str, Any]) -> dict[str, Any]:
 
     job.pop("needs_jd_enrichment", None)
     return job
+
+
+def _hydrate_linkedin_detail_for_response(
+    job: dict[str, Any], user_id: int, preferences: dict[str, Any],
+) -> bool:
+    """Fetch and persist missing LinkedIn JD content when a member opens a job."""
+    del user_id, preferences  # Reserved for a future per-user enrichment policy.
+    if str(job.get("source") or "").casefold() != "linkedin":
+        return False
+    try:
+        job_id = int(job.get("id"))
+    except (TypeError, ValueError):
+        return False
+
+    source_details = _job_source_details(job)
+    description = str(job.get("description") or "")
+    fetched_at = source_details.get("linkedin_details_fetched_at")
+    fetched_time = parse_relative(fetched_at) if isinstance(fetched_at, str) else None
+    if (
+        source_details.get("linkedin_detail_fetch_status") == "fetched"
+        and fetched_time is not None
+        and now() - dt.timedelta(hours=LINKEDIN_DETAIL_REFRESH_HOURS) <= fetched_time <= now()
+    ):
+        return False
+    quality = assess_job_description(
+        description,
+        title=str(job.get("title") or ""),
+        company=str(job.get("company") or ""),
+        source_details=source_details,
+    )
+    if quality.get("status") == "complete":
+        return False
+    retry_at = source_details.get("linkedin_detail_retry_at")
+    retry_time = parse_relative(retry_at) if isinstance(retry_at, str) else None
+    if retry_time and retry_time > now():
+        return False
+
+    enriched = dict(job)
+    enriched["source_details"] = source_details
+    enrich_linkedin_job(enriched)
+    new_description = str(enriched.get("description") or "")
+    new_details = enriched.get("source_details")
+    if not isinstance(new_details, dict):
+        new_details = source_details
+    changed = bool(new_description and new_description != description)
+    if not changed and new_details == source_details:
+        return False
+
+    assignments = ["source_details_json=?"]
+    values: list[Any] = [json.dumps(new_details, ensure_ascii=False)]
+    if changed:
+        assignments.extend(("description=?", "description_format='plain'"))
+        values.append(new_description)
+        job["description"] = new_description
+        job["description_format"] = "plain"
+        job["source_details"] = new_details
+        job["source_details_json"] = json.dumps(new_details, ensure_ascii=False)
+
+        experience = _experience_provenance_details({**job, **enriched})
+        if experience["min_years"] is not None or experience["max_years"] is not None:
+            provenance_rank = {"unknown": 0, "inferred": 1, "description": 2, "employer_stated": 3}
+            old_provenance = str(job.get("experience_provenance") or "unknown")
+            if provenance_rank.get(experience["provenance"], 0) >= provenance_rank.get(old_provenance, 0):
+                assignments.extend((
+                    "experience_min_years=?", "experience_max_years=?",
+                    "experience_provenance=?", "experience_confidence=?",
+                ))
+                values.extend((
+                    experience["min_years"], experience["max_years"],
+                    experience["provenance"], experience["confidence"],
+                ))
+                job["experience_min_years"] = experience["min_years"]
+                job["experience_max_years"] = experience["max_years"]
+                job["experience_provenance"] = experience["provenance"]
+                job["experience_confidence"] = experience["confidence"]
+
+    values.append(job_id)
+    with db_lock, connect_sqlite(DB_PATH) as conn:
+        conn.execute(
+            f"UPDATE jobs SET {', '.join(assignments)} WHERE id=? AND source='linkedin'",
+            values,
+        )
+    return changed
 
 
 def _linkedin_existing_detail_states(source_job_ids: list[str]) -> dict[str, dict[str, Any]]:
@@ -4616,70 +4864,62 @@ def match_details(job: dict[str, Any], config: dict[str, Any] | None = None) -> 
         normalize_phrase(role): role
         for role in config.get("target_roles", [])
     }
+    if preferred_modes:
+        if job_mode and job_mode not in preferred_modes:
+            return {
+                "match": False,
+                "score": 0,
+                "reasons": [f"work mode outside preferences: {job_mode}"],
+                "experience_min_years": None,
+                "experience_max_years": None,
+            }
 
-    title_role_hits = phrase_hits(config.get("target_roles", []), title)
-    role_hits = title_role_hits
-    role_source = "title"
-
-    # Common equivalent naming used by job portals:
-    # Software Engineer ~= Software Development Engineer ~= SDE
-    software_engineer_targeted = (
-        "software engineer" in configured_roles
-        or "software developer" in configured_roles
+    effective_location_targets = _locations_for_job_mode(config, job_mode)
+    has_location_target = bool(effective_location_targets) and not any(
+        str(item).strip().casefold() == "anywhere in the world"
+        for item in effective_location_targets
     )
+    score = 20 if has_location_target else 0
+    reasons.append("target location" if has_location_target else "location not configured (neutral)")
 
-    if not role_hits and software_engineer_targeted:
-        if re.search(
-            r"\bsoftware development engineer(?:\s+(?:[ivx]+|\d+))?\b",
-            normalized_title,
-        ) or re.search(
-            r"\bsde(?:\s+(?:[ivx]+|\d+))?\b",
-            normalized_title,
-        ):
-            role_hits = [
-                configured_roles.get("software engineer", "software engineer")
-            ]
+    selected_roles = config.get("target_roles", [])
+    role_hits: list[str] = []
+    role_source = "category mapping"
 
-    # Full-stack spelling variants.
-    if not role_hits:
-        full_stack_targeted = (
-            "full stack developer" in configured_roles
-            or "full stack engineer" in configured_roles
+    # A member's title suggestion is immediate for that member, but still
+    # constrained to one of their selected categories.
+    personal_aliases = config.get("_personal_role_title_aliases", [])
+    for alias in personal_aliases if isinstance(personal_aliases, list) else []:
+        if not isinstance(alias, dict):
+            continue
+        category = str(alias.get("category") or "")
+        phrase = str(alias.get("title") or "")
+        if _role_category_matches(category, selected_roles) and phrase_hits([phrase], title):
+            role_hits = [category]
+            role_source = "your title suggestion"
+            break
+
+    if not role_hits and config.get("_role_categories"):
+        category = _feed_role_category(
+            title,
+            config.get("_role_categories"),
+            config.get("_role_title_mappings", []),
+            _role_classification_evidence(_job_source_details(job), description),
         )
-        if full_stack_targeted and re.search(
-            r"\bfull[- ]?stack\s+(?:developer|engineer)\b",
-            normalized_title,
-        ):
-            role_hits = [
-                configured_roles.get(
-                    "full stack developer",
-                    configured_roles.get(
-                        "full stack engineer",
-                        "full stack developer",
-                    ),
-                )
-            ]
+        if category.casefold() != "other" and _role_category_matches(category, selected_roles):
+            role_hits = [next(
+                (role for role in selected_roles if _role_category_matches(category, [role])),
+                category,
+            )]
 
-    # A configured skill plus a generic developer/engineer title is a valid
-    # role-family signal. Example: "Javascript Developer".
+    # Preserve free-form role titles saved by existing profiles. Exact phrase
+    # matching against the job title avoids promoting skill mentions in the JD
+    # into a role match.
     if not role_hits:
-        generic_title = bool(
-            re.search(r"\b(?:developer|engineer)\b", normalized_title)
-        )
-        title_skill_hits = phrase_hits(config.get("skills", []), title)
-
-        if generic_title and title_skill_hits:
-            role_hits = [f"{title_skill_hits[0]} developer"]
-
-    # A role keyword mentioned in a description is not sufficient on its
-    # own: non-engineering titles (for example, "Conversation Quality Analyst")
-    # can mention engineers they collaborate with. Use description fallback
-    # only when the title itself identifies a developer/engineer role family.
-    if not role_hits and generic_title:
-        description_role_hits = phrase_hits(config.get("target_roles", []), description)
-        if description_role_hits:
-            role_hits = description_role_hits
-            role_source = "description"
+        direct_title_hits = phrase_hits(selected_roles, title)
+        if direct_title_hits:
+            role_hits = direct_title_hits
+            role_source = "title"
 
     if role_hits:
         role_bonus = 35 if role_source == "title" else 30
@@ -4717,6 +4957,15 @@ def match_details(job: dict[str, Any], config: dict[str, Any] | None = None) -> 
         exp_min, exp_max = experience["min_years"], experience["max_years"]
         if exp_min is None and exp_max is None and not job.get("source"):
             exp_min, exp_max = extract_jd_experience(description)
+
+    # A year count attached to a specific tool or an ambiguous sentence is not
+    # a total-experience requirement. Keep it as uncertain extraction metadata,
+    # but never use it to exclude or score a candidate.
+    experience_provenance = str(job.get("experience_provenance") or "").casefold()
+    if not experience_provenance and (exp_min is not None or exp_max is not None):
+        experience_provenance = _experience_provenance_details(job)["provenance"]
+    if experience_provenance == "inferred" and job.get("jd_experience_source") != "gemini_verified":
+        exp_min, exp_max = None, None
 
     mismatch = experience_mismatch(exp_min, exp_max, config)
     if mismatch:
@@ -4761,12 +5010,59 @@ def match_details(job: dict[str, Any], config: dict[str, Any] | None = None) -> 
     }
 
 
+def _notification_evidence_details(
+    job: dict[str, Any],
+    details: dict[str, Any],
+    config: dict[str, Any],
+) -> dict[str, Any]:
+    if not details.get("match"):
+        return {"alertable": False, "reasons": ["not a profile match"]}
+
+    quality = assess_job_description(
+        job.get("description"),
+        title=str(job.get("title") or ""),
+        company=str(job.get("company") or ""),
+        source_details=_job_source_details(job),
+    )
+    if quality["status"] != "complete":
+        return {"alertable": False, "reasons": ["waiting for a complete job description"]}
+
+    preferred_modes = {
+        {"on-site": "onsite"}.get(str(value).strip().casefold(), str(value).strip().casefold())
+        for value in config.get("work_modes", [])
+    }
+    job_mode = _feed_work_mode(
+        str(job.get("description") or ""),
+        _job_source_details(job),
+        str(job.get("location") or ""),
+    )
+    all_modes = {"remote", "hybrid", "onsite"}
+    if preferred_modes and not job_mode and preferred_modes != all_modes:
+        return {"alertable": False, "reasons": ["waiting for a source-stated work mode"]}
+
+    if config.get("require_explicit_experience_for_alerts") or config.get("candidate_experience_years") is not None:
+        experience = _experience_provenance_details(job)
+        low = details.get("experience_min_years")
+        high = details.get("experience_max_years")
+        if (
+            low is None and high is None
+            or experience["provenance"] not in {"description", "employer_stated"}
+        ):
+            return {"alertable": False, "reasons": ["waiting for source-stated experience"]}
+
+    return {"alertable": True, "reasons": ["source evidence is sufficient for notification"]}
+
+
 def alertability_details(job: dict[str, Any], details: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
     if not details["match"]:
         return {"alertable": False, "reasons": ["not a profile match"]}
 
     if not config.get("notifications_enabled", True):
         return {"alertable": False, "reasons": ["Telegram notifications disabled"]}
+
+    evidence = _notification_evidence_details(job, details, config)
+    if not evidence["alertable"]:
+        return evidence
 
     if job.get("source") in public_job_boards.LABELS and not job.get("description"):
         return {"alertable": False, "reasons": ["waiting for the employer job description"]}
@@ -4972,6 +5268,7 @@ def _linkedin_http_get(
     headers: dict[str, str] | None = None,
     timeout: int = 25,
     retry_attempt: bool = False,
+    allow_redirects: bool = True,
 ) -> requests.Response:
     """Serialize and pace all LinkedIn HTTP calls, including JD enrichment."""
     global linkedin_last_http_request_monotonic
@@ -5004,6 +5301,7 @@ def _linkedin_http_get(
             headers=headers or UA,
             timeout=timeout,
             retry_attempt=retry_attempt,
+            allow_redirects=allow_redirects,
         )
         if response.status_code == 429:
             _activate_linkedin_rate_limit(response)
@@ -5075,6 +5373,10 @@ def _linkedin_parse_page(response: requests.Response) -> list[dict[str, Any]]:
                 loc.get_text(" ", strip=True) if loc else "",
                 url, posted_at, precision,
                 card.get_text(" ", strip=True),
+                source_details={
+                    "description_is_excerpt": True,
+                    "linkedin_listing_preview": True,
+                },
             ),
             "needs_jd_enrichment": True,
         })
@@ -5248,6 +5550,7 @@ def linkedin_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
     # title. Keep hard exclusions, location misses, and explicit experience
     # mismatches out of the detail-request budget.
     candidates = []
+    detail_cooldown_remaining = _linkedin_cooldown_remaining()
     for job in jobs:
         if not job.get("needs_jd_enrichment"):
             continue
@@ -5462,10 +5765,20 @@ def naukri_collect() -> list[dict[str, Any]]:
             if not isinstance(skills, list):
                 skills = []
             description = str(item.get("description") or "")
-            if experience:
-                description = f"{description} {experience.get('label', '')}".strip()
-            if skills:
-                description = f"{description} {' '.join(map(str, skills))}".strip()
+            source_details = (
+                dict(item.get("source_details"))
+                if isinstance(item.get("source_details"), dict)
+                else {}
+            )
+            experience_label = str(experience.get("label") or "").strip()
+            if experience_label:
+                source_details.setdefault("listing_experience", experience_label)
+            cleaned_skills = clean_skills(skills)
+            if cleaned_skills:
+                source_details["key_skills"] = list(dict.fromkeys(
+                    [*clean_skills(source_details.get("key_skills")), *cleaned_skills]
+                ))
+                source_details["key_skills_source"] = "naukri_relay"
 
             job = normalize_job(
                 "naukri",
@@ -5478,11 +5791,7 @@ def naukri_collect() -> list[dict[str, Any]]:
                 "date" if posted_at else "unknown",
                 description,
                 description_format=str(item.get("description_format") or "plain"),
-                source_details=(
-                    item.get("source_details")
-                    if isinstance(item.get("source_details"), dict)
-                    else {}
-                ),
+                source_details=source_details,
             )
             # Relay observation timestamps are distinct from the employer's
             # posted date and are optional for older snapshots.
@@ -6331,16 +6640,13 @@ def _normalize_lever_posting(
     plain_description = item.get("descriptionPlain")
     if isinstance(plain_description, str) and plain_description.strip():
         description = plain_description.strip()
+        description_format = "plain"
     else:
         html_description = item.get("description") or item.get("descriptionBody")
-        description = (
-            BeautifulSoup(
-                html_lib.unescape(html_description),
-                "html.parser",
-            ).get_text(" ", strip=True)
-            if isinstance(html_description, str)
-            else ""
-        )
+        description = description_to_markdown(
+            BeautifulSoup(html_lib.unescape(html_description), "html.parser")
+        ) if isinstance(html_description, str) else ""
+        description_format = "markdown" if description else "plain"
 
     extra_lines: list[str] = []
     for field, label in (
@@ -6365,15 +6671,20 @@ def _normalize_lever_posting(
             section_name = str(section.get("text") or "").strip()
             section_html = section.get("content")
             section_text = (
-                BeautifulSoup(
-                    html_lib.unescape(section_html),
-                    "html.parser",
-                ).get_text(" ", strip=True)
+                description_to_markdown(
+                    BeautifulSoup(html_lib.unescape(section_html), "html.parser")
+                )
                 if isinstance(section_html, str)
                 else ""
             )
             if section_name or section_text:
-                extra_lines.append(f"{section_name}: {section_text}".strip(": "))
+                extra_lines.append(
+                    f"### {section_name}\n\n{section_text}".strip()
+                    if section_name and section_text
+                    else section_name or section_text
+                )
+                if section_html and description_format == "plain":
+                    description_format = "markdown"
 
     if extra_lines:
         description = "\n".join(part for part in (description, *extra_lines) if part)
@@ -6401,6 +6712,7 @@ def _normalize_lever_posting(
         None,
         "unknown",
         description,
+        description_format=description_format,
         source_details=source_details,
     )
 
@@ -7109,9 +7421,7 @@ def workday_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
 
                 raw_description = detail_info.get("jobDescription")
                 description = (
-                    BeautifulSoup(
-                        html_lib.unescape(raw_description), "html.parser"
-                    ).get_text(" ", strip=True)
+                    html_lib.unescape(raw_description)
                     if isinstance(raw_description, str) else ""
                 )
                 details = {
@@ -7143,6 +7453,7 @@ def workday_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
                     None,
                     "unknown",
                     description,
+                    description_format="html" if description else "plain",
                     source_details=details,
                 ))
 
@@ -7481,14 +7792,25 @@ def smartrecruiters_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
 
                 sections = (((detail.get("jobAd") or {}).get("sections")) if isinstance(detail.get("jobAd"), dict) else {})
                 description_parts = []
+                company_description = ""
                 if isinstance(sections, dict):
-                    for key in ("jobDescription", "qualifications", "additionalInformation", "companyDescription"):
+                    for key in ("jobDescription", "qualifications", "additionalInformation"):
                         value = sections.get(key)
                         text_value = value.get("text") if isinstance(value, dict) else None
                         if isinstance(text_value, str) and text_value.strip():
-                            description_parts.append(BeautifulSoup(html_lib.unescape(text_value), "html.parser").get_text(" ", strip=True))
+                            label = {
+                                "jobDescription": "Job description",
+                                "qualifications": "Qualifications",
+                                "additionalInformation": "Additional information",
+                            }[key]
+                            description_parts.append(f"<h3>{label}</h3>{text_value}")
+                    company_section = sections.get("companyDescription")
+                    if isinstance(company_section, dict) and isinstance(company_section.get("text"), str):
+                        company_description = BeautifulSoup(
+                            html_lib.unescape(company_section["text"]), "html.parser"
+                        ).get_text(" ", strip=True)
                 description = (
-                    " ".join(part for part in description_parts if part)
+                    "\n".join(part for part in description_parts if part)
                     or (cached.get("description", "") if cached else "")
                 )
                 department = (item.get("department") or {}).get("label") if isinstance(item.get("department"), dict) else None
@@ -7509,6 +7831,7 @@ def smartrecruiters_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
                     "job_ad_id": item.get("jobAdId"), "ref_number": item.get("refNumber"),
                     "department": department, "function": function,
                     "employment_type": employment_type, "experience_level": experience_level,
+                    "company_description": company_description,
                     "details_fetched": bool(detail) or cached is not None,
                     "details_fetched_at": details_fetched_at,
                 }
@@ -7516,6 +7839,7 @@ def smartrecruiters_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
                     "smartrecruiters", source_id,
                     str((item.get("company") or {}).get("name") if isinstance(item.get("company"), dict) else "") or company,
                     title, location, posting_url, published_at, precision, description,
+                    description_format="html" if description_parts else "plain",
                     source_details=details,
                 ))
                 if rate_limited:
@@ -7781,11 +8105,10 @@ def keka_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
                     if label and label not in locations:
                         locations.append(label)
             location = "; ".join(locations)
-            description_html = item.get("description") or item.get("excerpt") or ""
-            description = (
-                BeautifulSoup(html_lib.unescape(str(description_html)), "html.parser").get_text(" ", strip=True)
-                if description_html else ""
-            )
+            full_description = item.get("description")
+            description_is_excerpt = not isinstance(full_description, str) or not full_description.strip()
+            description_html = full_description or item.get("excerpt") or ""
+            description = html_lib.unescape(str(description_html)) if description_html else ""
             published_raw = item.get("publishedOn")
             published_at = parse_relative(published_raw) if published_raw not in (None, "") else None
             precision = (
@@ -7812,10 +8135,13 @@ def keka_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
                 "skill_names": item.get("skillNames") if isinstance(item.get("skillNames"), list) else [],
                 "published_since_days": item.get("publishedSinceDays"),
                 "details_fetched": bool(description),
+                "description_is_excerpt": description_is_excerpt and bool(description),
             }
             jobs.append(normalize_job(
                 "keka", source_id, company, title, location, url,
-                published_at, precision, description, source_details=details,
+                published_at, precision, description,
+                description_format="html" if description else "plain",
+                source_details=details,
             ))
     if successful_boards == 0:
         raise RuntimeError("All configured Keka boards failed: " + "; ".join(failures))
@@ -7917,7 +8243,7 @@ def darwinbox_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
                     else "date" if published_at else "unknown"
                 )
                 description_html = item.get("jd") or ""
-                description = BeautifulSoup(html_lib.unescape(str(description_html)), "html.parser").get_text(" ", strip=True)
+                description = html_lib.unescape(str(description_html))
                 url = f"{origin}/ms/candidatev2/{company_id}/careers/jobDetails/{quote(str(raw_id), safe='')}"
                 details = {
                     "tenant": tenant,
@@ -7931,7 +8257,9 @@ def darwinbox_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
                 }
                 board_jobs.append(normalize_job(
                     "darwinbox", source_id, company, title, "; ".join(locations),
-                    url, published_at, precision, description, source_details=details,
+                    url, published_at, precision, description,
+                    description_format="html" if description else "plain",
+                    source_details=details,
                 ))
             if len(rows) < DARWINBOX_PAGE_SIZE or rate_limited:
                 break
@@ -8343,7 +8671,9 @@ def hirebase_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
                 "hirebase", parsed["source_job_id"], parsed["company"],
                 parsed["title"], parsed["location"], parsed["url"],
                 parsed["posted_at"], parsed["posted_precision"],
-                parsed["description"], source_details=parsed["source_details"],
+                parsed["description"],
+                description_format=parsed.get("description_format", "plain"),
+                source_details=parsed["source_details"],
             ))
         _hirebase_finish_reservation(
             reservation_id, jobs_returned=len(raw_jobs), usage_headers=meter_headers
@@ -9028,11 +9358,21 @@ def _hydrate_public_postings(board, postings, get) -> None:
         job.details = {**stored_details, **{
             key: value for key, value in job.details.items() if value or type(value) in {int, float}
         }}
-        if description:
+        description_quality = assess_job_description(
+            description or job.description,
+            title=job.title,
+            company=job.company,
+            source_details=job.details,
+        )
+        if description and description_quality["status"] == "complete":
             job.description = description
             if not job.locations and location:
                 job.locations = [location]
         else:
+            # Old persisted card snippets should get a bounded detail-page
+            # retry instead of becoming permanent just because they are nonempty.
+            if description and len(description) > len(job.description or ""):
+                job.description = description
             pending.append(job)
 
     pending.sort(key=lambda job: (job.id in existing, job.details.get("detail_attempted_at", "")))
@@ -9146,6 +9486,28 @@ def remoteok_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
             posting.posted_precision, posting.description,
             description_format="html", source_details=posting.source_details,
         ))
+    return jobs
+
+
+def himalayas_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
+    jobs = []
+    with requests.Session() as session:
+        for page in range(1, 4):
+            postings = himalayas_feed.search_india_page(session, page)
+            if not postings:
+                break
+            for posting in postings:
+                posted_at = (
+                    dt.datetime.fromtimestamp(posting.updated_at, tz=UTC)
+                    if posting.updated_at else None
+                )
+                jobs.append(normalize_job(
+                    "himalayas", posting.guid, posting.company, posting.title,
+                    "Remote, India", posting.application_url, posted_at,
+                    "minute" if posted_at else "unknown", posting.description,
+                    description_format="markdown",
+                    source_details={"expires_at": posting.expires_at, "board": "himalayas"},
+                ))
     return jobs
 
 
@@ -10059,9 +10421,33 @@ def require_authenticated(
         yield user
 
 
+def _enforce_member_action_limit(
+    user: dict[str, Any],
+    action: str,
+    *,
+    limit: int,
+    window_seconds: int = 3600,
+    detail: str,
+) -> None:
+    if auth.consume_user_action(DB_PATH, int(user["id"]), action, limit, window_seconds):
+        return
+    retry_after = max(1, int(window_seconds - (time.time() % window_seconds)))
+    raise HTTPException(
+        status_code=429,
+        detail=detail,
+        headers={"Retry-After": str(retry_after)},
+    )
+
+
 def require_admin(
+    request: Request,
     user: dict[str, Any] = Depends(require_authenticated),
 ) -> dict[str, Any]:
+    if getattr(request.state, "auth_method", "") == "clerk":
+        raise HTTPException(
+            status_code=401,
+            detail={"code": "admin_login_required", "login_url": "/admin/login"},
+        )
     if user["role"] != "admin":
         raise HTTPException(status_code=403, detail="Administrator access required.")
     return user
@@ -10082,7 +10468,7 @@ def auth_login(payload: AuthLoginRequest, request: Request, response: Response):
         pass
 
     user = auth.verify_user(DB_PATH, email, payload.password)
-    if user is None:
+    if user is None or user["role"] == "admin":
         raise HTTPException(status_code=401, detail="Invalid email or password.")
     with _posthog_user_context(user):
         auth.record_login_attempt(DB_PATH, email, client_ip, success=True)
@@ -10093,6 +10479,94 @@ def auth_login(payload: AuthLoginRequest, request: Request, response: Response):
         # A successful login replaces any browser session cookie already presented.
         _issue_user_session(request, response, user)
         return {"user": user}
+
+
+@app.post("/api/admin/auth/login")
+def admin_auth_login(payload: AuthLoginRequest, request: Request, response: Response):
+    """Authenticate local admin credentials; Clerk remains the member sign-in."""
+    _validate_auth_origin(request)
+    client_ip = request.client.host if request.client else "unknown"
+    email = payload.email.strip().lower()
+    try:
+        if auth.begin_login_attempt(DB_PATH, email, client_ip):
+            raise HTTPException(status_code=429, detail="Too many sign-in attempts. Try again later.")
+    except ValueError:
+        pass
+
+    user = auth.verify_user(DB_PATH, email, payload.password)
+    if user is None or user["role"] != "admin":
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+
+    auth.record_login_attempt(DB_PATH, email, client_ip, success=True)
+    _issue_user_session(request, response, user)
+    _capture_posthog_event(
+        "user_logged_in", properties={"authentication_method": "admin_password"}
+    )
+    return {"user": user}
+
+
+@app.post("/api/auth/signup", status_code=201)
+def auth_signup(payload: AuthSignupRequest, request: Request, response: Response):
+    """Create a member account and issue a session for the required first-run setup."""
+    _validate_auth_origin(request)
+    client_ip = request.client.host if request.client else "unknown"
+    if not candidate_profile.allow_signup_attempt(DB_PATH, client_ip):
+        raise HTTPException(status_code=429, detail="Too many account creation attempts. Try again later.")
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="Enter your name.")
+    try:
+        user = auth.create_user(DB_PATH, payload.email, payload.password, role="user")
+    except ValueError as exc:
+        if "already exists" in str(exc).lower():
+            raise HTTPException(
+                status_code=409,
+                detail="An account with this email already exists. Sign in or reset your password.",
+            ) from None
+        raise HTTPException(status_code=422, detail="Enter a valid email and password.") from None
+    with _posthog_user_context(user):
+        candidate_profile.ensure_profile(DB_PATH, user["id"], display_name=name, required=True)
+        user_preferences.ensure_user_preferences(DB_PATH, user["id"])
+        _capture_posthog_event("user_signed_up")
+        _issue_user_session(request, response, user)
+        return {"user": user, "onboarding_required": True}
+
+
+@app.post("/api/auth/password-reset/request", status_code=202)
+def auth_password_reset_request(payload: PasswordResetRequest, request: Request):
+    _validate_auth_origin(request)
+    if not auth.password_reset_email_configured():
+        raise HTTPException(
+            status_code=503,
+            detail="Password reset email is not configured. Contact the administrator.",
+        )
+    client_ip = request.client.host if request.client else "unknown"
+    if not auth.allow_password_reset_request(DB_PATH, payload.email, client_ip):
+        return {"message": "If the account exists, a reset link will be sent shortly."}
+    issued = auth.create_password_reset_token(DB_PATH, payload.email)
+    if issued is not None:
+        recipient, token = issued
+        expected = _expected_login_origin(request)
+        origin = f"{expected.scheme}://{expected.netloc}"
+        reset_url = f"{origin}/dashboard/#reset-password={token}"
+        try:
+            auth.send_password_reset_email(recipient, reset_url)
+        except Exception as exc:
+            auth.discard_password_reset_token(DB_PATH, token)
+            log.error("password reset email delivery failed error_type=%s", type(exc).__name__)
+            raise HTTPException(
+                status_code=503,
+                detail="The reset email could not be sent. Please try again later.",
+            ) from None
+    return {"message": "If the account exists, a reset link will be sent shortly."}
+
+
+@app.post("/api/auth/password-reset/confirm")
+def auth_password_reset_confirm(payload: PasswordResetConfirm, request: Request):
+    _validate_auth_origin(request)
+    if not auth.complete_password_reset(DB_PATH, payload.token, payload.password):
+        raise HTTPException(status_code=400, detail="This reset link is invalid or expired. Request a new one.")
+    return {"message": "Password updated. Sign in with your new password."}
 
 
 @app.post("/api/auth/signup", status_code=201)
@@ -10654,6 +11128,7 @@ async def parse_user_resume(
     """Parse an optional resume into suggestions; never persist the uploaded file or preferences."""
     if user["role"] == "admin":
         raise HTTPException(status_code=403, detail="Resume-assisted preferences are for member accounts.")
+    _enforce_member_action_limit(user, "profile_import", limit=20, detail="You've reached the hourly profile import limit. Please try again later.")
     filename = file.filename or "resume"
     suffix = Path(filename).suffix.lower()
     allowed_types = {
@@ -10761,6 +11236,10 @@ async def parse_onboarding_resume(
 ):
     if user["role"] != "user" or not candidate_profile.onboarding_state(DB_PATH, user["id"])["required"]:
         raise HTTPException(status_code=409, detail="This account is not awaiting profile setup.")
+    _enforce_member_action_limit(
+        user, "profile_import", limit=20,
+        detail="You've reached the hourly profile import limit. Please try again later.",
+    )
     filename = file.filename or "resume"
     suffix = Path(filename).suffix.lower()
     allowed_types = {
@@ -10806,6 +11285,10 @@ def submit_profile_taxonomy_request(
 ):
     if user.get("role") != "user":
         raise HTTPException(status_code=403, detail="Only member accounts can submit catalog suggestions.")
+    _enforce_member_action_limit(
+        user, "taxonomy_suggestion", limit=30,
+        detail="You've reached the hourly suggestion limit. Please try again later.",
+    )
     kind, label = payload.get("kind"), payload.get("label")
     if not isinstance(kind, str) or not isinstance(label, str):
         raise HTTPException(status_code=422, detail="Provide a catalog kind and suggested value.")
@@ -10813,6 +11296,81 @@ def submit_profile_taxonomy_request(
         return {"request": profile_taxonomy.submit_request(DB_PATH, int(user["id"]), kind, label)}
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get("/api/profile-taxonomy/role-title-phrases")
+def read_member_role_title_phrases(
+    category: str,
+    user: dict[str, Any] = Depends(require_authenticated),
+):
+    if user.get("role") != "user":
+        raise HTTPException(status_code=403, detail="This title guide is for member accounts.")
+    data = profile_taxonomy.list_role_title_phrases(DB_PATH, category, int(user["id"]))
+    if not data:
+        raise HTTPException(status_code=404, detail="Job category not found.")
+    data["automatic_examples"] = _recent_role_title_examples(data["category"]["label"])
+    return data
+
+
+def _recent_role_title_examples(category: str, limit: int = 12) -> list[str]:
+    """Show recent public job titles that the same classifier assigns here."""
+    try:
+        categories = _supported_feed_role_categories()
+        mappings = profile_taxonomy.list_enabled_role_title_mappings(DB_PATH)
+        with connect_sqlite(DB_PATH) as conn:
+            rows = conn.execute("""
+                SELECT title,description,source_details_json
+                FROM jobs
+                WHERE source_owner_user_id IS NULL AND trim(title)!=''
+                ORDER BY last_seen_at DESC
+                LIMIT 1200
+            """).fetchall()
+    except sqlite3.Error:
+        return []
+
+    examples: list[str] = []
+    seen: set[str] = set()
+    for title, description, source_details in rows:
+        label = _feed_role_category(
+            str(title or ""), categories, mappings,
+            _role_classification_evidence(source_details, str(description or "")),
+        )
+        key = str(title or "").strip().casefold()
+        if key and key not in seen and _role_category_matches(label, [category]):
+            seen.add(key)
+            examples.append(str(title).strip())
+            if len(examples) >= max(1, min(limit, 20)):
+                break
+    return examples
+
+
+@app.post("/api/profile-taxonomy/role-title-suggestions")
+def submit_member_role_title_suggestion(
+    payload: dict[str, Any],
+    background_tasks: BackgroundTasks,
+    user: dict[str, Any] = Depends(require_authenticated),
+):
+    if user.get("role") != "user":
+        raise HTTPException(status_code=403, detail="Only members can suggest personal title phrases.")
+    _enforce_member_action_limit(user, "taxonomy_suggestion", limit=30, detail="You've reached the hourly suggestion limit. Please try again later.")
+    if set(payload) != {"category", "title"} or not all(isinstance(payload[key], str) for key in payload):
+        raise HTTPException(status_code=422, detail="Provide a selected category and job title phrase.")
+    category = payload["category"]
+    data = profile_taxonomy.list_role_title_phrases(DB_PATH, category, int(user["id"]))
+    if not data:
+        raise HTTPException(status_code=422, detail="Choose an enabled job category.")
+    try:
+        suggestion = profile_taxonomy.submit_role_title_suggestion(
+            DB_PATH, int(user["id"]), data["category"]["id"], payload["title"]
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not suggestion.get("already_global"):
+        preferences = user_preferences.get_user_preferences(DB_PATH, int(user["id"]))
+        background_tasks.add_task(refresh_user_job_evaluations, int(user["id"]), preferences)
+    return {"suggestion": suggestion, "active_for_you": True}
+
+
 
 
 @app.get("/api/admin/profile-taxonomy/requests", dependencies=[Depends(require_admin)])
@@ -10890,6 +11448,57 @@ def update_admin_profile_taxonomy_item(item_id: str, payload: dict[str, Any]):
     if not item:
         raise HTTPException(status_code=404, detail="Taxonomy item not found.")
     return {"item": item}
+
+
+@app.get("/api/admin/profile-taxonomy/role-title-mappings", dependencies=[Depends(require_admin)])
+def read_admin_role_title_mappings():
+    return profile_taxonomy.list_role_title_mappings(DB_PATH)
+
+
+@app.post("/api/admin/profile-taxonomy/role-title-mappings", dependencies=[Depends(require_admin)])
+def create_admin_role_title_mapping(payload: dict[str, Any]):
+    if set(payload) != {"category_id", "title"} or not all(isinstance(payload[key], str) for key in payload):
+        raise HTTPException(status_code=422, detail="Provide a category ID and job title phrase.")
+    try:
+        return {"mapping": profile_taxonomy.add_role_title_mapping(DB_PATH, payload["category_id"], payload["title"])}
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.delete("/api/admin/profile-taxonomy/role-title-mappings/{mapping_id}", dependencies=[Depends(require_admin)])
+def delete_admin_role_title_mapping(mapping_id: str):
+    if not profile_taxonomy.delete_role_title_mapping(DB_PATH, mapping_id):
+        raise HTTPException(status_code=404, detail="Title mapping not found.")
+    return {"deleted": True}
+
+
+@app.get("/api/admin/profile-taxonomy/role-title-suggestions", dependencies=[Depends(require_admin)])
+def read_admin_role_title_suggestions(limit: int = 100):
+    return {"suggestions": profile_taxonomy.list_role_title_suggestions(DB_PATH, limit)}
+
+
+@app.post("/api/admin/profile-taxonomy/role-title-suggestions/{suggestion_id}/review", dependencies=[Depends(require_admin)])
+def review_admin_role_title_suggestion(
+    suggestion_id: str,
+    payload: dict[str, Any],
+    background_tasks: BackgroundTasks,
+    user: dict[str, Any] = Depends(require_admin),
+):
+    if set(payload) != {"action"} or payload.get("action") not in {"approve", "reject"}:
+        raise HTTPException(status_code=422, detail="Choose approve or reject.")
+    try:
+        result = profile_taxonomy.review_role_title_suggestion(
+            DB_PATH, suggestion_id, int(user["id"]), approve=payload["action"] == "approve"
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not result:
+        raise HTTPException(status_code=404, detail="Title suggestion not found.")
+    if payload["action"] == "approve":
+        background_tasks.add_task(refresh_configured_user_evaluations)
+    return {"suggestion": result}
+
+
 
 
 @app.post("/api/onboarding/linkedin")
@@ -13665,11 +14274,144 @@ def _feed_work_mode(description: str, details: dict | str | None, location: str)
 
 
 _JOB_ROLE_CATEGORIES = (
-    "Backend", "Frontend", "Full Stack", "Mobile", "Engineering", "Data & AI", "DevOps & SRE", "QA & Testing", "Security",
-    "Product", "Design", "Sales", "Marketing", "Customer Success",
-    "Business & Finance", "Operations", "HR & Recruiting", "Support",
-    "Research", "Other",
+    "Software Development", "Backend", "Frontend", "Full Stack", "Mobile",
+    "Data Engineering", "Data Science & Analytics", "AI & Machine Learning",
+    "DevOps & SRE", "Cloud & Platform Engineering", "QA & Test Engineering",
+    "Cybersecurity", "IT Support & Systems Administration", "Network Engineering",
+    "Database Administration", "Civil Engineering", "Mechanical Engineering",
+    "Electrical & Electronics Engineering", "Chemical & Process Engineering",
+    "Industrial & Manufacturing Engineering", "Environmental Engineering",
+    "Biomedical Engineering", "Aerospace Engineering", "Automotive Engineering",
+    "Robotics & Mechatronics", "Architecture & Building Design", "Solutions Architecture", "Product Management",
+    "Project & Program Management", "UX/UI Design", "Graphic & Visual Design",
+    "Sales & Business Development", "Marketing & Communications", "Customer Success",
+    "Customer Support", "Finance & Accounting", "Business Analysis",
+    "Human Resources & Recruiting", "Operations & Supply Chain",
+    "Research & Laboratory Science", "Healthcare & Clinical", "Education & Teaching",
+    "Legal", "Construction & Skilled Trades", "Retail & Hospitality",
+    "Engineering (Unspecified)",
+    # Keep the original categories enabled for saved profiles and older URLs.
+    "Engineering", "Data & AI", "QA & Testing", "Security", "Product", "Design",
+    "Sales", "Marketing", "Business & Finance", "Operations", "HR & Recruiting",
+    "Support", "Research", "Other",
 )
+
+_LEGACY_ROLE_CATEGORY_CHILDREN = {
+    "engineering": {"Engineering (Unspecified)"},
+    "data & ai": {"Data Engineering", "Data Science & Analytics", "AI & Machine Learning"},
+    "qa & testing": {"QA & Test Engineering"},
+    "security": {"Cybersecurity"},
+    "product": {"Product Management"},
+    "design": {"UX/UI Design", "Graphic & Visual Design"},
+    "sales": {"Sales & Business Development"},
+    "marketing": {"Marketing & Communications"},
+    "business & finance": {"Finance & Accounting", "Business Analysis"},
+    "operations": {"Operations & Supply Chain"},
+    "hr & recruiting": {"Human Resources & Recruiting"},
+    "support": {"Customer Support", "IT Support & Systems Administration"},
+    "research": {"Research & Laboratory Science"},
+}
+_LEGACY_JOB_ROLE_CATEGORIES = frozenset({
+    "engineering", "data & ai", "qa & testing", "security", "product", "design",
+    "sales", "marketing", "business & finance", "operations", "hr & recruiting",
+    "support", "research",
+})
+
+_ROLE_TITLE_RULES = (
+    ("Full Stack", r"\b(full[ -]?stack|fullstack)\b"),
+    ("Frontend", r"\b(front[ -]?end|ui engineer|web ui)\b"),
+    ("Backend", r"\b(back[ -]?end|server[ -]?side)\b"),
+    ("Mobile", r"\b(mobile (?:app(?:lication)? )?(?:developer|engineer)|android (?:developer|engineer)|ios (?:developer|engineer)|react native (?:developer|engineer))\b"),
+    ("Data Engineering", r"\b(data engineer|data platform engineer|etl developer)\b"),
+    ("AI & Machine Learning", r"\b(machine learning|\bml engineer|artificial intelligence|ai engineer|deep learning|nlp engineer)\b"),
+    ("Data Science & Analytics", r"\b(data scientist|analytics engineer|data analyst|business intelligence analyst|bi analyst)\b"),
+    ("Cloud & Platform Engineering", r"\b(cloud engineer|cloud architect|platform engineer|cloud support engineer)\b"),
+    ("DevOps & SRE", r"\b(devops|site reliability|\bsre\b|release engineer|build and release engineer)\b"),
+    ("QA & Test Engineering", r"\b(qa engineer|qa analyst|software quality engineer|quality assurance|test engineer|software tester|test automation|automation test)\b"),
+    ("Cybersecurity", r"\b(cyber ?security|information security|\binfosec\b|penetration tester|security analyst|security engineer)\b"),
+    ("Database Administration", r"\b(database administrator|database engineer|database developer|\bdba\b)\b"),
+    ("Network Engineering", r"\b(network engineer|network architect|network administrator)\b"),
+    ("IT Support & Systems Administration", r"\b(it support|technical support engineer|support engineer|systems administrator|system administrator|help ?desk|service desk|desktop support)\b"),
+    ("Civil Engineering", r"\b(civil engineer|structural engineer|transportation engineer|geotechnical engineer|construction engineer)\b"),
+    ("Mechanical Engineering", r"\b(mechanical engineer|hvac engineer|thermal engineer|manufacturing design engineer)\b"),
+    ("Electrical & Electronics Engineering", r"\b(electrical engineer|electronics engineer|electrical design engineer|power systems engineer|hardware engineer)\b"),
+    ("Chemical & Process Engineering", r"\b(chemical engineer|chemical process engineer|process safety engineer)\b"),
+    ("Industrial & Manufacturing Engineering", r"\b(industrial engineer|manufacturing engineer|production engineer)\b"),
+    ("Environmental Engineering", r"\b(environmental engineer|water resources engineer|sustainability engineer)\b"),
+    ("Biomedical Engineering", r"\b(biomedical engineer|biomedical engineering|medical device engineer|clinical engineer)\b"),
+    ("Aerospace Engineering", r"\b(aerospace engineer|aeronautical engineer|aviation engineer|propulsion engineer)\b"),
+    ("Automotive Engineering", r"\b(automotive engineer|vehicle systems engineer|ev powertrain engineer)\b"),
+    ("Robotics & Mechatronics", r"\b(robotics engineer|roboticist|mechatronics engineer|controls engineer)\b"),
+    ("Solutions Architecture", r"\b(solution architect|solutions architect|enterprise architect|software architect)\b"),
+    ("Architecture & Building Design", r"\b(architect|architectural designer|building designer)\b"),
+    ("Software Development", r"\b(software engineer|software developer|application developer|application engineer|programmer|web developer)\b"),
+    ("Product Management", r"\b(product manager|product owner|product management)\b"),
+    ("Project & Program Management", r"\b(project manager|program manager|programme manager|project coordinator|program coordinator)\b"),
+    ("UX/UI Design", r"\b(ux designer|ui designer|ux researcher|product designer|interaction designer|user experience designer)\b"),
+    ("Graphic & Visual Design", r"\b(graphic designer|visual designer|brand designer|motion designer)\b"),
+    ("Finance & Accounting", r"\b(accountant|accounting|financial analyst|finance analyst|auditor|bookkeeper|payroll specialist|tax analyst)\b"),
+    ("Business Analysis", r"\b(business analyst|business systems analyst|requirements analyst|process analyst)\b"),
+    ("Sales & Business Development", r"\b(sales|account executive|business development|presales|pre[ -]?sales)\b"),
+    ("Marketing & Communications", r"\b(marketing|communications|public relations|\bpr manager|growth marketer|content strategist|seo specialist)\b"),
+    ("Customer Success", r"\b(customer success|client success|implementation specialist|customer onboarding)\b"),
+    ("Customer Support", r"\b(customer support(?: engineer)?|customer service|customer care|support representative|call center)\b"),
+    ("Human Resources & Recruiting", r"\b(recruiter|talent acquisition|human resources|hr manager|hr business partner|people operations|people partner)\b"),
+    ("Operations & Supply Chain", r"\b(operations|supply chain|logistics|procurement|inventory|warehouse manager)\b"),
+    ("Research & Laboratory Science", r"\b(research scientist|research associate|laboratory scientist|lab technician|researcher|laboratory researcher)\b"),
+    ("Healthcare & Clinical", r"\b(nurse|physician|doctor|clinician|clinical coordinator|medical assistant|pharmacist|therapist)\b"),
+    ("Education & Teaching", r"\b(teacher|educator|instructor|lecturer|professor|tutor|curriculum developer)\b"),
+    ("Legal", r"\b(attorney|lawyer|legal counsel|paralegal|legal assistant|solicitor)\b"),
+    ("Construction & Skilled Trades", r"\b(electrician|plumber|carpenter|welder|machinist|equipment operator|construction worker|site supervisor)\b"),
+    ("Retail & Hospitality", r"\b(retail associate|store manager|hospitality|hotel|restaurant|chef|server|guest services)\b"),
+)
+
+_ROLE_DESCRIPTION_EVIDENCE = {
+    "Software Development": ((3, r"software (?:development|engineering)|application development|microservices"), (2, r"rest api|web application|backend services|frontend application"), (2, r"python|java|javascript|typescript|c\+\+|php|ruby|golang|rust"), (2, r"react|angular|vue|node\.js|django|spring boot|fastapi|\.net")),
+    "Backend": ((3, r"server[- ]side|backend services|api development|distributed systems"), (2, r"database schema|microservices|rest api|graphql")),
+    "Frontend": ((3, r"frontend application|user interface development|web ui"), (2, r"react|angular|vue\.js|css|html|accessibility")),
+    "Full Stack": ((4, r"full[- ]stack|end[- ]to[- ]end web application"),),
+    "Mobile": ((4, r"ios and android|mobile application development|mobile app development"), (2, r"swift|kotlin|react native|flutter")),
+    "Data Engineering": ((4, r"data pipeline|etl/elt|data warehouse|lakehouse"), (2, r"apache spark|airflow|dbt|kafka")),
+    "Data Science & Analytics": ((4, r"statistical modeling|business intelligence|data visualization|predictive analytics"), (2, r"tableau|power bi|look(er)?|sql|experimentation")),
+    "AI & Machine Learning": ((4, r"machine learning|deep learning|large language model|neural network"), (3, r"pytorch|tensorflow|computer vision|natural language processing")),
+    "Cloud & Platform Engineering": ((4, r"cloud architecture|cloud infrastructure|cloud migration"), (2, r"aws|azure|google cloud|terraform|kubernetes")),
+    "DevOps & SRE": ((4, r"site reliability|infrastructure as code|continuous integration|continuous delivery|ci/cd|observability"), (2, r"kubernetes|terraform|on[- ]call|deployment automation")),
+    "QA & Test Engineering": ((4, r"test automation|automated testing|quality assurance|software testing"), (2, r"selenium|playwright|cypress|pytest|junit")),
+    "Cybersecurity": ((4, r"penetration testing|security operations|threat detection|incident response|siem"), (2, r"vulnerability management|identity and access management|iam|security controls")),
+    "IT Support & Systems Administration": ((4, r"help desk|service desk|desktop support|end-user support|active directory"), (2, r"troubleshooting|ticketing system|endpoint management|it support")),
+    "Network Engineering": ((4, r"network architecture|routing and switching|network security|wireless network"), (2, r"tcp/ip|dns|firewall|cisco|network monitoring")),
+    "Database Administration": ((4, r"database administration|database performance tuning|database backup and recovery"), (2, r"oracle database|postgresql|sql server|database replication")),
+    "Civil Engineering": ((4, r"structural design|civil infrastructure|site engineering|transportation engineering"), (2, r"autocad civil 3d|surveying|concrete|geotechnical|revit")),
+    "Mechanical Engineering": ((4, r"mechanical design|hvac systems|thermal systems|product mechanical design"), (3, r"solidworks|gd&t|thermodynamics|cad")),
+    "Electrical & Electronics Engineering": ((4, r"circuit design|power systems|electrical design|pcb design"), (2, r"plc|scada|electronics|embedded hardware")),
+    "Chemical & Process Engineering": ((4, r"chemical process|process engineering|process plant|mass transfer|distillation"), (2, r"process safety|chemical production|reaction engineering")),
+    "Industrial & Manufacturing Engineering": ((4, r"lean manufacturing|manufacturing process|production line|six sigma"), (2, r"continuous improvement|factory operations|quality systems")),
+    "Environmental Engineering": ((4, r"environmental impact|environmental remediation|water treatment|wastewater"), (2, r"sustainability|environmental compliance|air quality")),
+    "Biomedical Engineering": ((4, r"medical device|biomedical|clinical engineering|biomaterials"), (2, r"medical equipment|device validation|biomechanics")),
+    "Aerospace Engineering": ((4, r"aerospace|aerodynamics|aircraft design|propulsion systems"), (2, r"flight systems|avionics|spacecraft")),
+    "Automotive Engineering": ((4, r"automotive|vehicle systems|ev powertrain|automotive electronics"), (2, r"vehicle design|battery systems|automotive manufacturing")),
+    "Robotics & Mechatronics": ((4, r"robotics|mechatronics|robotic systems|motion control"), (2, r"ros|control systems|autonomous systems")),
+    "Architecture & Building Design": ((4, r"building design|architectural design|building plans|revit architecture"), (2, r"bim|autocad|building codes|construction documents")),
+    "Solutions Architecture": ((4, r"solution architecture|enterprise architecture|technical architecture"), (2, r"system integration|architecture diagrams|cloud architecture|technical design")),
+    "Product Management": ((4, r"product roadmap|product strategy|product requirements|product backlog"), (2, r"prioritization|user stories|market research|product launch")),
+    "Project & Program Management": ((4, r"project plan|program delivery|project schedule|project budget"), (2, r"pmp|risk register|cross-functional delivery|stakeholder management")),
+    "UX/UI Design": ((4, r"user research|usability testing|interaction design|user experience"), (2, r"wireframes|prototypes|figma|design systems")),
+    "Graphic & Visual Design": ((4, r"brand identity|visual communication|graphic design|marketing collateral"), (2, r"adobe creative suite|illustration|typography|motion graphics")),
+    "Sales & Business Development": ((4, r"sales quota|sales pipeline|new business development|prospecting"), (2, r"crm|account executive|revenue growth|lead generation")),
+    "Marketing & Communications": ((4, r"demand generation|marketing campaigns|content strategy|public relations"), (2, r"seo|sem|social media|brand awareness|communications")),
+    "Customer Success": ((4, r"customer onboarding|customer adoption|renewals|churn reduction"), (2, r"customer health|account retention|customer success")),
+    "Customer Support": ((4, r"customer inquiries|customer complaints|support tickets|customer service"), (2, r"zendesk|troubleshooting|case resolution|service level")),
+    "Finance & Accounting": ((4, r"financial reporting|general ledger|accounts payable|accounts receivable|gaap"), (2, r"budgeting|forecasting|reconciliation|tax compliance")),
+    "Business Analysis": ((4, r"business requirements|requirements gathering|process mapping|business process analysis"), (2, r"use cases|user stories|stakeholder interviews|functional specifications")),
+    "Human Resources & Recruiting": ((4, r"talent acquisition|employee relations|recruitment process|workforce planning"), (2, r"applicant tracking system|ats|human resources|onboarding employees")),
+    "Operations & Supply Chain": ((4, r"supply chain|inventory management|logistics operations|procurement"), (2, r"warehouse|vendor management|demand planning|distribution")),
+    "Research & Laboratory Science": ((4, r"laboratory research|experimental design|scientific research|peer-reviewed publications"), (2, r"laboratory|research methods|sample analysis|scientific experiments")),
+    "Healthcare & Clinical": ((4, r"patient care|clinical practice|patient outcomes|clinical procedures"), (2, r"nursing|medical records|healthcare|clinical trial")),
+    "Education & Teaching": ((4, r"lesson planning|classroom instruction|curriculum development|student assessment"), (2, r"teaching|educational program|learning outcomes|instruction")),
+    "Legal": ((4, r"legal research|litigation|contract drafting|legal counsel"), (2, r"regulatory compliance|case law|legal documents|law degree")),
+    "Construction & Skilled Trades": ((4, r"construction site|building trades|equipment installation|trade certification"), (2, r"electrical wiring|plumbing|carpentry|welding|jobsite safety")),
+    "Retail & Hospitality": ((4, r"guest services|hotel operations|restaurant operations|point of sale"), (2, r"retail store|food service|front of house|merchandising")),
+}
 
 
 def _supported_feed_role_categories() -> list[str]:
@@ -13698,54 +14440,136 @@ def _validated_feed_role_categories(value: str, categories: list[str]) -> list[s
 
 def _add_feed_role_category_filter(conditions: list[str], params: dict, selected: list[str]) -> None:
     if selected:
+        expanded = list(selected)
+        for category in selected:
+            expanded.extend(sorted(_LEGACY_ROLE_CATEGORY_CHILDREN.get(category.casefold(), ()), key=str.casefold))
+            expanded.extend(
+                legacy for legacy, children in _LEGACY_ROLE_CATEGORY_CHILDREN.items()
+                if category.casefold() in {child.casefold() for child in children}
+            )
+        expanded = list(dict.fromkeys(expanded))
         placeholders = []
-        for index, category in enumerate(selected):
+        for index, category in enumerate(expanded):
             key = f"role_category_{index}"
             params[key] = category
             placeholders.append(f":{key}")
-        conditions.append(f"feed_role_category(j.title) IN ({', '.join(placeholders)})")
+        conditions.append(f"feed_role_category(j.title, j.description, j.source_details_json) IN ({', '.join(placeholders)})")
 
 
-def _feed_role_category(title: str, categories: list[str] | None = None) -> str:
+def _role_category_matches(category: str, selected: list[str]) -> bool:
+    normalized = str(category or "").casefold()
+    selected_labels = {str(value).casefold() for value in selected}
+    if normalized in selected_labels:
+        return True
+    if normalized in _LEGACY_ROLE_CATEGORY_CHILDREN and selected_labels.intersection(
+        child.casefold() for child in _LEGACY_ROLE_CATEGORY_CHILDREN[normalized]
+    ):
+        return True
+    return any(
+        normalized in {child.casefold() for child in _LEGACY_ROLE_CATEGORY_CHILDREN.get(value, ())}
+        for value in selected_labels
+    )
+
+
+def _role_classification_evidence(source_details: Any, description: str = "") -> str:
+    details = source_details if isinstance(source_details, dict) else _job_source_details(
+        {"source_details_json": source_details}
+    )
+    structured = []
+    for key in ("key_skills", "department", "function"):
+        value = details.get(key)
+        if isinstance(value, list):
+            structured.extend(str(item) for item in value if isinstance(item, str))
+        elif isinstance(value, str):
+            structured.append(value)
+    return " ".join((*structured, str(description or "")))
+
+
+def _feed_role_category(
+    title: str,
+    categories: list[str] | None = None,
+    title_mappings: list[dict[str, str]] | None = None,
+    description: str = "",
+) -> str:
     value = re.sub(r"[^a-z0-9+#./ -]+", " ", str(title or "").casefold())
+    value = re.sub(r"\s+", " ", value).strip()
     category_labels = categories or list(_JOB_ROLE_CATEGORIES)
-    builtins = {label.casefold() for label in _JOB_ROLE_CATEGORIES}
-    custom_labels = sorted(
-        (label for label in category_labels if label.casefold() not in builtins and label.casefold() != "other"),
+    enabled_categories = {label.casefold(): label for label in category_labels}
+
+    def enabled(label: str) -> str:
+        return enabled_categories.get(label.casefold(), "")
+
+    for mapping in title_mappings or ():
+        category = enabled(str(mapping.get("category") or ""))
+        phrase = re.sub(r"[^a-z0-9+#./ -]+", " ", str(mapping.get("title") or "").casefold())
+        phrase = re.sub(r"\s+", " ", phrase).strip()
+        if category and phrase:
+            pattern = r"(?<![\w])" + re.escape(phrase).replace(r"\ ", r"\s+") + r"(?![\w])"
+            if re.search(pattern, value):
+                return category
+
+    specific_labels = sorted(
+        (label for label in category_labels
+         if label.casefold() != "other" and label.casefold() not in _LEGACY_JOB_ROLE_CATEGORIES),
         key=lambda label: len(label), reverse=True,
     )
-    for label in custom_labels:
+    for label in specific_labels:
         phrase = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9+#./ -]+", " ", label.casefold())).strip()
         if not phrase:
             continue
         pattern = r"(?<![\w])" + re.escape(phrase).replace(r"\ ", r"\s+") + r"(?![\w])"
         if re.search(pattern, value):
             return label
-    rules = (
-        ("Full Stack", r"\b(full.?stack|fullstack)\b"),
-        ("Backend", r"\b(back.?end|server.?side)\b"),
-        ("Frontend", r"\b(front.?end|front.?end|ui engineer|web ui)\b"),
-        ("Mobile", r"\b(mobile|android|ios)\b"),
-        ("DevOps & SRE", r"\b(devops|sre|site reliability|platform|cloud|infrastructure|build engineer)\b"),
-        ("QA & Testing", r"\b(qa|quality assurance|test engineer|testing|automation test)\b"),
-        ("Data & AI", r"\b(data|machine learning|\bml\b|\bai\b|analytics|bi engineer|data scientist)\b"),
-        ("Security", r"\b(security|cybersecurity|infosec)\b"),
-        ("Product", r"\b(product manager|product owner|product management)\b"),
-        ("Design", r"\b(design|ux|ui/ux|user experience)\b"),
-        ("Sales", r"\b(sales|account executive|business development|presales|pre sales)\b"),
-        ("Marketing", r"\b(marketing|communications|growth marketing)\b"),
-        ("Customer Success", r"\b(customer success|customer experience|client success)\b"),
-        ("Business & Finance", r"\b(finance|accounting|business analyst|financial|risk analyst)\b"),
-        ("HR & Recruiting", r"\b(recruit|talent acquisition|human resources|\bhr\b)\b"),
-        ("Operations", r"\b(operations|program manager|project manager|supply chain)\b"),
-        ("Support", r"\b(support|help desk|service desk|technical assistance)\b"),
-        ("Research", r"\b(research|scientist)\b"),
-        ("Engineering", r"\b(engineer|developer|programmer|software|backend|back-end|frontend|front-end|full.?stack|mobile|web)\b"),
+
+    for category, pattern in _ROLE_TITLE_RULES:
+        label = enabled(category)
+        if label and re.search(pattern, value):
+            return label
+
+    vague_title = re.search(
+        r"\b(engineer|engineering|analyst|manager|specialist|associate|coordinator|consultant|"
+        r"scientist|architect|technician|developer|programmer|officer|executive|administrator|"
+        r"admin|lead|director|professional|representative|agent|assistant|operator|worker|"
+        r"advisor|adviser|clerk|support)\b",
+        value,
     )
-    for category, pattern in rules:
-        if re.search(pattern, value):
-            return category
-    return "Other" if value.strip() else "Other"
+    if not vague_title:
+        return enabled("Other") or "Other"
+
+    # Description-based inference is used only after specific title evidence
+    # and requires a clear score lead to avoid turning incidental JD terms
+    # into a confident occupation label.
+    evidence = re.sub(r"[^a-z0-9+#./ -]+", " ", str(description or "")[:12000].casefold())
+    evidence = re.sub(r"\s+", " ", evidence).strip()
+    ranked = []
+    for category, signals in _ROLE_DESCRIPTION_EVIDENCE.items():
+        label = enabled(category)
+        if not label:
+            continue
+        score = sum(weight for weight, pattern in signals if re.search(pattern, evidence))
+        if score:
+            ranked.append((score, label))
+    ranked.sort(key=lambda item: (-item[0], item[1].casefold()))
+    if ranked and ranked[0][0] >= 4 and (len(ranked) == 1 or ranked[0][0] - ranked[1][0] >= 2):
+        return ranked[0][1]
+
+    # Generic labels such as "Engineer", "Analyst", and "Manager" do not
+    # identify an occupation family by themselves. Keep them discoverable as
+    # unclassified unless the title at least establishes engineering work.
+    if enabled("Engineering (Unspecified)") and re.search(r"\b(engineer|engineering)\b", value):
+        return enabled("Engineering (Unspecified)")
+    return enabled("Other") or "Other"
+
+
+def _feed_job_role_category(
+    title: str,
+    description: str,
+    source_details_json: str | dict | None,
+    categories: list[str],
+    title_mappings: list[dict[str, str]],
+) -> str:
+    evidence = _role_classification_evidence(source_details_json, description)
+    return _feed_role_category(title, categories, title_mappings, evidence)
 
 
 _EXPERIENCE_BANDS = {"entry", "junior", "mid", "senior", "unknown"}
@@ -14398,6 +15222,7 @@ def daily_summary(user: dict[str, Any] = Depends(require_authenticated)):
 @app.get("/api/jobs/{job_id}")
 def job_detail(
     job_id: int,
+    background_tasks: BackgroundTasks,
     user: dict[str, Any] = Depends(require_authenticated),
 ):
     preferences = user_preferences.get_user_preferences(DB_PATH, user["id"])
@@ -14430,6 +15255,8 @@ def job_detail(
     if not row:
         raise HTTPException(status_code=404, detail="Job not found")
     result = dict(row)
+    if _hydrate_linkedin_detail_for_response(result, int(user["id"]), preferences):
+        background_tasks.add_task(refresh_configured_user_evaluations, [int(job_id)])
     _serialize_job_description(result)
     result.pop("source_details_json", None)
     use_admin_evaluation = (
@@ -14483,8 +15310,33 @@ def job_detail(
         result["match_reasons"] = []
     return result
 
+def _local_admin_session(request: Request) -> dict[str, Any] | None:
+    user = auth.get_session_user(DB_PATH, request.cookies.get(SESSION_COOKIE_NAME, ""))
+    return user if user is not None and user["role"] == "admin" else None
+
+
+@app.get("/admin/login", include_in_schema=False)
+def admin_login_page(request: Request):
+    if _local_admin_session(request):
+        return RedirectResponse("/admin", status_code=303)
+    return FileResponse(
+        DASHBOARD_PATH / "admin-login.html",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/admin", include_in_schema=False)
+@app.get("/admin/", include_in_schema=False)
+def admin_workspace(request: Request):
+    if not _local_admin_session(request):
+        return RedirectResponse("/admin/login", status_code=303)
+    return FileResponse(DASHBOARD_PATH / "index.html", headers={"Cache-Control": "no-cache"})
+
+
 @app.get("/", include_in_schema=False)
-def root():
+def root(request: Request):
+    if _local_admin_session(request):
+        return RedirectResponse("/admin", status_code=303)
     return FileResponse(DASHBOARD_PATH / "index.html", headers={"Cache-Control": "no-cache"})
 
 

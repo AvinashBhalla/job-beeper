@@ -52,12 +52,28 @@ Runtime candidate preferences are still global and persisted at `/data/config.js
 
 The current multi-user foundation uses SQLite tables `users`, `sessions`, `login_attempts` and `login_account_attempts`. Passwords use Argon2id. Browser sessions are opaque, seven-day cookies; only SHA-256 hashes of session and CSRF tokens are stored. Session cookies are HttpOnly, Secure by default and SameSite=Lax. State-changing admin requests require the CSRF cookie/header pair. All `/api/*` responses are marked `Cache-Control: no-store`. Login checks a same-origin `Origin` header when supplied (login-CSRF protection) and atomically reserves up to five attempts per email/IP and twenty attempts per account across all IPs in a 15-minute window. Email/IP keys are hashed in the throttle table, and malformed email values are throttled too; a successful login clears the reservation window.
 
-There is no public signup endpoint. After deploying the feature to an isolated environment, create the first administrator from inside the app container (`WORKDIR /app`, `JOB_RADAR_DB=/data/jobs.db`):
+There is no public signup endpoint. For Clerk-backed sign-in, create the first admin mapping from inside the app container (`WORKDIR /app`, `JOB_RADAR_DB=/data/jobs.db`):
+
+```bash
+python -m v2.auth_admin bootstrap-clerk-admin --email admin@example.com
+```
+
+The email must belong to an account in the same Clerk instance. The command grants the first admin role locally; the user then signs in through the regular Clerk sign-in screen. Optionally pass `--clerk-user-id` to bind the Clerk identity immediately. Admin privileges are stored in the app database, not inferred from user-editable Clerk metadata.
+
+For legacy password-based environments, the alternative commands are:
 
 ```bash
 python -m v2.auth_admin create-admin --email admin@example.com
 python -m v2.auth_admin create-user --email beta-user@example.com
 ```
+
+Administrators use a dedicated local-password route at `/admin/login`; members continue to use Clerk at `/`. Admin API routes accept only the local administrator session, even when an account is also linked to Clerk. To set or rotate the local password for an existing active admin, run this inside the app container (or locally with `JOB_RADAR_DB` pointing to the active database):
+
+```bash
+python -m v2.auth_admin set-admin-password --email admin@example.com
+```
+
+The command prompts for a password twice without echoing it, requires at least 12 characters, and revokes existing sessions for that admin. Never put the password in command-line arguments.
 
 The first command creates only the first admin; the second creates an ordinary user and requires an admin to exist. Both prompt for the password twice with `getpass`; never put passwords in command-line arguments. `JOB_BEEPER_COOKIE_SECURE` defaults to `true` and requires HTTPS. The loopback-only `docker-compose.dev.yml` defaults it to `false` for SSH-tunnel development; never disable Secure on a public service. When TLS terminates at a reverse proxy and Uvicorn does not see the external scheme/host, set `JOB_BEEPER_PUBLIC_ORIGIN` to the exact browser-visible origin (for example, `https://jobs.example.com`) so login-Origin validation uses the public origin.
 

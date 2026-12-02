@@ -610,10 +610,24 @@ _TECH_SKILL_NAMES = (
     "Node.js", "React", "Kafka", "Docker", "Terraform", "Azure", "AWS", "GCP",
     "Spark", "Hive", "Redshift", "Linux", "GraphQL",
 )
-_TECH_SKILLS = re.compile(
-    r"(?<![\w.])(?:" + "|".join(map(re.escape, _TECH_SKILL_NAMES)) + r")(?![\w+#])",
-    re.I,
-)
+@lru_cache(maxsize=1)
+def _skill_detection_catalog() -> tuple[tuple[str, ...], re.Pattern[str]]:
+    names = list(_TECH_SKILL_NAMES)
+    # Use the same broader vocabulary as resume parsing so descriptions and
+    # resumes recognize the same common technologies. Imported lazily to keep
+    # this shared rules module light during CLI and source-scheduler startup.
+    try:
+        from v2.resume_parser import SKILLS as resume_skill_names
+        names.extend(resume_skill_names)
+    except (ImportError, AttributeError):
+        pass
+    canonical = tuple(dict.fromkeys(name.strip() for name in names if name.strip()))
+    alternatives = sorted(canonical, key=len, reverse=True)
+    pattern = re.compile(
+        r"(?<![\w.])(?:" + "|".join(map(re.escape, alternatives)) + r")(?![\w+#])",
+        re.I,
+    )
+    return canonical, pattern
 
 
 def listed_skills(description: str) -> list[str]:
@@ -628,8 +642,9 @@ def listed_skills(description: str) -> list[str]:
                                if 0 < len(part.split()) <= 5])
         if skills:
             return skills
-    observed = {value.casefold() for value in _TECH_SKILLS.findall(description)}
-    return [name for name in _TECH_SKILL_NAMES if name.casefold() in observed][:12]
+    names, pattern = _skill_detection_catalog()
+    observed = {value.casefold() for value in pattern.findall(description)}
+    return [name for name in names if name.casefold() in observed]
 
 
 def description_to_markdown(soup: BeautifulSoup | Tag) -> str:

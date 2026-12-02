@@ -4,6 +4,7 @@ from __future__ import annotations
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -75,9 +76,13 @@ class UserScopedJobFeedTests(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def _login(self, email: str, password: str):
-        return self.client.post(
-            "/api/auth/login", json={"email": email, "password": password}
-        )
+        with radar.connect_sqlite(self.db_path) as conn:
+            row = conn.execute(
+                "SELECT role FROM users WHERE email_normalized=?",
+                (email.strip().lower(),),
+            ).fetchone()
+        endpoint = "/api/admin/auth/login" if row and row[0] == "admin" else "/api/auth/login"
+        return self.client.post(endpoint, json={"email": email, "password": password})
 
     def test_generated_api_documentation_is_not_public(self):
         for path in ("/docs", "/redoc", "/openapi.json"):
@@ -164,7 +169,7 @@ class UserScopedJobFeedTests(unittest.TestCase):
         self.assertEqual(feed.status_code, 200, feed.text)
         titles = {job["title"] for job in feed.json()["jobs"]}
         self.assertIn("Python Developer", titles)
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             remote_id = conn.execute(
                 "SELECT id FROM jobs WHERE source_job_id='remote-worldwide-1'"
             ).fetchone()[0]
@@ -263,7 +268,7 @@ class UserScopedJobFeedTests(unittest.TestCase):
         )
         radar.upsert_jobs([employer_stated], config)
         radar.upsert_jobs([weaker_snippet], config)
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             row = conn.execute(
                 "SELECT experience_min_years, experience_max_years, experience_provenance "
                 "FROM jobs WHERE source_job_id='same-source-job'"
@@ -559,7 +564,7 @@ class UserScopedJobFeedTests(unittest.TestCase):
     def test_job_detail_uses_the_current_users_evaluation(self):
         self.assertEqual(self._login("a@example.com", "user-a-password-long").status_code, 200)
         import sqlite3
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             python_job_id = conn.execute(
                 "SELECT id FROM jobs WHERE source_job_id='python-1'"
             ).fetchone()[0]
@@ -582,7 +587,7 @@ class UserScopedJobFeedTests(unittest.TestCase):
         response = self.client.get("/api/jobs?minutes=10080&limit=20")
         self.assertEqual(response.status_code, 200)
         self.assertGreater(len(response.json()["jobs"]), 0)
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             self.assertGreater(
                 conn.execute(
                     "SELECT COUNT(*) FROM user_job_evaluations WHERE user_id=?",
@@ -593,7 +598,7 @@ class UserScopedJobFeedTests(unittest.TestCase):
 
     def test_source_health_is_admin_only_on_all_api_routes(self):
         self.assertEqual(self._login("a@example.com", "user-a-password-long").status_code, 200)
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute(
                 "INSERT INTO source_runs(source, started_at, finished_at, jobs_seen, new_jobs, error) VALUES (?, ?, ?, ?, ?, ?)",
                 ("naukri", "2026-11-06T00:00:00+00:00", "2026-11-06T00:00:05+00:00", 12, 2, "private collector traceback"),

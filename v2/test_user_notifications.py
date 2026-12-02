@@ -52,7 +52,12 @@ class UserNotificationServiceTests(unittest.TestCase):
               decision_reason_json TEXT
             );
             CREATE TABLE user_preferences(user_id INTEGER PRIMARY KEY, preferences_json TEXT);
-            CREATE TABLE user_job_evaluations(user_id INTEGER, job_id INTEGER, preference_fingerprint TEXT, match INTEGER, score INTEGER, reasons_json TEXT);
+            CREATE TABLE user_job_evaluations(
+              user_id INTEGER, job_id INTEGER, preference_fingerprint TEXT,
+              match INTEGER, score INTEGER, reasons_json TEXT,
+              alertable INTEGER NOT NULL DEFAULT 1,
+              alertability_reasons_json TEXT NOT NULL DEFAULT '[]'
+            );
             CREATE TABLE user_telegram_chats(user_id INTEGER PRIMARY KEY, chat_id TEXT, chat_type TEXT);
             INSERT INTO users VALUES(1),(2);
             INSERT INTO canonical_opportunities VALUES(101),(102),(103);
@@ -92,10 +97,14 @@ class UserNotificationServiceTests(unittest.TestCase):
             with user_notifications._connect(self.db) as conn:
                 job_id = 1 if uid == 1 else 2
                 score = 90 if uid == 1 else 88
-                conn.execute("INSERT INTO user_job_evaluations VALUES(?,?,?,?,?,?)", (uid, job_id, fingerprint, 1, score, '[]'))
+                conn.execute("""INSERT INTO user_job_evaluations(
+                    user_id,job_id,preference_fingerprint,match,score,reasons_json
+                ) VALUES(?,?,?,?,?,?)""", (uid, job_id, fingerprint, 1, score, '[]'))
         fingerprint = user_preferences.preferences_fingerprint({**user_preferences.PREFERENCE_DEFAULTS, "match_threshold": 55}, 3)
         with user_notifications._connect(self.db) as conn:
-            conn.execute("INSERT INTO user_job_evaluations VALUES(?,?,?,?,?,?)", (1, 3, fingerprint, 1, 99, '[]'))
+            conn.execute("""INSERT INTO user_job_evaluations(
+                user_id,job_id,preference_fingerprint,match,score,reasons_json
+            ) VALUES(?,?,?,?,?,?)""", (1, 3, fingerprint, 1, 99, '[]'))
             for column in ("experience_min_years REAL", "experience_max_years REAL"):
                 self._ensure_column(conn, "user_job_evaluations", column)
 

@@ -470,4 +470,4 @@ class PublicJobBoardTests(unittest.TestCase):
             self.assertIsNone(public_job_boards.detect(url))
         result = radar.alertability_details({"source": "jobvite"}, {"match": True}, {})
         self.assertFalse(result["alertable"])
-        self.assertIn("employer job description", result["reasons"][0])
+        self.assertIn("complete job description", result["reasons"][0])

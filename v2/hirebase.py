@@ -10,6 +10,7 @@ import datetime as dt
 import json
 import math
 import os
+import re
 from typing import Any
 from v2.skills_extractor import description_to_text
 from urllib.parse import urlsplit
@@ -309,6 +310,10 @@ def normalize_provider_job(item: dict[str, Any]) -> dict[str, Any] | None:
         "location_type": item.get("location_type"),
         "experience_level": item.get("experience_level"),
         "yoe_range": item.get("yoe_range"),
+        "minimum_experience": minimum_experience,
+        "experience_min_years": item.get("experience_min_years"),
+        "experience_max_years": item.get("experience_max_years"),
+        "key_skills": key_skills,
         "salary_range": item.get("salary_range"),
         "requirements_summary": item.get("requirements_summary"),
     }
@@ -322,6 +327,7 @@ def normalize_provider_job(item: dict[str, Any]) -> dict[str, Any] | None:
         "posted_at": posted_at,
         "posted_precision": precision,
         "description": description,
+        "description_format": description_format,
         "source_details": source_details,
     }
 
