@@ -5010,9 +5010,14 @@
     if ($('parseResumeBtn')) $('parseResumeBtn').addEventListener('click', parseResumeForSuggestions);
     $('linkedinPreferencesParse')?.addEventListener('click', parseLinkedinPreferences);
     $('linkedinPreferencesApply')?.addEventListener('click', applyLinkedinPreferences);
-    $('linkedinPreferencesHelp')?.addEventListener('click', event => {
+    $('linkedinPreferencesHelp')?.addEventListener('click', async event => {
       if (typeof window.JobBeeperOnboarding?.openLinkedInGuide === 'function') {
-        window.JobBeeperOnboarding.openLinkedInGuide(event.currentTarget);
+        try {
+          await activateOnboardingStylesheet();
+          window.JobBeeperOnboarding.openLinkedInGuide(event.currentTarget);
+        } catch (_error) {
+          if ($('linkedinPreferencesStatus')) $('linkedinPreferencesStatus').textContent = 'LinkedIn export instructions are temporarily unavailable.';
+        }
       } else if ($('linkedinPreferencesStatus')) {
         $('linkedinPreferencesStatus').textContent = 'LinkedIn export instructions are temporarily unavailable.';
       }
@@ -5172,6 +5177,25 @@
   let clerkMounted = false;
   let authInitializationComplete = false;
 
+  function activateOnboardingStylesheet() {
+    const stylesheet = $('onboardingStylesheet');
+    if (!stylesheet || stylesheet.media === 'all') return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const onLoad = () => {
+        stylesheet.media = 'all';
+        resolve();
+      };
+      if (stylesheet.sheet) {
+        onLoad();
+        return;
+      }
+      stylesheet.addEventListener('load', onLoad, { once: true });
+      stylesheet.addEventListener('error', () => reject(new Error('Profile setup styles could not be loaded.')), { once: true });
+      stylesheet.media = 'all';
+      if (stylesheet.sheet) onLoad();
+    });
+  }
+
   function loadScript(src, attributes = {}) {
     return new Promise((resolve, reject) => {
       const script = document.createElement('script');
@@ -5318,6 +5342,7 @@
         const setup = response.ok ? await response.json() : null;
         if (!response.ok) throw new Error('Profile setup could not be checked. Refresh and try again.');
         if (setup?.required) {
+          await activateOnboardingStylesheet();
           if (!window.JobBeeperOnboarding || !root || !gate) throw new Error('Profile setup is unavailable. Refresh and try again.');
           gate.hidden = false;
           document.body.classList.add('auth-ready', 'onboarding-required');

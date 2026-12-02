@@ -30,6 +30,7 @@ import requests
 from bs4 import BeautifulSoup, MarkupResemblesLocatorWarning
 from fastapi import BackgroundTasks, Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from posthog.integrations.asgi import PosthogASGIMiddleware
@@ -210,6 +211,7 @@ app = FastAPI(
     redoc_url=None,
     openapi_url=None,
 )
+app.add_middleware(GZipMiddleware, minimum_size=500)
 
 
 @app.exception_handler(sqlite3.OperationalError)
@@ -309,15 +311,15 @@ async def prevent_api_response_caching(request: Request, call_next):
     elif request.url.path == "/" and response.status_code == 200:
         # The root page is only the static dashboard shell; personalized data
         # still comes from no-store APIs. Keep this shell briefly in the browser
-        # cache, varying by cookie because admins may be redirected to /admin.
+        # cache and vary by cookie for session-dependent routing and UI state.
         response.headers["Cache-Control"] = "private, max-age=30"
         response.headers.setdefault("Vary", "Cookie")
     elif request.url.path in {"/dashboard", "/dashboard/", "/dashboard/index.html"}:
         response.headers["Cache-Control"] = "private, max-age=30"
     elif request.url.path.startswith("/dashboard/") and "v" in request.query_params:
-        # Dashboard assets use explicit version query strings; cache them between
-        # reloads while allowing each deployment to opt into a fresh URL.
-        response.headers["Cache-Control"] = "public, max-age=3600"
+        # Versioned dashboard assets get immutable caching; deployments change
+        # the query version whenever the corresponding asset changes.
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
@@ -15366,9 +15368,9 @@ def admin_workspace(request: Request):
 
 
 @app.get("/", include_in_schema=False)
-def root(request: Request):
-    if _local_admin_session(request):
-        return RedirectResponse("/admin", status_code=303)
+def root():
+    # The dashboard shell determines admin/member capabilities from the session.
+    # Serving it directly avoids a same-origin redirect on every admin page load.
     return FileResponse(DASHBOARD_PATH / "index.html", headers={"Cache-Control": "no-cache"})
 
 

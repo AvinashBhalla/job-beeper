@@ -1,3 +1,11 @@
+## LATEST PERFORMANCE WORK — 2026-12-02 (dev Lighthouse baseline)
+
+- Browser tab was the shared dev dashboard through `127.0.0.1:18001`. Saved Lighthouse baseline: Performance 67, Accessibility 87, Best Practices 92, SEO 90; FCP 3.7s, LCP 7.4s, TBT 80ms, CLS 0.034.
+- Main findings: render-blocking dashboard scripts/onboarding CSS (estimated 1,130ms), 358KiB potential from cache lifetime, document first-request redirect (~1.1s), and no compression. Lighthouse observed the app server itself responding in 102ms.
+- Local working tree changes defer ordered dashboard scripts, make onboarding CSS non-blocking until onboarding/help opens, enable GZipMiddleware, give explicitly versioned dashboard assets one-year immutable caching, and serve the same dashboard shell at `/` without redirecting admins through `/admin`.
+- Python compilation, JavaScript syntax checks, and `git diff --check` pass. Focused dashboard/auth checks passed (17/17); an ASGI smoke check verified root 200 without redirect, gzip on the root and CSS, immutable caching on versioned CSS, and four deferred scripts. The full V2 unittest run was started under the only locally installed Python (3.13) and interrupted after many `E`/`F` markers; no final summary was produced. The repository CI uses Python 3.12, so exact-head CI remains the release gate. No commit, push, deployment, or new Lighthouse run has occurred. Production is untouched.
+- Next: run focused checks and push the dev-branch candidate to obtain exact-head Python 3.12 CI. Deploy to shared dev only if CI passes; preserve the live container's `job-radar-dev-current_radar-dev-data` volume, read-only config bind at `/home/ubuntu/job-beeper-integrated-e05f831/v2/config.dev.json`, port 8001 and project `job-radar-dev-current`. Re-run Lighthouse in the same browser after a dev rollout and report measured results; do not claim a score improvement until that audit completes.
+
 ## LATEST DIAGNOSIS — 2026-11-28: localhost:8001 is stale local checkout; LinkedIn 429 on VM
 
 - The screenshot at `127.0.0.1:8001` is from a local Windows Uvicorn process (PID 9672), not the rebuilt VM dev. Its served `dashboard/app.js` exactly matches the older `jobwatch-feed-filters/dashboard/app.js` (273,046 bytes), which lacks the new retry copy and safe HTML renderer.
