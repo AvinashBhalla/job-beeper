@@ -1,3 +1,10 @@
+## LATEST LIGHTHOUSE FOLLOW-UP — 2026-12-02 (dev image 4de70bc)
+
+- Commit `4de70bc` prevents the observed auth-gate CLS by reserving a 480px sign-in card height (the Clerk widget resets the minimum height) and cache-busting the updated CSS. It is pushed to `github/v2-live-radar`.
+- Dev only runs image `job-beeper-integrated:4de70bc` on port 8001; `/health` returned status `ok`, restart count 0. The prior image and Compose override are retained. Production remains on `job-beeper-integrated:9d3d215` and was not changed.
+- Lighthouse CLI 12.6.1 warmed run: Performance 100 / Accessibility 100 / Best Practices 96 / SEO 100; FCP 1.2s, LCP 1.4s, TBT 10ms, CLS 0, Speed Index 1.2s, TTFB 110ms. The preceding warmed `a47cb54` run had Performance 92 and CLS 0.163. A cold audit under variable VM load scored 75 (TTFB 1.44s, TBT 1,310ms); later warm root requests were 0.15–0.22s. Use the warmed score as steady-state evidence and retain the cold-load variance caveat.
+- Lighthouse still records one expected `/api/auth/me` 401 because this is an unauthenticated sign-in-shell audit. Best Practices is 96 for that expected console response. The browser showed correct filter placement and no console errors; it was a fresh session with no job rows loaded, so authenticated-feed contents were not verified. No unit suite was run for this CSS-only change; `git diff --check` passed. Production untouched.
+
 ## LATEST PERFORMANCE WORK — 2026-12-02 (dev Lighthouse baseline)
 
 - Baseline from the signed-in dashboard audit: Performance 67, Accessibility 87, Best Practices 92, SEO 90; FCP 3.7s, LCP 7.4s, TBT 80ms, CLS 0.034. Commit `460431c` added deferred scripts, lazy onboarding CSS, gzip responses, immutable versioned asset caching, and a root route without the admin redirect.

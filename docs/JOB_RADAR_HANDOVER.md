@@ -1,3 +1,11 @@
+## LATEST LIGHTHOUSE FOLLOW-UP — 2026-12-02 (dev image 4de70bc)
+
+- Follow-up commit `4de70bc` reserves a 480px minimum height for the sign-in card and resets it for the Clerk widget, preventing the measured loading-to-sign-in layout shift. It also cache-busts the updated stylesheet. The change is pushed to `github/v2-live-radar`.
+- Dev VM only was rebuilt as `job-beeper-integrated:4de70bc` and recreated as `job-radar-dev` on port 8001. `/health` returned `{"status":"ok","version":"2.0.0"}`; restart count was zero. The previous image and Compose override were retained for rollback. Production was not changed and remains on `job-beeper-integrated:9d3d215`.
+- Lighthouse 12.6.1 on the warmed dev root returned Performance **100**, Accessibility **100**, Best Practices **96**, SEO **100**; FCP 1.2s, LCP 1.4s, TBT 10ms, CLS 0, Speed Index 1.2s, root TTFB 110ms. Before the CSS change, the warmed audit scored 92 and CLS was 0.163. A cold/loaded-host run scored 75 with a 1.44s TTFB and 1,310ms TBT; a later cold root probe timed out, while warm requests returned in 0.15–0.22s. Treat that as variable VM/load evidence, not as the steady-state score.
+- The Lighthouse best-practices console audit still reports the expected unauthenticated `/api/auth/me` 401. It is the sign-in shell, not a same-session authenticated dashboard audit. A visible dev browser check confirmed the search/filter layout (experience under freshness; locations under sort), and the tab console had no errors; the fresh session showed 0 jobs while its feed was still loading, so this did not verify authenticated job data.
+- No unit suite was run for the CSS-only follow-up. `git diff --check` passed before commit. No production deploy or production configuration change was performed.
+
 ## LATEST WORKING NOTE — 2026-12-02: dashboard Lighthouse performance
 
 - Baseline from the signed-in dashboard Lighthouse run: Performance 67, Accessibility 87, Best Practices 92, SEO 90; FCP 3.7s, LCP 7.4s, TBT 80ms, CLS 0.034. The performance commit `460431c` defers PostHog/auth/onboarding/app scripts in order, defers onboarding CSS until needed, enables gzip for responses >=500 bytes, applies one-year immutable caching to versioned assets, and serves `/` without the admin redirect.
