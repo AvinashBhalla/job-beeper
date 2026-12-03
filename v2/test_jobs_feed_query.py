@@ -87,6 +87,20 @@ class JobsFeedQueryTests(TestCase):
         self.assertIn("Global evidence", detail["match_reasons"])
         self.assertTrue(detail["alertable"])
 
+    def test_job_detail_remains_available_while_initial_evaluations_are_queued(self):
+        user_preferences.save_user_preferences(
+            radar.DB_PATH, self.member["id"],
+            {"target_roles": ["Python Developer"], "locations": ["India"], "work_modes": ["Hybrid"]},
+        )
+        tasks = radar.BackgroundTasks()
+        try:
+            result = radar.job_detail(4, background_tasks=tasks, user=self.member)
+            self.assertEqual(result["id"], 4)
+            self.assertEqual(len(tasks.tasks), 1)
+        finally:
+            with radar._USER_EVALUATION_INIT_LOCK:
+                radar._USER_EVALUATION_INIT_PENDING.discard(self.member["id"])
+
     def test_location_and_work_mode_filter_before_pagination(self):
         with radar.connect_sqlite(radar.DB_PATH) as conn:
             conn.execute(

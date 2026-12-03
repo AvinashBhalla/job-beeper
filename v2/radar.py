@@ -15349,6 +15349,8 @@ def job_detail(
         schedule_user_job_evaluation_initialization(
             background_tasks, int(user["id"]), preferences
         )
+    with _USER_EVALUATION_INIT_LOCK:
+        evaluation_initialization_pending = int(user["id"]) in _USER_EVALUATION_INIT_PENDING
     with connect_sqlite(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
         row = conn.execute(
@@ -15369,9 +15371,12 @@ def job_detail(
                  ON e.job_id=j.id AND e.user_id=?
                LEFT JOIN job_evaluations ge ON ge.job_id=j.id
                WHERE j.id=?
-                 AND (? OR e.job_id IS NOT NULL)
+                 AND (? OR e.job_id IS NOT NULL OR ?)
                  AND (j.source_owner_user_id IS NULL OR j.source_owner_user_id=?)""",
-            (user["id"], job_id, not preferences["onboarding_complete"], user["id"]),
+            (
+                user["id"], job_id, not preferences["onboarding_complete"],
+                evaluation_initialization_pending, user["id"],
+            ),
         ).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Job not found")
