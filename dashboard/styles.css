@@ -2191,11 +2191,26 @@ a:hover {
 
 .source-overview {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-8);
+  min-width: 0;
 }
 
 .source-health-page .source-disclosure .data-table-container {
   overflow-x: auto;
+  overscroll-behavior-x: contain;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.source-health-page,
+.source-health-page > *,
+.source-health-page .source-disclosure-content,
+.source-health-page .source-disclosure-content > * {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .source-disclosure {
@@ -2226,9 +2241,42 @@ a:hover {
 
 .source-disclosure-content {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-12);
   padding: var(--space-12) var(--space-14);
   min-width: 0;
+}
+
+.source-health-page .source-disclosure-content > .settings-block {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.source-health-page #globalCandidateForm > * {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.source-health-page #globalCandidateForm input,
+.source-health-page #globalCandidateForm select {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.source-health-page .source-disclosure .table-dataset {
+  min-width: 860px;
+}
+
+.source-health-page .source-disclosure .table-dataset td {
+  overflow-wrap: anywhere;
+}
+
+.source-health-page .source-disclosure > summary span {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .source-health-boards {
@@ -2430,6 +2478,27 @@ a:hover {
   padding: 0 var(--space-10);
   font-size: 13px;
   color: var(--text-primary);
+}
+
+.config-json-textarea {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  min-height: 88px;
+  box-sizing: border-box;
+  padding: var(--space-10);
+  color: var(--text-primary);
+  background-color: var(--bg-sidebar);
+  border: 1px solid var(--divider-subtle);
+  border-radius: var(--radius-sm);
+  line-height: 1.45;
+  resize: vertical;
+}
+
+.config-json-textarea:focus {
+  border-color: var(--border-focus);
+  outline: 2px solid var(--accent-subtle);
+  outline-offset: 1px;
 }
 
 .number-field-input:focus {

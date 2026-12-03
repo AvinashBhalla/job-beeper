@@ -8,7 +8,7 @@
   <link rel="icon" type="image/svg+xml" href="/dashboard/favicon.svg?v=20261202">
   <script defer src="/dashboard/posthog.js?v=posthog-async-20261202"></script>
   <title>Break-up — Opportunity Radar</title>
-  <link rel="stylesheet" href="/dashboard/styles.css?v=preferences-textarea-hotfix-20261204">
+  <link rel="stylesheet" href="/dashboard/styles.css?v=source-health-discovery-20261204">
   <link id="onboardingStylesheet" rel="stylesheet" href="/dashboard/onboarding.css?v=onboarding-recovery-20261202-perf" media="print">
 </head>
 
@@ -510,16 +510,16 @@
             <div id="linkedinPreferencesPanel" class="settings-block" hidden>
               <span class="settings-block-title">Import LinkedIn profile (optional)</span>
               <p class="form-help-text">Choose your LinkedIn data export ZIP (up to 20 MB) to find suggested roles and skills. Your file is processed for suggestions and is not retained. Existing preferences stay in place until you save.</p>
-              <button id="linkedinPreferencesHelp" class="btn btn-secondary" type="button">How to download your LinkedIn data</button>
+              <button id="linkedinPreferencesHelp" class="btn-pill btn-pill-secondary" type="button">How to download your LinkedIn data</button>
               <div class="form-field-group">
                 <label class="form-field-label" for="linkedinPreferencesFile">LinkedIn export ZIP</label>
                 <input id="linkedinPreferencesFile" type="file" accept=".zip,application/zip">
-                <button id="linkedinPreferencesParse" class="btn btn-secondary" type="button">Find suggestions</button>
+                <button id="linkedinPreferencesParse" class="btn-pill btn-pill-secondary" type="button">Find suggestions</button>
                 <p id="linkedinPreferencesStatus" class="auth-description" role="status" aria-live="polite"></p>
                 <div id="linkedinPreferencesReview" hidden>
                   <p class="form-help-text">Select the suggestions to add to your preferences. You can edit them before saving.</p>
                   <div id="linkedinPreferencesSuggestions"></div>
-                  <button id="linkedinPreferencesApply" class="btn btn-secondary" type="button">Add selected suggestions</button>
+                  <button id="linkedinPreferencesApply" class="btn-pill btn-pill-secondary" type="button">Add selected suggestions</button>
                 </div>
               </div>
             </div>
@@ -529,7 +529,7 @@
               <div class="form-field-group">
                 <label class="form-field-label" for="resumeUploadInput">Resume file</label>
                 <input id="resumeUploadInput" type="file" accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document">
-                <button id="parseResumeBtn" class="btn btn-secondary" type="button">Extract suggestions</button>
+                <button id="parseResumeBtn" class="btn-pill btn-pill-secondary" type="button">Extract suggestions</button>
                 <p id="resumeParseStatus" class="auth-description" role="status" aria-live="polite"></p>
               </div>
             </div>
@@ -543,10 +543,10 @@
                 <p id="telegramNotificationSettingsStatus" class="form-help-text">Connect Telegram before enabling alerts. Alerts are off by default.</p>
               </div>
               <div class="form-field-group">
-                <button id="createTelegramLinkBtn" class="btn btn-secondary" type="button">Generate Telegram connection link</button>
-                <button id="refreshTelegramStatusBtn" class="btn btn-secondary" type="button">Refresh connection status</button>
+                <button id="createTelegramLinkBtn" class="btn-pill btn-pill-secondary" type="button">Generate Telegram connection link</button>
+                <button id="refreshTelegramStatusBtn" class="btn-pill btn-pill-secondary" type="button">Refresh connection status</button>
                 <a id="openTelegramLink" href="#" target="_blank" rel="noopener noreferrer" hidden>Open <em class="brand-word">Break-up</em> in Telegram</a>
-                <button id="disconnectTelegramBtn" class="btn btn-secondary" type="button" hidden>Disconnect Telegram</button>
+                <button id="disconnectTelegramBtn" class="btn-pill btn-pill-secondary" type="button" hidden>Disconnect Telegram</button>
               </div>
             </div>
 
@@ -721,21 +721,21 @@
                 <p class="auth-description" style="margin:0;">TheirStack API checks LinkedIn and supported job-board domains every 15 minutes under a server-only key. Usage is capped locally at 8 credits per UTC day and 200 per UTC month. Results include source-board attribution and go through the existing matcher. Each returned job costs one provider credit; source coverage and indexing delay vary, so this does not guarantee real-time delivery.</p>
                 <div class="admin-only-setting" style="display:flex;flex-direction:column;gap:6px;margin-top:var(--space-6);">
                   <label class="form-field-label" for="cfgWorkdayBoards">Workday public career boards (JSON)</label>
-                  <textarea id="cfgWorkdayBoards" rows="4" spellcheck="false" placeholder='[{"url":"https://company.wd5.myworkdayjobs.com/CareerSite","company":"Company"}]' style="width:100%;font-family:var(--font-mono);font-size:12px;"></textarea>
+                  <textarea id="cfgWorkdayBoards" class="config-json-textarea" rows="4" spellcheck="false" placeholder='[{"url":"https://company.wd5.myworkdayjobs.com/CareerSite","company":"Company"}]' style="width:100%;font-family:var(--font-mono);font-size:12px;"></textarea>
                   <span style="font-size:11px;color:var(--text-muted);">Add only verified public myworkdayjobs.com URLs. Use the employer's real careers URL; tenant and site identifiers are derived from it. Workday remains off until a board is added and the source is enabled.</span>
                 </div>
 
                 <div class="form-field-group">
                   <label class="form-field-label" for="cfgSmartRecruitersBoards">SmartRecruiters company identifiers (JSON)</label>
-                  <textarea id="cfgSmartRecruitersBoards" rows="3" spellcheck="false" placeholder='[{"company_identifier":"BoschGroup","company":"Bosch Group"}]' style="width:100%;font-family:var(--font-mono);font-size:12px;"></textarea>
+                  <textarea id="cfgSmartRecruitersBoards" class="config-json-textarea" rows="3" spellcheck="false" placeholder='[{"company_identifier":"BoschGroup","company":"Bosch Group"}]' style="width:100%;font-family:var(--font-mono);font-size:12px;"></textarea>
                   <label class="form-field-label" for="cfgWorkableBoards">Workable public account slugs (JSON)</label>
-                  <textarea id="cfgWorkableBoards" rows="3" spellcheck="false" placeholder='[{"account":"huggingface","company":"Hugging Face"}]' style="width:100%;font-family:var(--font-mono);font-size:12px;"></textarea>
+                  <textarea id="cfgWorkableBoards" class="config-json-textarea" rows="3" spellcheck="false" placeholder='[{"account":"huggingface","company":"Hugging Face"}]' style="width:100%;font-family:var(--font-mono);font-size:12px;"></textarea>
                   <label class="form-field-label" for="cfgKekaBoards">Keka public careers URLs (JSON)</label>
-                  <textarea id="cfgKekaBoards" rows="3" spellcheck="false" placeholder='[{"careers_url":"https://company.keka.com/careers","company":"Company"}]' style="width:100%;font-family:var(--font-mono);font-size:12px;"></textarea>
+                  <textarea id="cfgKekaBoards" class="config-json-textarea" rows="3" spellcheck="false" placeholder='[{"careers_url":"https://company.keka.com/careers","company":"Company"}]' style="width:100%;font-family:var(--font-mono);font-size:12px;"></textarea>
                   <label class="form-field-label" for="cfgDarwinboxBoards">Darwinbox public careers URLs (JSON)</label>
-                  <textarea id="cfgDarwinboxBoards" rows="3" spellcheck="false" placeholder='[{"careers_url":"https://tenant.darwinbox.in/ms/candidatev2/companyId/careers/allJobs","company":"Company"}]' style="width:100%;font-family:var(--font-mono);font-size:12px;"></textarea>
+                  <textarea id="cfgDarwinboxBoards" class="config-json-textarea" rows="3" spellcheck="false" placeholder='[{"careers_url":"https://tenant.darwinbox.in/ms/candidatev2/companyId/careers/allJobs","company":"Company"}]' style="width:100%;font-family:var(--font-mono);font-size:12px;"></textarea>
                   <label class="form-field-label" for="cfgEightfoldBoards">Eightfold public careers URLs (JSON)</label>
-                  <textarea id="cfgEightfoldBoards" rows="3" spellcheck="false" placeholder='[{"careers_url":"https://paypal.eightfold.ai/careers","company":"PayPal"}]' style="width:100%;font-family:var(--font-mono);font-size:12px;"></textarea>
+                  <textarea id="cfgEightfoldBoards" class="config-json-textarea" rows="3" spellcheck="false" placeholder='[{"careers_url":"https://paypal.eightfold.ai/careers","company":"PayPal"}]' style="width:100%;font-family:var(--font-mono);font-size:12px;"></textarea>
                   <span class="form-help-text">Use verified public board identifiers. Provider checkboxes control which boards are scheduled.</span>
                 </div>
                   </div>
@@ -864,7 +864,7 @@
             <div class="settings-block" id="globalCandidatesPanel">
               <span class="settings-block-title">Unmatched global ATS candidates</span>
               <p class="auth-description">Stage public Workday, Keka and Darwinbox URLs without inventing an employer record. Preserve the capture source, link a candidate to an existing employer after review, or reject it. Linking only adds a discovered board; verification and activation are separate steps.</p>
-              <form id="globalCandidateForm" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:var(--space-8);align-items:end;">
+              <form id="globalCandidateForm" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr));gap:var(--space-8);align-items:end;">
                 <div class="form-field-group">
                   <label class="form-field-label" for="globalCandidateUrl">Public ATS URL</label>
                   <input id="globalCandidateUrl" class="number-field-input" type="url" placeholder="https://tenant.wd5.myworkdayjobs.com/site" required>
@@ -890,7 +890,7 @@
                 </div>
                 <button type="submit" class="btn-pill btn-pill-primary" id="importGlobalCandidateBtn">Stage candidate only</button>
               </form>
-              <p id="globalCandidateStatus" class="auth-description" role="status" aria-live="polite" style="margin-top:var(--space-6);">No unmatched ATS candidates loaded.</p>
+              <p id="globalCandidateStatus" class="auth-description" role="status" aria-live="polite" style="margin-top:var(--space-6);">Candidate queue will load when this section opens.</p>
               <div class="data-table-container" style="margin-top:var(--space-6);">
                 <table class="table-dataset">
                   <thead><tr><th>Provider</th><th>Board root</th><th>Discovered by / source</th><th>Captured at</th><th>Confidence / status</th><th>Employer association</th><th>Actions</th></tr></thead>
@@ -1058,7 +1058,7 @@
 
   <script defer src="/dashboard/auth.js?v=clerk-prefetch-20261202-perf"></script>
   <script defer src="/dashboard/onboarding.js?v=profile-taxonomy-v3-perf-20261202"></script>
-  <script defer src="/dashboard/app.js?v=preferences-save-feedback-hotfix-20261204"></script>
+  <script defer src="/dashboard/app.js?v=source-health-discovery-20261204"></script>
 </body>
 
 </html>

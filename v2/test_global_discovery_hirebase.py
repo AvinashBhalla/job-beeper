@@ -300,6 +300,71 @@ class GlobalDirectoryApiTests(unittest.TestCase):
         self.assertEqual(summary.json()["directory_seed_candidates"], 2)
         self.assertIsNone(summary.json()["market_coverage_percentage"])
 
+    def test_verified_last_round_board_is_auto_activated_within_existing_board_cap(self):
+        seed = [{
+            "provider": "greenhouse", "company_name": "Example",
+            "board_key": "example", "board_url": "https://job-boards.greenhouse.io/example",
+            "last_crawled": "2026-08-01", "collector_source": "greenhouse",
+            "collector_available": True,
+        }]
+        with patch.object(ats_directory, "load_directory", return_value=seed):
+            imported = self.client.post(
+                "/api/discovery/directories/last-round/import",
+                headers={"X-CSRF-Token": self.csrf},
+            )
+        self.assertEqual(imported.status_code, 200, imported.text)
+        with patch.object(radar.board_discovery, "probe_public_board", return_value={
+            "provider": "greenhouse", "verified": True, "http_status": 200,
+            "jobs_observed": 3, "verification_method": "public_board_endpoint_probe",
+        }) as probe, patch.object(radar.board_scheduler, "sync_config") as sync:
+            result = radar.auto_add_verified_global_ats_candidates()
+        self.assertEqual(result, {"attempted": 1, "added": 1, "failed": 0})
+        probe.assert_called_once()
+        sync.assert_called_once()
+        self.assertTrue(radar.get_config()["source_enabled"]["greenhouse"])
+        self.assertTrue(any(
+            item["token"] == "example" for item in radar.get_config()["greenhouse_boards"]
+        ))
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            board = conn.execute(
+                "SELECT review_status,confidence,baseline_pending FROM ats_board_registry"
+            ).fetchone()
+            self.assertEqual(board, ("active", "high", 1))
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM ats_global_discovery_candidates").fetchone()[0], 0)
+
+    def test_global_candidate_import_skips_boards_already_in_directory_registry(self):
+        timestamp = radar.iso(radar.now())
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute(
+                """INSERT INTO employer_companies
+                   (company_name,domain,website_url,careers_url,created_at,updated_at)
+                   VALUES(?,?,?,?,?,?)""",
+                ("Example", "ats-directory:greenhouse:example", "https://example.com",
+                 "https://job-boards.greenhouse.io/example", timestamp, timestamp),
+            )
+            company_id = conn.execute(
+                "SELECT id FROM employer_companies WHERE domain=?",
+                ("ats-directory:greenhouse:example",),
+            ).fetchone()[0]
+            conn.execute(
+                """INSERT INTO ats_board_registry
+                   (company_id,provider,board_key,board_url,discovered_from,confidence,
+                    collector_source,collector_available,review_status,directory_last_crawled,
+                    last_seen_at,created_at,updated_at)
+                   VALUES(?,?,?,?,?,'low',?,1,'discovered','2026-08-01',?,?,?)""",
+                (company_id, "greenhouse", "example",
+                 "https://job-boards.greenhouse.io/example",
+                 "https://github.com/fyrosofttech/lastroundai-hiring-data",
+                 "greenhouse", timestamp, timestamp, timestamp),
+            )
+            conn.commit()
+        imported = self.client.post("/api/discovery/global-candidates/import", json={
+            "candidates": [self._global_candidate("https://job-boards.greenhouse.io/example")],
+        }, headers={"X-CSRF-Token": self.csrf})
+        self.assertEqual(imported.status_code, 200, imported.text)
+        self.assertEqual(imported.json()["already_registered"], 1)
+        self.assertEqual(self.client.get("/api/discovery/global-candidates").json()["candidates"], [])
+
     def test_company_watch_manifest_import_endpoint_is_admin_only_and_review_only(self):
         with patch.object(radar, "COMPANY_WATCH_MANIFEST_SHA256", "0" * 64):
             changed_source = self.client.post(

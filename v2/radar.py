@@ -150,7 +150,9 @@ WORKDAY_MAX_BOARDS = 20
 WORKDAY_DETAIL_DELAY_SECONDS = 0.5
 WORKDAY_DETAIL_REFRESH_HOURS = 24
 WORKDAY_DEFAULT_429_COOLDOWN_SECONDS = 300
-WORKDAY_MAX_429_COOLDOWN_SECONDS = 3600
+# Preserve long Workday Retry-After guidance for up to one day so a throttled
+# public board is not retried hourly while its endpoint has asked us to wait.
+WORKDAY_MAX_429_COOLDOWN_SECONDS = 86_400
 SMARTRECRUITERS_PAGE_SIZE = 100
 SMARTRECRUITERS_MAX_PAGES_PER_BOARD = 3
 SMARTRECRUITERS_MAX_DETAILS_PER_BOARD = 20
@@ -12482,6 +12484,7 @@ def import_global_ats_candidates(payload: dict[str, Any]):
         raise HTTPException(status_code=422, detail="candidates must contain between 1 and 200 items.")
     timestamp = iso(now()) or ""
     inserted = updated = preserved_terminal = skipped = 0
+    already_registered = 0
     errors: list[dict[str, Any]] = []
     with DB_LOCK, connect_sqlite(DB_PATH) as conn:
         for index, item in enumerate(candidates):
@@ -12504,6 +12507,15 @@ def import_global_ats_candidates(payload: dict[str, Any]):
                        WHERE provider=? AND candidate_host=? AND board_key=?""",
                     (board["provider"], board["candidate_host"], board["board_key"]),
                 ).fetchone()
+                known_directory_board = conn.execute(
+                    """SELECT 1 FROM ats_board_registry
+                       WHERE provider=? AND lower(board_key)=lower(?)
+                         AND directory_last_crawled IS NOT NULL LIMIT 1""",
+                    (board["provider"], board["board_key"]),
+                ).fetchone()
+                if known_directory_board and not (existing and existing[1] in {"linked", "rejected"}):
+                    already_registered += 1
+                    continue
                 conn.execute(
                     """INSERT INTO ats_global_discovery_candidates(
                            provider,board_key,board_url,candidate_host,discovery_method,
@@ -12546,32 +12558,61 @@ def import_global_ats_candidates(payload: dict[str, Any]):
         conn.commit()
     return {
         "received": len(candidates), "inserted": inserted, "updated": updated,
-        "preserved_terminal": preserved_terminal, "skipped": skipped, "errors": errors,
+        "preserved_terminal": preserved_terminal, "already_registered": already_registered,
+        "skipped": skipped, "errors": errors,
         "company_records_created": 0, "boards_linked": 0, "verified": 0, "activated": 0,
     }
 
 
 AUTO_ADD_GLOBAL_ATS_PROVIDERS = {
+    "greenhouse": ("greenhouse_boards", 50),
+    "ashby": ("ashby_boards", 20),
+    "lever": ("lever_boards", LEVER_MAX_BOARDS),
     "workday": ("workday_boards", WORKDAY_MAX_BOARDS),
     "smartrecruiters": ("smartrecruiters_boards", SMARTRECRUITERS_MAX_BOARDS),
+    "workable": ("workable_boards", WORKABLE_MAX_BOARDS),
+    "keka": ("keka_boards", KEKA_MAX_BOARDS),
+    "darwinbox": ("darwinbox_boards", DARWINBOX_MAX_BOARDS),
+    "recruitee": ("recruitee_boards", recruitee.MAX_BOARDS),
 }
 
 
 def auto_add_verified_global_ats_candidates(limit: int = 2) -> dict[str, int]:
-    """Probe and schedule a small batch of newly found Workday/SR public boards."""
+    """Probe a small batch of discovered and LastRound public ATS boards."""
     limit = max(0, min(int(limit), 2))
     if not limit:
         return {"attempted": 0, "added": 0, "failed": 0}
 
+    provider_placeholders = ",".join("?" for _ in AUTO_ADD_GLOBAL_ATS_PROVIDERS)
+    providers = tuple(AUTO_ADD_GLOBAL_ATS_PROVIDERS)
     with connect_sqlite(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
-        candidates = conn.execute(
-            """SELECT id,provider,board_key,board_url,candidate_host
-               FROM ats_global_discovery_candidates
-               WHERE review_status='discovered' AND last_error_type IS NULL
-                 AND provider IN ('workday','smartrecruiters')
-               ORDER BY last_seen_at DESC,id DESC LIMIT 100"""
+        discovered_candidates = conn.execute(
+            f"""SELECT g.id,g.provider,g.board_key,g.board_url,g.candidate_host,
+                       'global' AS candidate_source,NULL AS company_name
+               FROM ats_global_discovery_candidates g
+               WHERE g.review_status='discovered' AND g.last_error_type IS NULL
+                 AND g.provider IN ({provider_placeholders})
+                 AND NOT EXISTS (
+                     SELECT 1 FROM ats_board_registry b
+                     WHERE b.provider=g.provider AND lower(b.board_key)=lower(g.board_key)
+                       AND b.directory_last_crawled IS NOT NULL
+                 )
+               ORDER BY g.last_seen_at DESC,g.id DESC LIMIT 100""",
+            providers,
         ).fetchall()
+        directory_candidates = conn.execute(
+            f"""SELECT b.id,b.provider,b.board_key,b.board_url,NULL AS candidate_host,
+                      'directory' AS candidate_source,c.company_name
+               FROM ats_board_registry b
+               JOIN employer_companies c ON c.id=b.company_id
+               WHERE b.review_status='discovered' AND b.last_error_type IS NULL
+                 AND b.directory_last_crawled IS NOT NULL
+                 AND b.provider IN ({provider_placeholders})
+               ORDER BY b.directory_last_crawled DESC,b.last_seen_at DESC,b.id DESC LIMIT 100""",
+            providers,
+        ).fetchall()
+        candidates = [*discovered_candidates, *directory_candidates]
 
     attempted = added = failed = 0
     for row in candidates:
@@ -12581,6 +12622,7 @@ def auto_add_verified_global_ats_candidates(limit: int = 2) -> dict[str, int]:
         provider = str(candidate["provider"])
         config_key, max_boards = AUTO_ADD_GLOBAL_ATS_PROVIDERS[provider]
         board_url = str(candidate["board_url"])
+        candidate_source = str(candidate["candidate_source"])
         detected = board_discovery.detect_ats_board(board_url)
         if not detected or detected.get("provider") != provider:
             continue
@@ -12594,8 +12636,28 @@ def auto_add_verified_global_ats_candidates(limit: int = 2) -> dict[str, int]:
             if provider == "workday":
                 parsed = _parse_workday_board_url(item.get("url"))
                 return bool(parsed and f"{parsed['tenant']}:{parsed['site']}".casefold() == str(candidate["board_key"]).casefold())
-            value = item.get("company_identifier") or item.get("identifier")
-            return isinstance(value, str) and value.strip().casefold() == str(candidate["board_key"]).casefold()
+            key = str(candidate["board_key"]).casefold()
+            if provider == "greenhouse":
+                return str(item.get("token") or "").strip().casefold() == key
+            if provider in {"ashby", "recruitee"}:
+                return str(item.get("board") or "").strip().casefold() == key
+            if provider == "lever":
+                instance = "eu" if ".eu." in (urlsplit(board_url).hostname or "") else "global"
+                return (
+                    str(item.get("site") or "").strip().casefold() == key
+                    and str(item.get("instance") or "global").strip().casefold() == instance
+                )
+            if provider == "smartrecruiters":
+                value = item.get("company_identifier") or item.get("identifier")
+                return isinstance(value, str) and value.strip().casefold() == key
+            if provider == "workable":
+                value = item.get("account") or item.get("subdomain")
+                return isinstance(value, str) and value.strip().casefold() == key
+            if provider in {"keka", "darwinbox"}:
+                value = item.get("careers_url") or item.get("url")
+                existing = board_discovery.detect_ats_board(value) if isinstance(value, str) else None
+                return bool(existing and existing.get("provider") == provider and existing.get("board_key", "").casefold() == key)
+            return False
 
         configured_entry = next((item for item in entries if same_board(item)), None)
         if configured_entry is None and len(entries) >= max_boards:
@@ -12608,8 +12670,9 @@ def auto_add_verified_global_ats_candidates(limit: int = 2) -> dict[str, int]:
                 raise ValueError("public_board_probe_not_verified")
         except Exception as exc:
             with DB_LOCK, connect_sqlite(DB_PATH) as conn:
+                table = "ats_board_registry" if candidate_source == "directory" else "ats_global_discovery_candidates"
                 conn.execute(
-                    "UPDATE ats_global_discovery_candidates SET last_error_type=?,updated_at=? WHERE id=? AND review_status='discovered'",
+                    f"UPDATE {table} SET last_error_type=?,updated_at=? WHERE id=? AND review_status='discovered'",
                     (type(exc).__name__[:80], iso(now()), int(candidate["id"])),
                 )
                 conn.commit()
@@ -12619,12 +12682,26 @@ def auto_add_verified_global_ats_candidates(limit: int = 2) -> dict[str, int]:
 
         key = str(candidate["board_key"])
         label = str(detected.get("tenant") or key.split(":", 1)[0]) if provider == "workday" else key
-        company = re.sub(r"(?<=[a-z])(?=[A-Z])|[-_]+", " ", label).strip().title() or provider.title()
-        registry_entry = (
-            {"url": board_url, "company": company}
-            if provider == "workday"
-            else {"company_identifier": key, "company": company}
-        )
+        company = str(candidate.get("company_name") or "").strip()
+        if not company:
+            company = re.sub(r"(?<=[a-z])(?=[A-Z])|[-_]+", " ", label).strip().title() or provider.title()
+        if provider == "workday":
+            registry_entry = {"url": board_url, "company": company}
+        elif provider == "greenhouse":
+            registry_entry = {"token": key, "company": company}
+        elif provider in {"ashby", "recruitee"}:
+            registry_entry = {"board": key, "company": company}
+        elif provider == "lever":
+            registry_entry = {
+                "site": key, "company": company,
+                "instance": "eu" if ".eu." in (urlsplit(board_url).hostname or "") else "global",
+            }
+        elif provider == "smartrecruiters":
+            registry_entry = {"company_identifier": key, "company": company}
+        elif provider == "workable":
+            registry_entry = {"account": key, "company": company}
+        else:
+            registry_entry = {"careers_url": board_url, "company": company}
         timestamp = iso(now()) or ""
 
         # Serialize with dashboard saves so an automatic board addition cannot
@@ -12644,8 +12721,9 @@ def auto_add_verified_global_ats_candidates(limit: int = 2) -> dict[str, int]:
                 validate_config(_merge_config(_default_config(), config))
             except HTTPException as exc:
                 with DB_LOCK, connect_sqlite(DB_PATH) as conn:
+                    table = "ats_board_registry" if candidate_source == "directory" else "ats_global_discovery_candidates"
                     conn.execute(
-                        "UPDATE ats_global_discovery_candidates SET last_error_type=?,updated_at=? WHERE id=? AND review_status='discovered'",
+                        f"UPDATE {table} SET last_error_type=?,updated_at=? WHERE id=? AND review_status='discovered'",
                         (f"Config{exc.status_code}", timestamp, int(candidate["id"])),
                     )
                     conn.commit()
@@ -12656,10 +12734,16 @@ def auto_add_verified_global_ats_candidates(limit: int = 2) -> dict[str, int]:
                 with DB_LOCK, connect_sqlite(DB_PATH) as conn:
                     conn.row_factory = sqlite3.Row
                     conn.execute("BEGIN IMMEDIATE")
-                    current = conn.execute(
-                        "SELECT review_status FROM ats_global_discovery_candidates WHERE id=?",
-                        (int(candidate["id"]),),
-                    ).fetchone()
+                    if candidate_source == "directory":
+                        current = conn.execute(
+                            "SELECT review_status FROM ats_board_registry WHERE id=? AND directory_last_crawled IS NOT NULL",
+                            (int(candidate["id"]),),
+                        ).fetchone()
+                    else:
+                        current = conn.execute(
+                            "SELECT review_status FROM ats_global_discovery_candidates WHERE id=?",
+                            (int(candidate["id"]),),
+                        ).fetchone()
                     if not current or current["review_status"] != "discovered":
                         conn.rollback()
                         continue
@@ -12672,8 +12756,9 @@ def auto_add_verified_global_ats_candidates(limit: int = 2) -> dict[str, int]:
                         (provider, board_url, key),
                     ).fetchone()
                     if board and board["review_status"] == "rejected":
+                        table = "ats_board_registry" if candidate_source == "directory" else "ats_global_discovery_candidates"
                         conn.execute(
-                            "UPDATE ats_global_discovery_candidates SET last_error_type='ExistingBoardRejected',updated_at=? WHERE id=?",
+                            f"UPDATE {table} SET last_error_type='ExistingBoardRejected',updated_at=? WHERE id=?",
                             (timestamp, int(candidate["id"])),
                         )
                         conn.commit()
@@ -12685,7 +12770,8 @@ def auto_add_verified_global_ats_candidates(limit: int = 2) -> dict[str, int]:
                         company_id = int(board["company_id"])
                         company = str(board["company_name"])
                         conn.execute(
-                            """UPDATE ats_board_registry SET review_status='active',baseline_pending=CASE WHEN review_status='active' THEN baseline_pending ELSE 1 END,
+                            """UPDATE ats_board_registry SET review_status='active',confidence='high',
+                                      baseline_pending=CASE WHEN review_status='active' THEN baseline_pending ELSE 1 END,
                                       last_verified_at=?,last_seen_at=?,last_error_type=NULL,updated_at=? WHERE id=?""",
                             (timestamp, timestamp, timestamp, board_id),
                         )
@@ -12715,14 +12801,22 @@ def auto_add_verified_global_ats_candidates(limit: int = 2) -> dict[str, int]:
                     configured_entry["company"] = company
                     configured_entry["registry_id"] = board_id
                     saved = save_config(config)
-                    conn.execute(
-                        """UPDATE ats_global_discovery_candidates
-                           SET confidence='high',review_status='linked',linked_company_id=?,linked_board_registry_id=?,
-                               last_error_type=NULL,updated_at=? WHERE id=?""",
-                        (company_id, board_id, timestamp, int(candidate["id"])),
-                    )
+                    if candidate_source == "global":
+                        conn.execute(
+                            """UPDATE ats_global_discovery_candidates
+                               SET confidence='high',review_status='linked',linked_company_id=?,linked_board_registry_id=?,
+                                   last_error_type=NULL,updated_at=? WHERE id=?""",
+                            (company_id, board_id, timestamp, int(candidate["id"])),
+                        )
                     conn.commit()
             except Exception as exc:
+                if candidate_source == "directory":
+                    with DB_LOCK, connect_sqlite(DB_PATH) as conn:
+                        conn.execute(
+                            "UPDATE ats_board_registry SET last_error_type=?,updated_at=? WHERE id=? AND review_status='discovered'",
+                            (type(exc).__name__[:80], timestamp, int(candidate["id"])),
+                        )
+                        conn.commit()
                 failed += 1
                 log.warning("Global ATS auto-add failed provider=%s error_type=%s", provider, type(exc).__name__)
                 continue
@@ -12937,7 +13031,7 @@ def list_global_ats_candidates(status: str | None = None, provider: str | None =
     query = """SELECT g.id,g.provider,g.board_key,g.board_url,g.candidate_host,
                       g.discovery_method,g.source_reference,g.source_captured_at,
                       g.first_discovered_at,g.last_seen_at,g.confidence,g.review_status,
-                      g.linked_company_id,g.linked_board_registry_id,c.company_name,
+                      g.linked_company_id,g.linked_board_registry_id,g.last_error_type,c.company_name,
                       b.review_status AS board_review_status,
                       (SELECT m.row_number FROM company_watch_manifest_rows m
                        WHERE m.candidate_id=g.id ORDER BY m.imported_at DESC LIMIT 1) AS manifest_row_number,
