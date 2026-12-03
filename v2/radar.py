@@ -52,7 +52,7 @@ from v2.job_requirements import (
 )
 from v2.job_description_quality import assess_job_description
 from v2 import (
-    ats_directory, auth, board_discovery, board_scheduler, candidate_profile,
+    ats_directory, auth, board_discovery, board_scheduler, candidate_profile, career_evidence,
     clerk_auth, company_watch_manifest, global_ats_discovery, google_oauth,
     google_alerts_gmail, google_alerts_job_verifier, hirebase,
     theirstack_api, brightdata_linkedin, phone_numbers, profile_taxonomy,
@@ -11639,6 +11639,83 @@ async def parse_onboarding_linkedin(
     return result
 
 
+@app.get("/api/career-profile/evidence")
+def read_career_profile_evidence(user: dict[str, Any] = Depends(require_authenticated)):
+    try:
+        return {"items": career_evidence.list_for_user(DB_PATH, int(user["id"]))}
+    except career_evidence.CareerEvidenceKeyError:
+        raise HTTPException(status_code=503, detail="Private career evidence storage is not configured.") from None
+
+
+@app.delete("/api/career-profile/evidence")
+def delete_career_profile_evidence(user: dict[str, Any] = Depends(require_authenticated)):
+    deleted = career_evidence.clear_for_user(DB_PATH, int(user["id"]))
+    return {"deleted": deleted}
+
+
+@app.post("/api/career-profile/import/{source}")
+async def parse_career_profile_source(
+    source: str,
+    file: UploadFile = File(...),
+    user: dict[str, Any] = Depends(require_authenticated),
+):
+    from v2 import linkedin_profile_parser
+
+    if source not in career_evidence.SOURCES:
+        await file.close()
+        raise HTTPException(status_code=404, detail="Choose a resume or LinkedIn export.")
+    _enforce_member_action_limit(
+        user, "profile_import", limit=20,
+        detail="You've reached the hourly profile import limit. Please try again later.",
+    )
+    filename = file.filename or ("resume.pdf" if source == "resume" else "profile.zip")
+    try:
+        if source == "resume":
+            suffix = Path(filename).suffix.lower()
+            if suffix not in resume_parser.SUPPORTED_EXTENSIONS:
+                raise HTTPException(status_code=422, detail="Upload a PDF or DOCX resume.")
+            content = await file.read(resume_parser.MAX_RESUME_BYTES + 1)
+            result = await asyncio.to_thread(_parse_resume_with_taxonomy, filename, content)
+        else:
+            if Path(filename).suffix.lower() != ".zip":
+                raise HTTPException(status_code=422, detail="Upload the full LinkedIn export ZIP.")
+            content = await file.read(linkedin_profile_parser.MAX_UPLOAD_BYTES + 1)
+            result = await asyncio.to_thread(
+                linkedin_profile_parser.parse_linkedin_export,
+                filename,
+                content,
+                extra_skills=profile_taxonomy.list_enabled_labels(DB_PATH, "skill"),
+                extra_roles=profile_taxonomy.list_enabled_labels(DB_PATH, "role"),
+            )
+    except resume_parser.ResumeParseError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except linkedin_profile_parser.LinkedInProfileParseError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    finally:
+        await file.close()
+    return {"career_evidence": result.get("career_evidence", [])}
+
+
+@app.put("/api/career-profile/evidence/{source}")
+def save_career_profile_evidence(
+    source: str,
+    payload: dict[str, Any],
+    user: dict[str, Any] = Depends(require_authenticated),
+):
+    if source not in career_evidence.SOURCES:
+        raise HTTPException(status_code=404, detail="Choose a resume or LinkedIn source.")
+    if set(payload) != {"confirmed", "items"} or payload.get("confirmed") is not True:
+        raise HTTPException(status_code=422, detail="Review and confirm the career evidence before saving it.")
+    try:
+        saved = career_evidence.replace_source(DB_PATH, int(user["id"]), source, payload.get("items"))
+        items = career_evidence.list_for_user(DB_PATH, int(user["id"]))
+    except career_evidence.CareerEvidenceKeyError:
+        raise HTTPException(status_code=503, detail="Private career evidence storage is not configured.") from None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"saved": saved, "items": items}
+
+
 @app.post("/api/onboarding/complete")
 def complete_user_onboarding(
     payload: dict[str, Any],
@@ -11652,11 +11729,26 @@ def complete_user_onboarding(
         "work_modes", "work_mode_locations", "remote_only", "certifications", "education", "positions", "projects",
         "linkedin_profile_imported", "resume_reviewed", "remote_worldwide",
         "hybrid_includes_onsite_locations", "hybrid_excluded_onsite_locations",
+        "career_evidence_consent", "career_evidence",
     }
     if set(payload) - allowed:
         raise HTTPException(status_code=422, detail="The profile contains unsupported fields.")
     if payload.get("resume_reviewed") is not True:
         raise HTTPException(status_code=422, detail="Review and confirm your resume details before continuing.")
+    evidence_consent = payload.get("career_evidence_consent", False)
+    if not isinstance(evidence_consent, bool):
+        raise HTTPException(status_code=422, detail="career_evidence_consent must be true or false.")
+    try:
+        evidence_items = career_evidence.normalize_sources(
+            payload.get("career_evidence", {}) if evidence_consent else {}
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if evidence_items:
+        try:
+            career_evidence.ensure_encryption_configured()
+        except career_evidence.CareerEvidenceKeyError:
+            raise HTTPException(status_code=503, detail="Private career evidence storage is not configured.") from None
     if not candidate_profile.resume_is_recently_processed(DB_PATH, user["id"]):
         raise HTTPException(status_code=422, detail="Upload and parse your resume before continuing.")
     name = payload.get("name")
@@ -11791,6 +11883,7 @@ def complete_user_onboarding(
         )
         candidate_profile.complete_onboarding(
             DB_PATH, int(user["id"]), display_name=name.strip(), phone=phone.strip(), profile=profile_data,
+            career_evidence_items=evidence_items,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

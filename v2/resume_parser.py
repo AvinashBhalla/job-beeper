@@ -77,7 +77,24 @@ _DATE_RANGE = re.compile(
 _SECTION_HEADINGS = {
     "education", "projects", "skills", "technical skills", "certifications",
     "awards", "publications", "volunteering", "interests", "summary",
-    "professional summary", "profile", "objective", "languages",
+    "professional summary", "profile", "objective", "languages", "experience",
+    "work experience", "professional experience", "employment history", "work history",
+    "leadership", "achievements",
+}
+
+_CAREER_EVIDENCE_HEADINGS = {
+    "experience": ("experience", "work experience", "professional experience", "employment history", "work history"),
+    "project": ("projects", "project experience", "personal projects"),
+    "education": ("education", "academic background"),
+    "certification": ("certifications", "certificates", "licenses", "licenses and certifications"),
+    "skill": ("skills", "technical skills", "core skills", "skills and tools"),
+    "achievement": ("awards", "publications", "volunteering", "leadership", "achievements"),
+    "summary": ("summary", "professional summary", "profile", "objective"),
+}
+_CAREER_EVIDENCE_HEADING_KIND = {
+    re.sub(r"[^a-z ]", "", heading.casefold()).strip(): kind
+    for kind, headings in _CAREER_EVIDENCE_HEADINGS.items()
+    for heading in headings
 }
 
 
@@ -370,6 +387,62 @@ def _find_skills(text: str, extra_skills: tuple[str, ...] | list[str] = ()) -> l
     return found
 
 
+def _extract_career_evidence(text: str, skills: list[str]) -> list[dict[str, str]]:
+    """Return bounded source snippets; uploaded files and full extracted text are discarded."""
+    items: list[dict[str, str]] = []
+    active_kind = ""
+    active_ref = ""
+    known_headings = {
+        re.sub(r"[^a-z ]", "", heading.casefold()).strip()
+        for heading in _SECTION_HEADINGS
+    }
+    for raw_line in text.splitlines():
+        line = re.sub(r"\s+", " ", raw_line).strip()
+        if not line:
+            continue
+        heading = re.sub(r"[^a-z ]", "", line.casefold()).strip()
+        if heading in _CAREER_EVIDENCE_HEADING_KIND:
+            active_kind = _CAREER_EVIDENCE_HEADING_KIND[heading]
+            active_ref = line.strip(" :-")[:100]
+            continue
+        if heading in known_headings:
+            active_kind = ""
+            active_ref = ""
+            continue
+        if not active_kind:
+            continue
+        line = re.sub(r"^[\s•·*\-–—]+", "", line).strip()
+        line = re.sub(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}", "[email]", line)
+        if len(line) < 8:
+            continue
+        item = {"kind": active_kind, "text": line[:1_800], "source_ref": active_ref}
+        if items and items[-1]["kind"] == active_kind and items[-1]["source_ref"] == active_ref:
+            previous = items[-1]["text"]
+            # Join obvious PDF line wraps without combining separate completed bullets.
+            if (not re.match(r"^[•·*\-–—]", raw_line.strip()) and previous
+                    and not re.search(r"[.!?;:]$", previous) and len(previous) < 1_000):
+                items[-1]["text"] = (previous + " " + line)[:1_800]
+                continue
+        items.append(item)
+        if len(items) >= 100:
+            break
+
+    positions, _ = _extract_positions(text)
+    for position in positions:
+        fields = [
+            ("Role", position.get("title")), ("Company", position.get("company")),
+            ("Dates", f"{position.get('start_date', '')} - {position.get('end_date', '')}".strip(" -")),
+            ("Location", position.get("location")),
+        ]
+        content = "; ".join(f"{label}: {value}" for label, value in fields if value)
+        if content:
+            items.append({"kind": "experience", "text": content[:1_800], "source_ref": "Dated work history"})
+
+    for skill in skills:
+        items.append({"kind": "skill", "text": skill[:1_800], "source_ref": "Detected in resume"})
+    return items[:120]
+
+
 _RESUME_ROLE_RULES = (
     ("Full Stack", r"\bfull.?stack\b"),
     ("Backend", r"\bback.?end\b|\bserver.?side\b"),
@@ -531,6 +604,7 @@ def parse_resume(
         for category in _classify_resume_roles(evidence, extra_roles)
     ))
     skills = _find_skills(text, extra_skills)
+    career_evidence = _extract_career_evidence(text, skills)
     suggestions = {
         "name": name,
         "phone": phone,
@@ -544,6 +618,7 @@ def parse_resume(
     }
     return {
         "suggestions": suggestions,
+        "career_evidence": career_evidence,
         "found_fields": [key for key, value in suggestions.items() if value not in ([], None, False, {}, "")],
         "missing_required_fields": [key for key in ("target_roles", "locations") if not suggestions[key]],
         "requires_confirmation": True,

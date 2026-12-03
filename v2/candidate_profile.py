@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from v2 import career_evidence
 from v2.sqlite_store import connect as connect_sqlite
 
 PROFILE_FIELDS = {"certifications", "linkedin_profile_imported"}
@@ -57,6 +58,7 @@ def init_schema(db_path: Path) -> None:
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(candidate_profiles)")}
         if "skipped_at" not in columns:
             conn.execute("ALTER TABLE candidate_profiles ADD COLUMN skipped_at TEXT")
+    career_evidence.init_schema(path)
 
 
 def allow_signup_attempt(db_path: Path, client_ip: str, limit: int = 5) -> bool:
@@ -163,6 +165,7 @@ def complete_onboarding(
     display_name: str,
     phone: str,
     profile: dict[str, Any],
+    career_evidence_items: list[dict[str, str]] | None = None,
 ) -> None:
     serializable = {key: profile[key] for key in PROFILE_FIELDS if key in profile}
     timestamp = _timestamp()
@@ -175,3 +178,5 @@ def complete_onboarding(
         )
         if cursor.rowcount != 1:
             raise ValueError("This account is not awaiting first-run setup.")
+        if career_evidence_items is not None:
+            career_evidence.replace_all_in_connection(conn, int(user_id), career_evidence_items)

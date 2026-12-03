@@ -233,6 +233,7 @@
       parseQueue: Promise.resolve(),
       pendingParses: 0,
       uploadVersions: { resume: 0, linkedin: 0 },
+      careerEvidence: { resume: [], linkedin: [] },
       destroyed: false,
       linkedinFile: null,
       linkedinImported: false,
@@ -304,7 +305,7 @@
                 <input data-file="resume" type="file" accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" aria-describedby="jb-resume-file-name jb-resume-help jb-resume-error">
               </label>
               <p id="jb-resume-file-name" class="jb-onboarding__file-name">No resume selected</p>
-              <p id="jb-resume-help" class="jb-onboarding__fineprint">PDF or DOCX, up to 5 MB. Your file is sent securely to the profile parser.</p>
+              <p id="jb-resume-help" class="jb-onboarding__fineprint">PDF or DOCX, up to 5 MB. Files are discarded after parsing. If you opt in after review, selected structured career details are saved to your private Resume profile and can be deleted any time.</p>
               <small class="jb-onboarding__field-error" data-field-error="resume" id="jb-resume-error" role="alert" hidden></small>
             </div>
             <div class="jb-onboarding__upload jb-onboarding__upload--optional">
@@ -313,7 +314,7 @@
                 <input data-file="linkedin" type="file" accept=".zip,application/zip" aria-describedby="jb-linkedin-file-name jb-linkedin-help jb-linkedin-error">
               </label>
               <p id="jb-linkedin-file-name" class="jb-onboarding__file-name">No export selected</p>
-              <p id="jb-linkedin-help" class="jb-onboarding__fineprint">ZIP, up to 20 MB. Your export is optional.</p>
+              <p id="jb-linkedin-help" class="jb-onboarding__fineprint">ZIP, up to 20 MB. Optional. The archive is discarded after parsing; selected details are saved only if you opt in after review.</p>
               <small class="jb-onboarding__field-error" data-field-error="linkedin" id="jb-linkedin-error" role="alert" hidden></small>
             </div>
             </div>
@@ -331,6 +332,10 @@
             <h2 id="jb-review-heading" tabindex="-1">Review your profile</h2>
             <p class="jb-onboarding__subheading">These details will be used to score jobs and set up your preferences.</p>
             <div class="jb-onboarding__review" data-role="review"></div>
+            <h3>Career evidence for future resume tailoring</h3>
+            <p class="jb-onboarding__subheading">Select the source-backed details to keep. Resume files are discarded; only selected text snippets and their source labels are saved. No hosted AI service receives your resume.</p>
+            <div class="career-evidence-list" data-role="career-evidence-review"></div>
+            <label class="jb-onboarding__confirm"><input type="checkbox" name="career_evidence_consent"><span>Save the selected career evidence to my private profile. I can delete it later from Resume.</span></label>
             <label class="jb-onboarding__confirm"><input type="checkbox" name="resume_reviewed" required><span>I reviewed the extracted details and corrected anything that was inaccurate.</span></label>
             <small class="jb-onboarding__field-error" data-field-error="resume_reviewed" role="alert" hidden></small>
           </section>
@@ -911,6 +916,13 @@
         ['Certifications', state.data.certifications.join(', ') || 'None detected'],
       ];
       root.querySelector('[data-role="review"]').innerHTML = rows.map(([label, value]) => `<div><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value)}</dd></div>`).join('');
+      const evidenceList = root.querySelector('[data-role="career-evidence-review"]');
+      const evidenceRows = ['resume', 'linkedin'].flatMap((source) =>
+        state.careerEvidence[source].map((item, index) => ({ source, index, item })),
+      );
+      evidenceList.innerHTML = evidenceRows.length ? evidenceRows.map(({ source, index, item }) =>
+        `<label class="career-evidence-item"><input type="checkbox" data-onboarding-evidence-source="${source}" data-onboarding-evidence-index="${index}" checked> <strong>${escapeHtml(item.kind.replaceAll('_', ' '))} · ${source === 'resume' ? 'Resume' : 'LinkedIn'} · ${escapeHtml(item.source_ref || 'Extracted detail')}</strong><p>${escapeHtml(item.text)}</p></label>`
+      ).join('') : '<p class="jb-onboarding__subheading">No additional career evidence was detected. You can add documents later from Resume.</p>';
     }
 
     function goTo(step, { focusHeading = true } = {}) {
@@ -1001,6 +1013,7 @@
           if (!result || typeof result !== 'object' || !result.suggestions) throw new Error('The parser returned an unexpected response.');
           if (version !== state.uploadVersions[kind]) return;
           mergeSuggestions(kind, result.suggestions);
+          state.careerEvidence[kind] = Array.isArray(result.career_evidence) ? result.career_evidence : [];
           if (isResume && version === state.uploadVersions.resume) state.resumeReviewed = true;
           if (!isResume) state.linkedinImported = true;
           clearFieldErrors(isResume ? 'resume' : 'linkedin');
@@ -1034,6 +1047,7 @@
         state.resumeFile = input.files?.[0] || null;
         input.value = '';
         state.resumeReviewed = false;
+        if (!state.resumeFile) state.careerEvidence.resume = [];
         const version = ++state.uploadVersions.resume;
         root.querySelector('#jb-resume-file-name').textContent = state.resumeFile?.name || 'No resume selected';
         if (!state.resumeFile) setFieldError('resume', '');
@@ -1041,6 +1055,7 @@
       } else if (input.matches('[data-file="linkedin"]')) {
         state.linkedinFile = input.files?.[0] || null;
         input.value = '';
+        if (!state.linkedinFile) state.careerEvidence.linkedin = [];
         const version = ++state.uploadVersions.linkedin;
         root.querySelector('#jb-linkedin-file-name').textContent = state.linkedinFile?.name || 'No export selected';
         if (!state.linkedinFile) setFieldError('linkedin', '');
@@ -1334,6 +1349,12 @@
         certifications: state.data.certifications,
         resume_reviewed: true,
         linkedin_profile_imported: state.linkedinImported,
+        career_evidence_consent: form.elements.career_evidence_consent.checked,
+        career_evidence: form.elements.career_evidence_consent.checked
+          ? Object.fromEntries(['resume', 'linkedin'].map((source) => [source,
+            state.careerEvidence[source].filter((_item, index) => root.querySelector(`[data-onboarding-evidence-source="${source}"][data-onboarding-evidence-index="${index}"]`)?.checked !== false),
+          ]))
+          : {},
       };
       setBusy(true, 'Saving your profile…');
       const submitButton = root.querySelector('[data-action="submit"]');

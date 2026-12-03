@@ -22,6 +22,8 @@ services:
         required: false
       - path: /home/ubuntu/.config/job-beeper/dev-brightdata.env
         required: false
+      - path: /home/ubuntu/.config/job-beeper/dev-career-evidence.env
+        required: true
     environment:
       JOB_RADAR_DB: /data/jobs.db
       POSTHOG_PROJECT_TOKEN: ${POSTHOG_PROJECT_TOKEN:-}
