@@ -3,7 +3,7 @@
 # Port is loopback-only; use an SSH tunnel to open the dashboard.
 services:
   radar:
-    image: job-beeper-dev:career-evidence-20261203
+    image: job-beeper-dev:sidebar-ats-discovery-20261204
     build:
       context: ..
       dockerfile: v2/Dockerfile
@@ -30,7 +30,9 @@ services:
       POSTHOG_HOST: ${POSTHOG_HOST:-}
       POSTHOG_DEV_EXCEPTION_AUTOCAPTURE: ${POSTHOG_DEV_EXCEPTION_AUTOCAPTURE:-false}
       POSTHOG_BROWSER_ENABLED: ${POSTHOG_BROWSER_ENABLED:-false}
-      JOB_BEEPER_ENABLE_GLOBAL_ATS_DISCOVERY: ${JOB_BEEPER_ENABLE_GLOBAL_ATS_DISCOVERY:-true}
+      JOB_BEEPER_ENABLE_GLOBAL_ATS_DISCOVERY: "true"
+      JOB_BEEPER_GLOBAL_ATS_DISCOVERY_INTERVAL_SECONDS: "120"
+      JOB_BEEPER_GLOBAL_ATS_DISCOVERY_INITIAL_DELAY_SECONDS: "60"
       JOB_BEEPER_NAUKRI_RELAY_MODE: ${JOB_BEEPER_NAUKRI_RELAY_MODE:-github}
       # This service is loopback-only and used through an SSH tunnel; production stays Secure=true.
       JOB_BEEPER_COOKIE_SECURE: ${JOB_BEEPER_COOKIE_SECURE:-false}

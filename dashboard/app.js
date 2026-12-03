@@ -33,6 +33,7 @@
   let locationOptionsPendingScope = '';
   let locationOptionsLoadedAt = 0;
   const THEME_STORAGE_KEY = 'job_beeper_theme';
+  const SIDEBAR_COLLAPSED_STORAGE_KEY = 'job_beeper_sidebar_collapsed';
 
   const state = {
     jobs: [],
@@ -99,6 +100,32 @@
   };
 
   const $ = id => document.getElementById(id);
+
+  function initSidebarToggle() {
+    const shell = document.querySelector('.app-shell');
+    const toggle = $('sidebarToggle');
+    if (!shell || !toggle) return;
+
+    shell.querySelectorAll('.nav-link-item').forEach(link => {
+      const label = link.querySelector('span:not(.nav-counter):not(.pulse-dot)')?.textContent.trim();
+      if (label) link.setAttribute('aria-label', label);
+    });
+
+    let collapsed = false;
+    try { collapsed = localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) === 'true'; } catch (_) { }
+    const applyCollapsedState = value => {
+      collapsed = Boolean(value);
+      shell.classList.toggle('sidebar-collapsed', collapsed);
+      const label = collapsed ? 'Expand sidebar' : 'Collapse sidebar';
+      toggle.setAttribute('aria-label', label);
+      toggle.setAttribute('title', label);
+      toggle.setAttribute('aria-expanded', String(!collapsed));
+      try { localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, String(collapsed)); } catch (_) { }
+    };
+
+    applyCollapsedState(collapsed);
+    toggle.addEventListener('click', () => applyCollapsedState(!collapsed));
+  }
 
   function esc(value) {
     return String(value ?? '').replace(/[&<>"']/g, char => ({
@@ -3922,7 +3949,7 @@
         if (notice) notice.hidden = true;
         window.showSection?.('jobsSection', true);
       }
-      void loadJobsFeed({ refreshSummary: true });
+      void loadJobsFeed({ refreshSummary: true, preferencesSaved: true });
       showToast('Preferences saved successfully. Your personalized matching has been updated.', 'success');
       if ($('saveStatusMessage')) $('saveStatusMessage').textContent = 'Saved.';
     } catch (e) {
@@ -4046,7 +4073,7 @@
     }
   }
 
-  async function loadJobsFeed({ usePrefetch = false, prefetchNext = true, refreshSummary = false } = {}) {
+  async function loadJobsFeed({ usePrefetch = false, prefetchNext = true, refreshSummary = false, preferencesSaved = false } = {}) {
     if (signingOut) return;
     const params = jobsFeedParams();
     const nextLocationScope = locationOptionsParams().toString();
@@ -4109,8 +4136,12 @@
         renderFeed();
       }
       showToast(state.pagination
-        ? 'Sync failed. Showing the last loaded jobs.'
-        : 'Live jobs are unavailable. Try Sync again.', 'error', 5000);
+        ? (preferencesSaved
+          ? 'Preferences were saved, but jobs could not be refreshed. Showing the last loaded jobs.'
+          : 'Sync failed. Showing the last loaded jobs.')
+        : (preferencesSaved
+          ? 'Preferences were saved, but live jobs are unavailable. Try Sync again.'
+          : 'Live jobs are unavailable. Try Sync again.'), 'error', 6000);
     } finally {
       if (jobsFeedRequest === request) {
         jobsFeedRequest = null;
@@ -5886,6 +5917,7 @@
   }
 
   async function init() {
+    initSidebarToggle();
     initThemeSystem();
     bindAuthEvents();
     setAuthPanel('authLoadingPanel');

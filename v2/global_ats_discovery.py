@@ -562,7 +562,6 @@ def run_commoncrawl_once(
                     "output": "json",
                     "fl": "url,timestamp,status,mime,filename,offset,length",
                     "limit": COMMONCRAWL_MAX_RECORDS,
-                    "collapse": "urlkey",
                 },
                 headers={"User-Agent": COMMONCRAWL_USER_AGENT, "Accept": "application/json"},
                 timeout=COMMONCRAWL_TIMEOUT_SECONDS,

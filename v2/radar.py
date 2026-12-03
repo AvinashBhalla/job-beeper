@@ -10232,14 +10232,33 @@ async def scheduler() -> None:
 
 
 async def global_ats_discovery_worker() -> None:
+    try:
+        initial_delay = max(0, int(os.getenv("JOB_BEEPER_GLOBAL_ATS_DISCOVERY_INITIAL_DELAY_SECONDS", "0")))
+        interval = max(
+            global_ats_discovery.COMMONCRAWL_MIN_INTERVAL_SECONDS,
+            int(os.getenv("JOB_BEEPER_GLOBAL_ATS_DISCOVERY_INTERVAL_SECONDS", "120")),
+        )
+    except ValueError:
+        initial_delay, interval = 0, 120
+    if initial_delay:
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=initial_delay)
+            return
+        except asyncio.TimeoutError:
+            pass
     while not stop_event.is_set():
         try:
-            await asyncio.to_thread(run_commoncrawl_candidate_discovery)
+            result = await asyncio.to_thread(run_commoncrawl_candidate_discovery)
+            log.info(
+                "Global ATS discovery cycle outcome=%s provider=%s candidates=%s auto_added=%s",
+                result.get("outcome"), result.get("provider"),
+                result.get("candidate_count", 0), result.get("auto_added", 0),
+            )
         except Exception as exc:
             log.warning("Global ATS discovery cycle failed error_type=%s", type(exc).__name__)
 
         try:
-            await asyncio.wait_for(stop_event.wait(), timeout=3600)
+            await asyncio.wait_for(stop_event.wait(), timeout=interval)
         except asyncio.TimeoutError:
             pass
 
@@ -12420,21 +12439,27 @@ def update_config(
     payload: dict[str, Any],
     background_tasks: BackgroundTasks,
 ):
+    previous = get_config()
     saved = save_config(payload)
-    user_preferences.sync_first_admin_preferences(DB_PATH, saved)
+    admin_preferences_changed = user_preferences.sync_first_admin_preferences(DB_PATH, saved)
+    matching_preferences_changed = (
+        user_preferences.preferences_fingerprint(previous, MATCHER_RULES_VERSION)
+        != user_preferences.preferences_fingerprint(saved, MATCHER_RULES_VERSION)
+    )
     # Admin candidate-profile edits must refresh that same first-admin
     # evaluation set. Otherwise saved preferences advance while existing job
     # evaluations retain the old fingerprint and are not eligible for alerts.
-    with connect_sqlite(DB_PATH) as conn:
-        admin = conn.execute(
-            "SELECT id FROM users WHERE role='admin' AND status='active' ORDER BY id LIMIT 1"
-        ).fetchone()
-    if admin is not None:
-        admin_id = int(admin[0])
-        admin_preferences = user_preferences.get_user_preferences(DB_PATH, admin_id)
-        background_tasks.add_task(
-            refresh_user_job_evaluations, admin_id, admin_preferences
-        )
+    if admin_preferences_changed and matching_preferences_changed:
+        with connect_sqlite(DB_PATH) as conn:
+            admin = conn.execute(
+                "SELECT id FROM users WHERE role='admin' AND status='active' ORDER BY id LIMIT 1"
+            ).fetchone()
+        if admin is not None:
+            admin_id = int(admin[0])
+            admin_preferences = user_preferences.get_user_preferences(DB_PATH, admin_id)
+            background_tasks.add_task(
+                refresh_user_job_evaluations, admin_id, admin_preferences
+            )
     return {"config": saved, "runtime_path": str(RUNTIME_CONFIG_PATH)}
 
 
@@ -12690,6 +12715,181 @@ def import_global_ats_candidates(payload: dict[str, Any]):
         "preserved_terminal": preserved_terminal, "skipped": skipped, "errors": errors,
         "company_records_created": 0, "boards_linked": 0, "verified": 0, "activated": 0,
     }
+
+
+AUTO_ADD_GLOBAL_ATS_PROVIDERS = {
+    "workday": ("workday_boards", WORKDAY_MAX_BOARDS),
+    "smartrecruiters": ("smartrecruiters_boards", SMARTRECRUITERS_MAX_BOARDS),
+}
+
+
+def auto_add_verified_global_ats_candidates(limit: int = 2) -> dict[str, int]:
+    """Probe and schedule a small batch of newly found Workday/SR public boards."""
+    limit = max(0, min(int(limit), 2))
+    if not limit:
+        return {"attempted": 0, "added": 0, "failed": 0}
+
+    with connect_sqlite(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        candidates = conn.execute(
+            """SELECT id,provider,board_key,board_url,candidate_host
+               FROM ats_global_discovery_candidates
+               WHERE review_status='discovered' AND last_error_type IS NULL
+                 AND provider IN ('workday','smartrecruiters')
+               ORDER BY last_seen_at DESC,id DESC LIMIT 100"""
+        ).fetchall()
+
+    attempted = added = failed = 0
+    for row in candidates:
+        if attempted >= limit:
+            break
+        candidate = dict(row)
+        provider = str(candidate["provider"])
+        config_key, max_boards = AUTO_ADD_GLOBAL_ATS_PROVIDERS[provider]
+        board_url = str(candidate["board_url"])
+        detected = board_discovery.detect_ats_board(board_url)
+        if not detected or detected.get("provider") != provider:
+            continue
+
+        def same_board(item: Any) -> bool:
+            if not isinstance(item, dict):
+                return False
+            if provider == "workday":
+                parsed = _parse_workday_board_url(item.get("url"))
+                return bool(parsed and f"{parsed['tenant']}:{parsed['site']}".casefold() == str(candidate["board_key"]).casefold())
+            value = item.get("company_identifier") or item.get("identifier")
+            return isinstance(value, str) and value.strip().casefold() == str(candidate["board_key"]).casefold()
+
+        entries = list(get_config().get(config_key) or [])
+        if not any(same_board(item) for item in entries) and len(entries) >= max_boards:
+            continue
+
+        attempted += 1
+        try:
+            if board_discovery.probe_public_board(candidate).get("verified") is not True:
+                raise ValueError("public_board_probe_not_verified")
+        except Exception as exc:
+            with DB_LOCK, connect_sqlite(DB_PATH) as conn:
+                conn.execute(
+                    "UPDATE ats_global_discovery_candidates SET last_error_type=?,updated_at=? WHERE id=? AND review_status='discovered'",
+                    (type(exc).__name__[:80], iso(now()), int(candidate["id"])),
+                )
+                conn.commit()
+            failed += 1
+            log.info("Global ATS board probe failed provider=%s error_type=%s", provider, type(exc).__name__)
+            continue
+
+        key = str(candidate["board_key"])
+        label = str(detected.get("tenant") or key.split(":", 1)[0]) if provider == "workday" else key
+        company = re.sub(r"(?<=[a-z])(?=[A-Z])|[-_]+", " ", label).strip().title() or provider.title()
+        new_entry = {"url": board_url, "company": company} if provider == "workday" else {
+            "company_identifier": key, "company": company,
+        }
+        timestamp = iso(now()) or ""
+
+        # Serialize with dashboard saves so discovery cannot overwrite newer settings.
+        with config_lock:
+            config = get_config()
+            entries = list(config.get(config_key) or [])
+            configured_entry = next((item for item in entries if same_board(item)), None)
+            if configured_entry is None and len(entries) >= max_boards:
+                continue
+            if configured_entry is None:
+                entries.append(new_entry)
+                configured_entry = new_entry
+            config[config_key] = entries
+            config.setdefault("source_enabled", {})[provider] = True
+            try:
+                validate_config(_merge_config(_default_config(), config))
+            except HTTPException as exc:
+                with DB_LOCK, connect_sqlite(DB_PATH) as conn:
+                    conn.execute(
+                        "UPDATE ats_global_discovery_candidates SET last_error_type=?,updated_at=? WHERE id=? AND review_status='discovered'",
+                        (f"Config{exc.status_code}", timestamp, int(candidate["id"])),
+                    )
+                    conn.commit()
+                failed += 1
+                continue
+
+            try:
+                with DB_LOCK, connect_sqlite(DB_PATH) as conn:
+                    conn.row_factory = sqlite3.Row
+                    conn.execute("BEGIN IMMEDIATE")
+                    current = conn.execute(
+                        "SELECT review_status FROM ats_global_discovery_candidates WHERE id=?",
+                        (int(candidate["id"]),),
+                    ).fetchone()
+                    if not current or current["review_status"] != "discovered":
+                        conn.rollback()
+                        continue
+                    board = conn.execute(
+                        """SELECT b.id,b.company_id,b.review_status,c.company_name
+                           FROM ats_board_registry b JOIN employer_companies c ON c.id=b.company_id
+                           WHERE b.provider=? AND (b.board_url=? OR lower(b.board_key)=lower(?))
+                           ORDER BY CASE b.review_status WHEN 'active' THEN 0 ELSE 1 END,b.id LIMIT 1""",
+                        (provider, board_url, key),
+                    ).fetchone()
+                    if board and board["review_status"] == "rejected":
+                        conn.execute(
+                            "UPDATE ats_global_discovery_candidates SET last_error_type='ExistingBoardRejected',updated_at=? WHERE id=?",
+                            (timestamp, int(candidate["id"])),
+                        )
+                        conn.commit()
+                        failed += 1
+                        continue
+                    if board:
+                        board_id = int(board["id"])
+                        company_id = int(board["company_id"])
+                        company = str(board["company_name"])
+                        conn.execute(
+                            """UPDATE ats_board_registry SET review_status='active',baseline_pending=CASE WHEN review_status='active' THEN baseline_pending ELSE 1 END,
+                                      last_verified_at=?,last_seen_at=?,last_error_type=NULL,updated_at=? WHERE id=?""",
+                            (timestamp, timestamp, timestamp, board_id),
+                        )
+                    else:
+                        domain = f"ats-auto:{provider}:{key.casefold()}"
+                        conn.execute(
+                            """INSERT OR IGNORE INTO employer_companies(
+                                   company_name,domain,website_url,careers_url,country,discovery_status,
+                                   pages_checked,last_discovered_at,error_count,created_at,updated_at
+                               ) VALUES(?,?,?,?,NULL,'auto_discovered',0,?,0,?,?)""",
+                            (company, domain, board_url, board_url, timestamp, timestamp, timestamp),
+                        )
+                        company_id = int(conn.execute(
+                            "SELECT id FROM employer_companies WHERE domain=?", (domain,),
+                        ).fetchone()[0])
+                        cursor = conn.execute(
+                            """INSERT INTO ats_board_registry(
+                                   company_id,provider,board_key,board_url,discovered_from,confidence,
+                                   collector_source,collector_available,review_status,last_verified_at,
+                                   last_seen_at,baseline_pending,created_at,updated_at
+                               ) VALUES(?,?,?,?,?,'high',?,1,'active',?,?,1,?,?)""",
+                            (company_id, provider, key, board_url, board_url, provider,
+                             timestamp, timestamp, timestamp, timestamp),
+                        )
+                        board_id = int(cursor.lastrowid)
+                    configured_entry["company"] = company
+                    configured_entry["registry_id"] = board_id
+                    saved = save_config(config)
+                    conn.execute(
+                        """UPDATE ats_global_discovery_candidates
+                           SET confidence='high',review_status='linked',linked_company_id=?,linked_board_registry_id=?,
+                               last_error_type=NULL,updated_at=? WHERE id=?""",
+                        (company_id, board_id, timestamp, int(candidate["id"])),
+                    )
+                    conn.commit()
+            except Exception as exc:
+                failed += 1
+                log.warning("Global ATS auto-add failed provider=%s error_type=%s", provider, type(exc).__name__)
+                continue
+
+        try:
+            board_scheduler.sync_config(str(DB_PATH), saved)
+        except Exception as exc:
+            log.warning("Global ATS schedule sync deferred provider=%s error_type=%s", provider, type(exc).__name__)
+        added += 1
+
+    return {"attempted": attempted, "added": added, "failed": failed}
 
 
 COMPANY_WATCH_MANIFEST_PATH = Path(__file__).with_name("data") / "company_watch_companies_2026-11-18.csv"
@@ -13067,10 +13267,12 @@ def global_ats_discovery_status():
 @app.post("/api/discovery/global-candidates/discover/commoncrawl", dependencies=[Depends(require_admin)])
 def run_commoncrawl_candidate_discovery():
     """Run one globally serialized Common Crawl catalogue refresh or provider query."""
-    return global_ats_discovery.run_commoncrawl_once(
+    result = global_ats_discovery.run_commoncrawl_once(
         str(DB_PATH),
         importer=import_global_ats_candidates,
     )
+    auto_add = auto_add_verified_global_ats_candidates()
+    return {**result, "auto_added": auto_add["added"], "auto_add_attempted": auto_add["attempted"]}
 
 
 @app.post("/api/discovery/global-candidates/discover/sitemaps", dependencies=[Depends(require_admin)])
