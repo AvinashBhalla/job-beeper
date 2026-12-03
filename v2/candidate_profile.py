@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from v2 import career_evidence
-from v2.sqlite_store import connect as connect_sqlite
+from v2.sqlite_store import DB_LOCK, SQLITE_BUSY_TIMEOUT_MS, connect as connect_sqlite
 
 PROFILE_FIELDS = {"certifications", "linkedin_profile_imported"}
 ONBOARDING_TTL_SECONDS = 60 * 60
@@ -20,7 +20,7 @@ def _connect(path: Path) -> sqlite3.Connection:
     conn = connect_sqlite(path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
-    conn.execute("PRAGMA busy_timeout=10000")
+    conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
     return conn
 
 
@@ -65,7 +65,7 @@ def allow_signup_attempt(db_path: Path, client_ip: str, limit: int = 5) -> bool:
     """Reserve one of five signup attempts per IP in a 15-minute window."""
     key = hashlib.sha256((client_ip or "unknown").encode("utf-8")).hexdigest()
     now = time.time()
-    with _connect(Path(db_path)) as conn:
+    with DB_LOCK, _connect(Path(db_path)) as conn:
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("DELETE FROM signup_attempts WHERE updated_at<?", (now - 86400,))
         row = conn.execute("SELECT window_started_at, attempts FROM signup_attempts WHERE ip_hash=?", (key,)).fetchone()
@@ -91,7 +91,7 @@ def ensure_profile(
 ) -> None:
     timestamp = _timestamp()
     clean_name = str(display_name or "").strip()[:120]
-    with _connect(Path(db_path)) as conn:
+    with DB_LOCK, _connect(Path(db_path)) as conn:
         conn.execute(
             """INSERT INTO candidate_profiles
                    (user_id,display_name,onboarding_required,created_at,updated_at)
@@ -105,7 +105,7 @@ def ensure_profile(
 def skip_onboarding(db_path: Path, user_id: int) -> None:
     """Persist a member's choice to leave first-run setup and use the dashboard."""
     timestamp = _timestamp()
-    with _connect(Path(db_path)) as conn:
+    with DB_LOCK, _connect(Path(db_path)) as conn:
         conn.execute(
             """UPDATE candidate_profiles SET skipped_at=?,updated_at=?
                WHERE user_id=? AND onboarding_required=1
@@ -142,7 +142,7 @@ def onboarding_state(db_path: Path, user_id: int) -> dict[str, Any]:
 
 
 def mark_resume_processed(db_path: Path, user_id: int) -> None:
-    with _connect(Path(db_path)) as conn:
+    with DB_LOCK, _connect(Path(db_path)) as conn:
         conn.execute(
             "UPDATE candidate_profiles SET resume_processed_at=?,updated_at=? WHERE user_id=? AND onboarding_required=1 AND completed_at IS NULL",
             (time.time(), _timestamp(), int(user_id)),
@@ -169,7 +169,7 @@ def complete_onboarding(
 ) -> None:
     serializable = {key: profile[key] for key in PROFILE_FIELDS if key in profile}
     timestamp = _timestamp()
-    with _connect(Path(db_path)) as conn:
+    with DB_LOCK, _connect(Path(db_path)) as conn:
         cursor = conn.execute(
             """UPDATE candidate_profiles SET display_name=?,phone=?,profile_json=?,
                       onboarding_required=0,completed_at=?,skipped_at=NULL,updated_at=?

@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from v2.sqlite_store import connect as connect_sqlite
+from v2.sqlite_store import DB_LOCK, connect as connect_sqlite
 
 PREFERENCE_DEFAULTS: dict[str, Any] = {
     "target_roles": [],
@@ -310,7 +310,7 @@ def init_preferences_schema(db_path: Path) -> None:
 def ensure_user_preferences(db_path: Path, user_id: int) -> None:
     """Create empty defaults once, during account provisioning rather than reads."""
     timestamp = _timestamp()
-    with _connect(Path(db_path)) as conn:
+    with DB_LOCK, _connect(Path(db_path)) as conn:
         conn.execute(
             """INSERT INTO user_preferences(user_id, preferences_json, version, created_at, updated_at)
                VALUES (?, '{}', 0, ?, ?) ON CONFLICT(user_id) DO NOTHING""",
@@ -339,7 +339,7 @@ def save_user_preferences(db_path: Path, user_id: int, payload: dict[str, Any]) 
     validated = _validate_preferences(payload, require_complete=True)
     serialized = json.dumps(validated, sort_keys=True, ensure_ascii=False)
     timestamp = _timestamp()
-    with _connect(Path(db_path)) as conn:
+    with DB_LOCK, _connect(Path(db_path)) as conn:
         conn.execute(
             """INSERT INTO user_preferences(user_id, preferences_json, version, created_at, updated_at)
                VALUES (?, ?, 1, ?, ?)
@@ -367,7 +367,7 @@ def migrate_first_admin_preferences(db_path: Path, global_config: dict[str, Any]
     normalized = _validate_preferences(candidate, require_complete=False)
     serialized = json.dumps(normalized, sort_keys=True, ensure_ascii=False)
     timestamp = _timestamp()
-    with _connect(Path(db_path)) as conn:
+    with DB_LOCK, _connect(Path(db_path)) as conn:
         admin = conn.execute(
             "SELECT id FROM users WHERE role='admin' AND status='active' ORDER BY id LIMIT 1"
         ).fetchone()
@@ -393,7 +393,7 @@ def sync_first_admin_preferences(db_path: Path, global_config: dict[str, Any]) -
     normalized = _validate_preferences(candidate, require_complete=False)
     serialized = json.dumps(normalized, sort_keys=True, ensure_ascii=False)
     timestamp = _timestamp()
-    with _connect(Path(db_path)) as conn:
+    with DB_LOCK, _connect(Path(db_path)) as conn:
         admin = conn.execute(
             "SELECT id FROM users WHERE role='admin' AND status='active' ORDER BY id LIMIT 1"
         ).fetchone()
