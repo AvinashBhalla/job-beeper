@@ -1,9 +1,9 @@
 # Isolated development instance.
-# Run with: docker compose -p job-radar-dev -f v2/docker-compose.dev.yml up -d --build
+# Run with: docker compose -p job-radar-dev-current -f v2/docker-compose.dev.yml up -d --build
 # Port is loopback-only; use an SSH tunnel to open the dashboard.
 services:
   radar:
-    image: job-beeper-dev:profile-taxonomy-20261126
+    image: job-beeper-dev:career-evidence-20261203
     build:
       context: ..
       dockerfile: v2/Dockerfile
@@ -69,4 +69,4 @@ services:
 volumes:
   radar-dev-data:
     external: true
-    name: job-beeper-dev-migrated-data
+    name: job-radar-dev-current_radar-dev-data
