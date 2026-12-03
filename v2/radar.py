@@ -2770,6 +2770,27 @@ def refresh_user_job_evaluations(
     fingerprint = user_preferences.preferences_fingerprint(
         preferences, MATCHER_RULES_VERSION
     )
+    if job_ids is None:
+        with connect_sqlite(DB_PATH) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """SELECT j.id
+                   FROM jobs j
+                   LEFT JOIN user_job_evaluations e
+                     ON e.job_id=j.id AND e.user_id=?
+                   WHERE (j.source_owner_user_id IS NULL OR j.source_owner_user_id=?)
+                     AND (e.job_id IS NULL OR e.preference_fingerprint != ?)
+                   ORDER BY COALESCE(j.discovered_at, j.first_seen_at) DESC, j.id DESC""",
+                (int(user_id), int(user_id), fingerprint),
+            ).fetchall()
+        pending_job_ids = [int(row["id"]) for row in rows]
+        changed = 0
+        for start in range(0, len(pending_job_ids), 250):
+            changed += refresh_user_job_evaluations(
+                user_id, preferences, pending_job_ids[start:start + 250]
+            )
+        return changed
+
     changed = 0
     with db_lock, connect_sqlite(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
@@ -2786,7 +2807,7 @@ def refresh_user_job_evaluations(
         else:
             sql += " AND (e.job_id IS NULL OR e.preference_fingerprint != ?)"
             params.append(fingerprint)
-        sql += " ORDER BY j.first_seen_at ASC, j.id ASC"
+        sql += " ORDER BY COALESCE(j.discovered_at, j.first_seen_at) DESC, j.id DESC"
         rows = conn.execute(sql, params).fetchall()
         for row in rows:
             _persist_user_job_evaluation(
@@ -2821,6 +2842,58 @@ def ensure_user_job_evaluations_initialized(
     if jobs_count and existing is None:
         return refresh_user_job_evaluations(user_id, preferences)
     return 0
+
+
+_USER_EVALUATION_INIT_LOCK = threading.Lock()
+_USER_EVALUATION_INIT_PENDING: set[int] = set()
+
+
+def _run_user_job_evaluation_initialization(
+    user_id: int, preferences: dict[str, Any]
+) -> None:
+    try:
+        ensure_user_job_evaluations_initialized(user_id, preferences)
+    finally:
+        with _USER_EVALUATION_INIT_LOCK:
+            _USER_EVALUATION_INIT_PENDING.discard(int(user_id))
+
+
+def schedule_user_job_evaluation_initialization(
+    background_tasks: BackgroundTasks | None,
+    user_id: int,
+    preferences: dict[str, Any],
+) -> None:
+    """Queue the first full match pass without delaying a feed or filter response."""
+    if not user_preferences.preferences_complete(preferences):
+        return
+    with connect_sqlite(DB_PATH) as conn:
+        row = conn.execute(
+            """SELECT EXISTS(
+                     SELECT 1 FROM user_job_evaluations WHERE user_id=?
+                   ), EXISTS(
+                     SELECT 1 FROM jobs
+                     WHERE source_owner_user_id IS NULL OR source_owner_user_id=?
+                   )""",
+            (int(user_id), int(user_id)),
+        ).fetchone()
+    if row[0] or not row[1]:
+        return
+    if background_tasks is None:
+        # Keep direct calls used by scripts and unit tests behavior-compatible.
+        ensure_user_job_evaluations_initialized(user_id, preferences)
+        return
+    with _USER_EVALUATION_INIT_LOCK:
+        if int(user_id) in _USER_EVALUATION_INIT_PENDING:
+            return
+        _USER_EVALUATION_INIT_PENDING.add(int(user_id))
+    try:
+        background_tasks.add_task(
+            _run_user_job_evaluation_initialization, int(user_id), preferences
+        )
+    except Exception:
+        with _USER_EVALUATION_INIT_LOCK:
+            _USER_EVALUATION_INIT_PENDING.discard(int(user_id))
+        raise
 
 
 def refresh_configured_user_evaluations(job_ids: list[int] | None = None) -> int:
@@ -11131,12 +11204,17 @@ def health():
 
 
 @app.get("/api/preferences")
-def read_user_preferences(user: dict[str, Any] = Depends(require_authenticated)):
+def read_user_preferences(
+    user: dict[str, Any] = Depends(require_authenticated),
+    background_tasks: BackgroundTasks = None,
+):
     if user["role"] == "admin":
         user_preferences.migrate_first_admin_preferences(DB_PATH, get_config())
     preferences = user_preferences.get_user_preferences(DB_PATH, user["id"])
     if preferences["onboarding_complete"]:
-        ensure_user_job_evaluations_initialized(user["id"], preferences)
+        schedule_user_job_evaluation_initialization(
+            background_tasks, int(user["id"]), preferences
+        )
     return {"preferences": preferences}
 
 
@@ -14649,6 +14727,7 @@ def jobs(
     location: str = "",
     work_mode: str = "",
     user: dict[str, Any] = Depends(require_authenticated),
+    background_tasks: BackgroundTasks = None,
 ):
     preferences = user_preferences.get_user_preferences(DB_PATH, user["id"])
     browsing_without_preferences = not preferences["onboarding_complete"]
@@ -14707,12 +14786,9 @@ def jobs(
     threshold = int(preferences.get("match_threshold", 55))
 
     if not browsing_without_preferences:
-        with connect_sqlite(DB_PATH) as conn:
-            initialized = conn.execute(
-                "SELECT 1 FROM user_job_evaluations WHERE user_id=? LIMIT 1", (user["id"],)
-            ).fetchone()
-        if initialized is None:
-            ensure_user_job_evaluations_initialized(user["id"], preferences)
+        schedule_user_job_evaluation_initialization(
+            background_tasks, int(user["id"]), preferences
+        )
 
     score_sql = "COALESCE(e.score, 0)"
     match_sql = "COALESCE(e.match, 0)"
@@ -14813,8 +14889,11 @@ def jobs(
         if work_modes:
             conn.create_function("feed_work_mode", 3, _feed_work_mode, deterministic=True)
         conn.create_function(
-            "feed_role_category", 1,
-            lambda title: _feed_role_category(title, role_categories),
+            "feed_role_category", 3,
+            lambda title, description, source_details: _feed_role_category(
+                title, role_categories,
+                description=_role_classification_evidence(source_details, description),
+            ),
             deterministic=True,
         )
         # Keep the count, page IDs and details on the same snapshot while ingestion writes.
@@ -14968,6 +15047,7 @@ def job_locations(
     remote_only: bool = False,
     work_mode: str = "",
     user: dict[str, Any] = Depends(require_authenticated),
+    background_tasks: BackgroundTasks = None,
 ):
     """Return locations with jobs under the feed's current non-location filters."""
     preferences = user_preferences.get_user_preferences(DB_PATH, user["id"])
@@ -14979,12 +15059,9 @@ def job_locations(
     if not is_admin and status == "unmatched":
         raise HTTPException(status_code=403, detail="Users can view all jobs or their matched jobs.")
     if not browsing_without_preferences:
-        with connect_sqlite(DB_PATH) as conn:
-            initialized = conn.execute(
-                "SELECT 1 FROM user_job_evaluations WHERE user_id=? LIMIT 1", (user["id"],)
-            ).fetchone()
-        if initialized is None:
-            ensure_user_job_evaluations_initialized(user["id"], preferences)
+        schedule_user_job_evaluation_initialization(
+            background_tasks, int(user["id"]), preferences
+        )
 
     query = (search or q or "").strip()[:200]
     source_filter = (source or "").strip().casefold()[:64]
@@ -15069,8 +15146,11 @@ def job_locations(
             conn.create_function("feed_work_mode", 3, _feed_work_mode, deterministic=True)
         if selected_role_categories:
             conn.create_function(
-                "feed_role_category", 1,
-                lambda title: _feed_role_category(title, role_categories),
+                "feed_role_category", 3,
+                lambda title, description, source_details: _feed_role_category(
+                    title, role_categories,
+                    description=_role_classification_evidence(source_details, description),
+                ),
                 deterministic=True,
             )
         rows = conn.execute(
@@ -15190,14 +15270,19 @@ def llm_shadow_status():
 
 
 @app.get("/api/daily-summary")
-def daily_summary(user: dict[str, Any] = Depends(require_authenticated)):
+def daily_summary(
+    user: dict[str, Any] = Depends(require_authenticated),
+    background_tasks: BackgroundTasks = None,
+):
     preferences = user_preferences.get_user_preferences(DB_PATH, user["id"])
     if user["role"] != "admin" and not preferences["onboarding_complete"]:
         raise HTTPException(
             status_code=403,
             detail="Complete a target role and either choose a location or enable Remote only before opening the job feed.",
         )
-    ensure_user_job_evaluations_initialized(user["id"], preferences)
+    schedule_user_job_evaluation_initialization(
+        background_tasks, int(user["id"]), preferences
+    )
     cutoff = iso(current_day_start_utc())
     with connect_sqlite(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
@@ -15256,12 +15341,14 @@ def daily_summary(user: dict[str, Any] = Depends(require_authenticated)):
 @app.get("/api/jobs/{job_id}")
 def job_detail(
     job_id: int,
-    background_tasks: BackgroundTasks,
+    background_tasks: BackgroundTasks = None,
     user: dict[str, Any] = Depends(require_authenticated),
 ):
     preferences = user_preferences.get_user_preferences(DB_PATH, user["id"])
     if preferences["onboarding_complete"]:
-        ensure_user_job_evaluations_initialized(user["id"], preferences)
+        schedule_user_job_evaluation_initialization(
+            background_tasks, int(user["id"]), preferences
+        )
     with connect_sqlite(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
         row = conn.execute(

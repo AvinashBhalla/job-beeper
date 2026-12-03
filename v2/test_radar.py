@@ -1,7 +1,7 @@
 import unittest
 import json
 
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import sqlite3
 from pathlib import Path
@@ -36,6 +36,95 @@ BASE_CONFIG = {
     "require_explicit_experience_for_alerts": True,
     "notifications_enabled": True,
 }
+
+
+class UserEvaluationInitializationSchedulingTests(unittest.TestCase):
+    def setUp(self):
+        self.user_id = 987654321
+        with radar._USER_EVALUATION_INIT_LOCK:
+            radar._USER_EVALUATION_INIT_PENDING.discard(self.user_id)
+
+    def tearDown(self):
+        with radar._USER_EVALUATION_INIT_LOCK:
+            radar._USER_EVALUATION_INIT_PENDING.discard(self.user_id)
+
+    def test_initial_match_pass_is_queued_once_after_the_response(self):
+        tasks = radar.BackgroundTasks()
+        preferences = {"onboarding_complete": True}
+        connection = MagicMock()
+        connection.__enter__.return_value = connection
+        connection.execute.return_value.fetchone.return_value = (0, 1)
+        with patch.object(
+            radar.user_preferences, "preferences_complete", return_value=True
+        ), patch.object(
+            radar, "ensure_user_job_evaluations_initialized", return_value=3
+        ) as initialize, patch.object(
+            radar, "connect_sqlite", return_value=connection
+        ):
+            radar.schedule_user_job_evaluation_initialization(
+                tasks, self.user_id, preferences
+            )
+            radar.schedule_user_job_evaluation_initialization(
+                tasks, self.user_id, preferences
+            )
+
+            self.assertEqual(len(tasks.tasks), 1)
+            task = tasks.tasks[0]
+            task.func(*task.args, **task.kwargs)
+
+        initialize.assert_called_once_with(self.user_id, preferences)
+        self.assertNotIn(self.user_id, radar._USER_EVALUATION_INIT_PENDING)
+
+    def test_incomplete_preferences_do_not_queue_a_match_pass(self):
+        tasks = radar.BackgroundTasks()
+        with patch.object(
+            radar.user_preferences, "preferences_complete", return_value=False
+        ), patch.object(radar, "ensure_user_job_evaluations_initialized") as initialize:
+            radar.schedule_user_job_evaluation_initialization(
+                tasks, self.user_id, {"onboarding_complete": False}
+            )
+
+        self.assertEqual(tasks.tasks, [])
+        initialize.assert_not_called()
+
+    def test_full_refresh_commits_work_in_newest_first_batches(self):
+        original_db = radar.DB_PATH
+        with TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            radar.DB_PATH = Path(tmp) / "jobs.db"
+            try:
+                with sqlite3.connect(radar.DB_PATH) as conn:
+                    conn.executescript(
+                        "CREATE TABLE jobs (id INTEGER PRIMARY KEY, "
+                        "source_owner_user_id INTEGER, discovered_at TEXT, first_seen_at TEXT);"
+                        "CREATE TABLE user_job_evaluations (user_id INTEGER, job_id INTEGER, "
+                        "preference_fingerprint TEXT);"
+                    )
+                    conn.executemany(
+                        "INSERT INTO jobs (id, discovered_at, first_seen_at) VALUES (?, ?, ?)",
+                        [(job_id, f"2026-12-{job_id % 28 + 1:02d}", "2026-01-01")
+                         for job_id in range(1, 451)],
+                    )
+                writer_connections = []
+                with patch.object(
+                    radar, "_with_user_role_title_context", side_effect=lambda _uid, prefs: prefs
+                ), patch.object(
+                    radar.user_preferences, "preferences_complete", return_value=True
+                ), patch.object(
+                    radar.user_preferences, "preferences_fingerprint", return_value="test-v1"
+                ), patch.object(
+                    radar, "_persist_user_job_evaluation",
+                    side_effect=lambda conn, _uid, job_id, _prefs:
+                        writer_connections.append((conn, job_id)),
+                ):
+                    refreshed = radar.refresh_user_job_evaluations(
+                        self.user_id, {"onboarding_complete": True}
+                    )
+            finally:
+                radar.DB_PATH = original_db
+
+        self.assertEqual(refreshed, 450)
+        self.assertEqual(len({id(conn) for conn, _job_id in writer_connections}), 2)
+        self.assertEqual(writer_connections[0][1], 447)
 
 
 def make_job(title, description="", location="Bengaluru, India"):

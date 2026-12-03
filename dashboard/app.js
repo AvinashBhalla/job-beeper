@@ -3844,12 +3844,14 @@
 
   function requestJobsPage(path, priority = 'auto') {
     const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 20_000);
     const promise = authClient.request(path, { cache: 'no-store', signal: controller.signal, priority })
       .then(response => {
         if (response.status === 401) return null;
         if (!response.ok) throw new Error('Jobs endpoint unavailable');
         return response.json();
-      });
+      })
+      .finally(() => window.clearTimeout(timeout));
     return { path, controller, promise };
   }
 
