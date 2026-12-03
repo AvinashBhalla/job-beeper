@@ -589,6 +589,10 @@
       this.triggerEl?.setAttribute('aria-expanded', 'true');
       this.menuEl?.classList.add('is-open');
       const rect = this.menuEl?.getBoundingClientRect();
+      const triggerRect = this.triggerEl?.getBoundingClientRect();
+      const viewportWidth = document.documentElement.clientWidth;
+      const canAlignRight = rect && triggerRect && triggerRect.right - rect.width >= 12;
+      this.menuEl?.classList.toggle('align-right', Boolean(rect && rect.right > viewportWidth - 12 && canAlignRight));
       if (rect && rect.bottom > window.innerHeight - 10) this.menuEl.classList.add('open-upward');
     }
 
@@ -4627,8 +4631,13 @@
       dropdowns.location.setLocations([]);
       dropdowns.location.setLoading(true);
     }
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 12_000);
     try {
-      const response = await authClient.request('/job-locations?' + scope, { cache: 'no-store' });
+      const response = await authClient.request('/job-locations?' + scope, {
+        cache: 'no-store',
+        signal: controller.signal,
+      });
       if (!response.ok) throw new Error('Location options unavailable');
       const data = await response.json();
       if (locationOptionsScope !== scope) return;
@@ -4643,6 +4652,7 @@
     } catch {
       if (locationOptionsScope === scope && !cachedLocations) dropdowns.location.setLoading(false);
     } finally {
+      window.clearTimeout(timeout);
       if (locationOptionsPendingScope === scope) locationOptionsPendingScope = '';
     }
   }
