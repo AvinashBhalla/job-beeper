@@ -3752,7 +3752,7 @@
         if (notice) notice.hidden = true;
         window.showSection?.('jobsSection', true);
       }
-      void loadJobsFeed({ refreshSummary: true });
+      void loadJobsFeed({ refreshSummary: true, preferencesSaved: true });
       showToast('Preferences saved successfully. Your personalized matching has been updated.', 'success');
       if ($('saveStatusMessage')) $('saveStatusMessage').textContent = 'Saved.';
     } catch (e) {
@@ -3876,7 +3876,7 @@
     }
   }
 
-  async function loadJobsFeed({ usePrefetch = false, prefetchNext = true, refreshSummary = false } = {}) {
+  async function loadJobsFeed({ usePrefetch = false, prefetchNext = true, refreshSummary = false, preferencesSaved = false } = {}) {
     if (signingOut) return;
     const params = jobsFeedParams();
     const nextLocationScope = locationOptionsParams().toString();
@@ -3939,8 +3939,12 @@
         renderFeed();
       }
       showToast(state.pagination
-        ? 'Sync failed. Showing the last loaded jobs.'
-        : 'Live jobs are unavailable. Try Sync again.', 'error', 5000);
+        ? (preferencesSaved
+          ? 'Preferences were saved, but jobs could not be refreshed. Showing the last loaded jobs.'
+          : 'Sync failed. Showing the last loaded jobs.')
+        : (preferencesSaved
+          ? 'Preferences were saved, but live jobs are unavailable. Try Sync again.'
+          : 'Live jobs are unavailable. Try Sync again.'), 'error', 6000);
     } finally {
       if (jobsFeedRequest === request) {
         jobsFeedRequest = null;

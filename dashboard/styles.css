@@ -2292,6 +2292,42 @@ a:hover {
   gap: var(--space-16);
 }
 
+#cfgWorkdayBoards,
+#cfgSmartRecruitersBoards,
+#cfgWorkableBoards,
+#cfgKekaBoards,
+#cfgDarwinboxBoards,
+#cfgEightfoldBoards {
+  max-width: 100%;
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--divider-default);
+  border-radius: var(--radius-xs);
+  padding: var(--space-8) var(--space-10);
+  color: var(--text-primary);
+  line-height: 1.45;
+}
+
+#cfgWorkdayBoards::placeholder,
+#cfgSmartRecruitersBoards::placeholder,
+#cfgWorkableBoards::placeholder,
+#cfgKekaBoards::placeholder,
+#cfgDarwinboxBoards::placeholder,
+#cfgEightfoldBoards::placeholder {
+  color: var(--text-muted);
+  opacity: 1;
+}
+
+#cfgWorkdayBoards:focus,
+#cfgSmartRecruitersBoards:focus,
+#cfgWorkableBoards:focus,
+#cfgKekaBoards:focus,
+#cfgDarwinboxBoards:focus,
+#cfgEightfoldBoards:focus {
+  border-color: var(--border-focus);
+  outline: 2px solid var(--accent-subtle);
+  outline-offset: 1px;
+}
+
 .settings-block-title {
   font-size: 13px;
   font-weight: 700;

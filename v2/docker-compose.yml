@@ -1,6 +1,6 @@
 services:
   radar:
-    image: job-radar-prod-release:gmail-20261122
+    image: job-beeper-prod-release:ats-discovery-20261204
     build:
       context: ..
       dockerfile: v2/Dockerfile
@@ -29,6 +29,9 @@ services:
     environment:
       JOB_RADAR_DB: /data/jobs.db
       JOB_RADAR_CORS_ORIGINS: ""
+      JOB_BEEPER_ENABLE_GLOBAL_ATS_DISCOVERY: "true"
+      JOB_BEEPER_GLOBAL_ATS_DISCOVERY_INTERVAL_SECONDS: "120"
+      JOB_BEEPER_GLOBAL_ATS_DISCOVERY_INITIAL_DELAY_SECONDS: "0"
       # Preserve current authentication origin/cookie behaviour from the private env.
       JOB_BEEPER_COOKIE_SECURE: ${JOB_BEEPER_COOKIE_SECURE:-true}
       JOB_BEEPER_PUBLIC_ORIGIN: ${JOB_BEEPER_PUBLIC_ORIGIN:-}
