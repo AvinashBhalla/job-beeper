@@ -330,6 +330,42 @@ class GlobalDirectoryApiTests(unittest.TestCase):
             self.assertEqual(board, ("active", "high", 1))
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM ats_global_discovery_candidates").fetchone()[0], 0)
 
+    def test_last_round_boards_are_interleaved_with_global_candidates(self):
+        directory_url = "https://job-boards.greenhouse.io/directory-example"
+        seed = [{
+            "provider": "greenhouse", "company_name": "Directory Example",
+            "board_key": "directory-example", "board_url": directory_url,
+            "last_crawled": "2026-08-01", "collector_source": "greenhouse",
+            "collector_available": True,
+        }]
+        with patch.object(ats_directory, "load_directory", return_value=seed):
+            imported = self.client.post(
+                "/api/discovery/directories/last-round/import",
+                headers={"X-CSRF-Token": self.csrf},
+            )
+        self.assertEqual(imported.status_code, 200, imported.text)
+        candidates = [
+            self._global_candidate(f"https://jobs.ashbyhq.com/global-example-{index}")
+            for index in range(3)
+        ]
+        imported_global = self.client.post(
+            "/api/discovery/global-candidates/import",
+            json={"candidates": candidates},
+            headers={"X-CSRF-Token": self.csrf},
+        )
+        self.assertEqual(imported_global.status_code, 200, imported_global.text)
+
+        with patch.object(radar.board_discovery, "probe_public_board", return_value={
+            "verified": True, "http_status": 200, "jobs_observed": 1,
+            "verification_method": "public_board_endpoint_probe",
+        }) as probe, patch.object(radar.board_scheduler, "sync_config"):
+            result = radar.auto_add_verified_global_ats_candidates(limit=2)
+
+        self.assertEqual(result, {"attempted": 2, "added": 2, "failed": 0})
+        probed_urls = [call.args[0]["board_url"] for call in probe.call_args_list]
+        self.assertTrue(probed_urls[0].startswith("https://jobs.ashbyhq.com/"))
+        self.assertEqual(probed_urls[1], directory_url)
+
     def test_global_candidate_import_skips_boards_already_in_directory_registry(self):
         timestamp = radar.iso(radar.now())
         with closing(sqlite3.connect(self.db)) as conn, conn:
