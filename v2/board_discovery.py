@@ -1,8 +1,8 @@
-"""Safe, review-first discovery of public employer career boards and ATS providers.
+"""Safe discovery and verification for public employer career boards.
 
-This module deliberately discovers board candidates only. It never enables a
-source or schedules an employer board automatically; an administrator reviews
-and verifies each candidate before connecting it to a collector.
+Discovery creates review candidates. A separate, rate-limited promotion step
+may activate only candidates whose public collector endpoint has been verified.
+Unsupported and unverified boards remain review-only.
 """
 from __future__ import annotations
 

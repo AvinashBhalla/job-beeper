@@ -4444,6 +4444,24 @@
       if (!response.ok) throw new Error(`Could not load global candidates (HTTP ${response.status}).`);
       const data = await response.json();
       state.globalCandidates = data.candidates || [];
+      const counts = state.globalCandidates.reduce((result, candidate) => {
+        const status = candidate.review_status || 'unknown';
+        result[status] = (result[status] || 0) + 1;
+        return result;
+      }, {});
+      const status = $('globalCandidateStatus');
+      if (status) {
+        const needsAttention = state.globalCandidates.filter(candidate => candidate.last_error_type).length;
+        status.textContent = state.globalCandidates.length
+          ? `Loaded ${state.globalCandidates.length} ATS candidate records · ${counts.discovered || 0} discovered · ${counts.linked || 0} linked · ${counts.rejected || 0} rejected. Verification and activation remain separate steps.`
+          : 'No unmatched ATS candidates yet. Add a captured public ATS URL above or wait for a discovery source.';
+        if (needsAttention && state.globalCandidates.length) {
+          status.textContent = status.textContent.replace(
+            'Verification and activation remain separate steps.',
+            `${needsAttention} need attention. Verification and activation remain separate steps.`
+          );
+        }
+      }
       renderGlobalDiscoveryCandidates();
     } catch (error) {
       if (tbody) tbody.innerHTML = `<tr><td colspan="7" style="color:var(--status-error);padding:var(--space-10);">${esc(error.message || 'Candidate registry unavailable.')}</td></tr>`;
@@ -4552,12 +4570,15 @@
           esc(candidate.manifest_verification_status || 'Not supplied') + ' · ' +
           esc(candidate.manifest_review_reason || 'Review required') + '</div>'
         : '';
+      const probeError = candidate.last_error_type
+        ? `<div style="font-size:11px;color:var(--status-error);margin-top:3px;">Last probe failed: ${esc(candidate.last_error_type)}</div>`
+        : '';
       return `<tr>
         <td>${esc(candidate.provider)}</td>
         <td><a href="${esc(candidate.board_url)}" target="_blank" rel="noopener noreferrer">${esc(candidate.board_key)}</a><div style="font-size:11px;color:var(--text-muted);">${esc(candidate.candidate_host)}</div>${manifestContext}</td>
         <td>${esc(candidate.discovery_method)}<div style="font-size:11px;color:var(--text-muted);">${esc(candidate.source_reference)}</div></td>
         <td>${esc(candidate.source_captured_at || 'Not captured')}</td>
-        <td>${esc(candidate.confidence)} · ${esc(candidate.review_status)}</td>
+        <td>${esc(candidate.confidence)} · ${esc(candidate.review_status)}${probeError}</td>
         <td>${association}</td>
         <td style="display:flex;gap:4px;flex-wrap:wrap;">${actions}</td>
       </tr>`;
@@ -4602,7 +4623,7 @@
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.detail || `Candidate import failed (HTTP ${response.status}).`);
-      if (status) status.textContent = `Staged ${data.inserted || 0} new candidate(s), refreshed ${data.updated || 0}, preserved ${data.preserved_terminal || 0} linked/rejected, skipped ${data.skipped || 0}. No employer was created, verified or activated.`;
+      if (status) status.textContent = `Staged ${data.inserted || 0} new candidate(s), refreshed ${data.updated || 0}, preserved ${data.preserved_terminal || 0} linked/rejected, skipped ${data.skipped || 0}, ignored ${data.already_registered || 0} board(s) already in the employer registry. No employer was created, verified or activated.`;
       if ($('globalCandidateUrl')) $('globalCandidateUrl').value = '';
       if ($('globalCandidateReference')) $('globalCandidateReference').value = '';
       if ($('globalCandidateCapturedAt')) $('globalCandidateCapturedAt').value = '';

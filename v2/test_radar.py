@@ -1,5 +1,6 @@
 import unittest
 import json
+from contextlib import closing
 
 from unittest.mock import MagicMock, Mock, patch
 
@@ -6933,6 +6934,15 @@ class WorkdayCollectorTests(unittest.TestCase):
             self.assertEqual(runtime["rate_limit_cooldown_seconds"], 120)
             self.assertGreater(radar._workday_cooldown_remaining(), 100)
         self.assertEqual(len(calls), 1)
+
+    def test_workday_preserves_retry_after_longer_than_one_hour(self):
+        response = type("Response", (), {
+            "status_code": 429, "headers": {"Retry-After": "7200"},
+        })()
+        with patch.object(radar, "source_state", {}):
+            cooldown = radar._set_workday_rate_limit(response)
+            self.assertEqual(cooldown, 7200)
+            self.assertGreater(radar._workday_cooldown_remaining(), 7100)
 
     def test_workday_cooldown_is_restored_from_latest_source_run(self):
         from datetime import timedelta
