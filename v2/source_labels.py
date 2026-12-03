@@ -14,6 +14,7 @@ _LINKEDIN_PROVIDER_SOURCES = {
 }
 
 _JOB_BOARD_LABELS = {
+    "hackernews": "Hacker News",
     "linkedin": "LinkedIn",
     "naukri": "Naukri",
     "indeed": "Indeed",

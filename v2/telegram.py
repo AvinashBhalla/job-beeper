@@ -123,6 +123,8 @@ def format_notification(item: dict[str, Any]) -> str:
     except (TypeError, ValueError):
         details = {}
     details = details if isinstance(details, dict) else {}
+    if str(item.get("source") or "").casefold() == "hackernews":
+        url = str(details.get("apply_url") or url)
     source_skills = clean_skills(details.get("key_skills"))
     key_skills = source_skills or listed_skills(item.get("description") or "")
     skills = ", ".join(key_skills[:8])

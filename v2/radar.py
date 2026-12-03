@@ -2217,7 +2217,9 @@ def upsert_jobs(
                     and _linkedin_rate_limit_description_placeholder(str(existing[5] or ""))
                     and str((j.get("source_details") or {}).get("linkedin_detail_fetch_status") or "") == "fetched"
                 )
-                incoming_location = j.get("location") if public_board_job else None
+                incoming_location = j.get("location") if (
+                    public_board_job or j["source"] == "hackernews"
+                ) else None
                 next_precision = existing[4]
                 if precision_for_update == "minute" or (
                     public_board_job
@@ -10173,7 +10175,9 @@ async def hiring_posts_worker() -> None:
     while not stop_event.is_set():
         interval = hiring_posts.POLL_SECONDS
         try:
-            count = await asyncio.to_thread(hiring_posts.scan, DB_PATH)
+            count = await asyncio.to_thread(
+                hiring_posts.scan, DB_PATH, ingest_hiring_post_leads
+            )
             log.info("Hiring posts scan accepted leads=%s", count)
         except Exception as exc:
             response = getattr(exc, "response", None)
@@ -10184,6 +10188,75 @@ async def hiring_posts_worker() -> None:
             await asyncio.wait_for(stop_event.wait(), timeout=interval)
         except asyncio.TimeoutError:
             pass
+
+
+def ingest_hiring_post_leads(posts: list[dict[str, Any]]) -> dict[int, int]:
+    """Send HN hiring posts through the shared scoring and notification pipeline."""
+    config = get_config()
+    jobs = []
+    for post in posts:
+        post_id = int(post["id"])
+        post_url = f"https://news.ycombinator.com/item?id={post_id}"
+        apply_url = str(post.get("apply_url") or "")
+        low = post.get("experience_min_years")
+        high = post.get("experience_max_years")
+        listing_experience = ""
+        if low is not None and high is not None:
+            listing_experience = f"{low:g}-{high:g} years"
+        elif low is not None:
+            listing_experience = f"{low:g}+ years"
+        elif high is not None:
+            listing_experience = f"Up to {high:g} years"
+        source_details = {
+            "job_board": "hackernews",
+            "listing_url": post_url,
+            "apply_url": apply_url,
+            "key_skills": post.get("skills") or [],
+            "listing_experience": listing_experience,
+            "experience_min_years": low,
+            "experience_max_years": high,
+            "workplace_type": post.get("work_mode") or "",
+            "employment_type": post.get("employment_type") or "",
+            "salary": post.get("salary") or "",
+            "seniority": post.get("seniority") or "",
+        }
+        jobs.append(normalize_job(
+            "hackernews",
+            f"hn-{post_id}",
+            str(post.get("company") or ""),
+            str(post.get("title") or ""),
+            str(post.get("location") or "India"),
+            post_url,
+            parse_relative(post.get("posted_at")),
+            "minute",
+            str(post.get("description") or ""),
+            description_format="markdown",
+            source_details=source_details,
+        ))
+
+    if not jobs:
+        return {}
+    upsert_jobs(jobs, config)
+    refresh_notification_decisions(config)
+
+    source_ids = [f"hn-{int(post['id'])}" for post in posts]
+    by_source_id = {}
+    with db_lock, connect_sqlite(DB_PATH) as conn:
+        for start in range(0, len(source_ids), 500):
+            batch = source_ids[start:start + 500]
+            placeholders = ",".join("?" for _ in batch)
+            rows = conn.execute(
+                f"SELECT source_job_id,id FROM jobs WHERE source='hackernews' "
+                f"AND source_job_id IN ({placeholders})",
+                batch,
+            ).fetchall()
+            by_source_id.update(
+                (str(source_id), int(job_id)) for source_id, job_id in rows
+            )
+    return {
+        int(post["id"]): by_source_id[f"hn-{int(post['id'])}"]
+        for post in posts if f"hn-{int(post['id'])}" in by_source_id
+    }
 
 
 @app.on_event("startup")
@@ -14265,9 +14338,11 @@ def import_user_applications(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-@app.get("/api/hiring-posts", dependencies=[Depends(require_authenticated)])
-def get_hiring_posts():
-    return {"posts": hiring_posts.recent(DB_PATH)}
+@app.get("/api/hiring-posts")
+def get_hiring_posts(user: dict[str, Any] = Depends(require_authenticated)):
+    return {"posts": hiring_posts.recent(
+        DB_PATH, user_id=int(user["id"]), is_admin=user["role"] == "admin"
+    )}
 
 
 _WORK_MODE_LABEL = r"(fully[ -]remote|remote|hybrid|on[ -]?site|work from home|wfh)"
@@ -14885,6 +14960,8 @@ def jobs(
         item["source_details"] = merge_description_skills(
             item["source_details"], item.get("description"),
         )
+        if item.get("source") == "hackernews":
+            item["url"] = item["source_details"].get("apply_url") or item.get("url", "")
         item["role_category"] = _feed_role_category(item.get("title"), role_categories)
         use_admin_evaluation = (
             user["role"] == "admin" and item.get("source_owner_user_id") is None
@@ -15292,6 +15369,8 @@ def job_detail(
     if _hydrate_linkedin_detail_for_response(result, int(user["id"]), preferences):
         background_tasks.add_task(refresh_configured_user_evaluations, [int(job_id)])
     _serialize_job_description(result)
+    if result.get("source") == "hackernews":
+        result["url"] = result["source_details"].get("apply_url") or result.get("url", "")
     result.pop("source_details_json", None)
     use_admin_evaluation = (
         user["role"] == "admin" and result.get("source_owner_user_id") is None

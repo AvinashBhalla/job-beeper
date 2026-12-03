@@ -1738,16 +1738,44 @@
         target.textContent = 'No recent hiring posts found for India.';
         return;
       }
-      target.innerHTML = posts.map(post => `
+      target.innerHTML = posts.map(post => {
+        const experience = post.experience_min_years != null && post.experience_max_years != null
+          ? `${post.experience_min_years}–${post.experience_max_years} years`
+          : post.experience_min_years != null ? `${post.experience_min_years}+ years`
+            : post.experience_max_years != null ? `Up to ${post.experience_max_years} years` : '';
+        const facts = [
+          experience && `Experience: ${experience}`,
+          post.work_mode && `Work mode: ${post.work_mode}`,
+          post.employment_type && `Type: ${post.employment_type}`,
+          post.seniority && `Level: ${post.seniority}`,
+          post.salary && `Compensation: ${post.salary}`,
+        ].filter(Boolean);
+        const skills = Array.isArray(post.skills) ? post.skills : [];
+        const hasScore = post.match_score !== null && post.match_score !== undefined;
+        const reasons = Array.isArray(post.match_reasons) ? post.match_reasons : [];
+        const postUrl = `https://news.ycombinator.com/item?id=${encodeURIComponent(post.id)}`;
+        return `
         <article class="hiring-post-card">
-          <h2 class="opportunity-title">${esc(post.title)}</h2>
-          <div class="opportunity-company">${esc(post.company)}</div>
-          <div class="auth-description">${esc(post.location)} · Hacker News · ${esc(new Date(post.posted_at).toLocaleDateString())}</div>
-          <div class="hiring-post-actions">
-            <a class="btn-action-secondary" href="https://news.ycombinator.com/item?id=${encodeURIComponent(post.id)}" target="_blank" rel="noopener noreferrer">Read post</a>
-            ${post.job_id ? `<button type="button" class="btn-action-primary" data-post-job-id="${esc(post.job_id)}">View job</button>` : ''}
+          <div class="hiring-post-heading">
+            <div>
+              <h2 class="opportunity-title">${esc(post.title)}</h2>
+              <div class="opportunity-company">${esc(post.company)}</div>
+              <div class="auth-description">${esc(post.location)} · Hacker News · ${esc(new Date(post.posted_at).toLocaleString())}</div>
+            </div>
+            ${hasScore ? `<div class="hiring-post-score${post.match ? ' is-match' : ''}"><strong>${Math.round(Number(post.match_score) || 0)}%</strong><span>match</span></div>` : '<span class="hiring-post-score-pending">Match score unavailable</span>'}
           </div>
-        </article>`).join('');
+          ${facts.length ? `<div class="hiring-post-facts">${facts.map(fact => `<span>${esc(fact)}</span>`).join('')}</div>` : ''}
+          ${skills.length ? `<div class="hiring-post-skills"><strong>Key skills</strong>${skills.map(skill => `<span>${esc(skill)}</span>`).join('')}</div>` : ''}
+          ${post.alertable ? '<div class="hiring-post-alertable">Matches your alert preferences</div>' : ''}
+          ${reasons.length ? `<ul class="hiring-post-reasons">${reasons.map(reason => `<li>${esc(reason)}</li>`).join('')}</ul>` : ''}
+          ${post.description ? `<details class="hiring-post-details"><summary>Full post details</summary><div class="job-description-content">${renderMarkdownDescription(post.description)}</div></details>` : '<p class="auth-description">Post description was not available.</p>'}
+          <div class="hiring-post-actions">
+            ${post.apply_url ? `<a class="btn-action-primary" href="${esc(post.apply_url)}" target="_blank" rel="noopener noreferrer">Apply Direct ↗</a>` : '<span class="auth-description">No direct application link found in this post.</span>'}
+            <a class="btn-action-secondary" href="${postUrl}" target="_blank" rel="noopener noreferrer">Read post</a>
+            ${post.job_id ? `<button type="button" class="btn-action-secondary" data-post-job-id="${esc(post.job_id)}">View scored job</button>` : ''}
+          </div>
+        </article>`;
+      }).join('');
       target.querySelectorAll('[data-post-job-id]').forEach(button => {
         button.addEventListener('click', () => {
           setPortalRoute(`job/${button.dataset.postJobId}`);
