@@ -2464,6 +2464,10 @@ a:hover {
 }
 
 /* Settings & Preferences */
+#preferencesSection .settings-block .btn-pill-secondary {
+  border-color: var(--divider-strong);
+}
+
 .settings-block {
   background-color: var(--bg-surface);
   border: 1px solid var(--divider-subtle);

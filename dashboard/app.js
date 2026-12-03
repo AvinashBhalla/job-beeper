@@ -4183,7 +4183,7 @@
   const sourceToolLoaders = {
     sourceBoardTools: loadDiscoveredBoards,
     sourceImportTools: () => Promise.all([
-      loadDirectoryCoverageSummary(), loadGlobalDiscoveryCompanies(),
+      loadGlobalDiscoveryCompanies(),
       loadGlobalDiscoveryCandidates(), loadCompanyWatchManifest(),
     ]),
     sourceDiagnostics: () => {
@@ -4243,24 +4243,6 @@
     panel.open = true;
     panel.querySelector('summary')?.focus({ preventScroll: true });
     panel.scrollIntoView({ block: 'start' });
-  }
-
-  async function loadDirectoryCoverageSummary() {
-    if (!state.isAdmin) return;
-    const target = $('directoryCoverageSummary');
-    if (!target) return;
-    try {
-      const response = await authClient.request('/discovery/coverage-summary', { cache: 'no-store' });
-      if (!response.ok) throw new Error(`Coverage summary unavailable (HTTP ${response.status}).`);
-      const data = await response.json();
-      const providers = Object.entries(data.providers || {}).map(([provider, item]) => {
-        const statuses = item.by_status || {};
-        return `${provider}: ${Number(item.total || 0).toLocaleString()} known · ${Number(statuses.active || 0)} monitoring · ${Number(statuses.verified || 0)} verified · ${Number(statuses.discovered || 0) + Number(statuses.reviewed || 0)} candidates`;
-      });
-      target.textContent = `${Number(data.employer_boards_known || 0).toLocaleString()} employer boards in the registry (${Number(data.directory_seed_candidates || 0).toLocaleString()} directory candidates). ${providers.join(' | ') || 'No boards yet.'} Market coverage percentage is not estimated.`;
-    } catch (error) {
-      target.textContent = error.message || 'Registry coverage summary unavailable.';
-    }
   }
 
   async function loadWorkdayInventoryStatus() {
@@ -4398,25 +4380,6 @@
     tbody.querySelectorAll('.board-disable-btn').forEach(button => {
       button.addEventListener('click', () => deactivateDiscoveredBoard(Number(button.dataset.boardId), button));
     });
-  }
-
-  async function importLastRoundDirectory(button) {
-    const status = $('lastRoundDirectoryStatus');
-    if (!button) return;
-    button.disabled = true;
-    if (status) status.textContent = 'Importing the local CC BY 4.0 directory snapshot…';
-    try {
-      const response = await authClient.request('/discovery/directories/last-round/import', { method: 'POST' });
-      if (!response.ok) throw new Error(`Directory import failed (HTTP ${response.status}).`);
-      const result = await response.json();
-      if (status) status.textContent = `Snapshot rows: ${Number(result.companies_in_snapshot || 0).toLocaleString()}. New board records: ${Number(result.boards_added || 0).toLocaleString()}. None are verified or activated. Attribution: LastRound AI (CC BY 4.0).`;
-      await loadDiscoveredBoards();
-      await loadDirectoryCoverageSummary();
-    } catch (error) {
-      if (status) status.textContent = error.message || 'Directory import failed.';
-    } finally {
-      button.disabled = false;
-    }
   }
 
   async function loadGlobalDiscoveryCompanies() {
@@ -4646,7 +4609,7 @@
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.detail || `Candidate link failed (HTTP ${response.status}).`);
       if (status) status.textContent = `Linked to ${data.company_name}. Board remains ${data.board_review_status}; verified=${data.verified}; activated=${data.activated}.`;
-      await Promise.all([loadGlobalDiscoveryCandidates(), loadDiscoveredBoards(), loadDirectoryCoverageSummary()]);
+      await Promise.all([loadGlobalDiscoveryCandidates(), loadDiscoveredBoards()]);
     } catch (error) {
       if (status) status.textContent = error.message || 'Could not link ATS candidate.';
     } finally {
@@ -5020,7 +4983,6 @@
         if (event.currentTarget.open && state.activeSection === 'sourcesSection') void load();
       });
     }
-    if ($('importLastRoundDirectoryBtn')) $('importLastRoundDirectoryBtn').addEventListener('click', (event) => importLastRoundDirectory(event.currentTarget));
     if ($('importCompanyWatchManifestBtn')) $('importCompanyWatchManifestBtn').addEventListener('click', (event) => importCompanyWatchManifest(event.currentTarget));
     const hirebaseSourceToggle = document.querySelector('#cfgSourcesWrap input[data-source="hirebase"]');
     if (hirebaseSourceToggle) hirebaseSourceToggle.addEventListener('change', () => {

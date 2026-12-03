@@ -15632,12 +15632,26 @@ def job_locations(
                 ),
                 deterministic=True,
             )
-        rows = conn.execute(
-            "SELECT DISTINCT j.location, j.description FROM jobs j" + joins
-            + " WHERE " + " AND ".join(conditions), params,
+        where_sql = " WHERE " + " AND ".join(conditions)
+        # Card locations are enough for most jobs. Loading every full JD just to
+        # build this dropdown made the endpoint time out on production data.
+        location_rows = conn.execute(
+            "SELECT DISTINCT j.location FROM jobs j" + joins + where_sql, params,
+        ).fetchall()
+        explicit_location_rows = conn.execute(
+            "SELECT DISTINCT j.location, j.description FROM jobs j" + joins + where_sql + " AND ("
+            "instr(lower(COALESCE(j.description, '')), 'location:') > 0 OR "
+            "instr(lower(COALESCE(j.description, '')), 'locations:') > 0 OR "
+            "instr(lower(COALESCE(j.description, '')), 'location -') > 0 OR "
+            "instr(lower(COALESCE(j.description, '')), 'locations -') > 0 OR "
+            "instr(lower(COALESCE(j.description, '')), 'location –') > 0 OR "
+            "instr(lower(COALESCE(j.description, '')), 'locations –') > 0 OR "
+            "instr(lower(COALESCE(j.description, '')), 'location —') > 0 OR "
+            "instr(lower(COALESCE(j.description, '')), 'locations —') > 0)", params,
         ).fetchall()
     values = {}
-    for raw_location, description in rows:
+
+    def add_location_values(raw_location: str, description: str = "") -> None:
         resolved_locations = split_location_values(_feed_location(description, raw_location))
         for label in resolved_locations:
             display = classify_location(label)["label"]
@@ -15649,6 +15663,11 @@ def job_locations(
             if not valid_location_option(display) or not location_matches_filter(label, display):
                 continue
             values.setdefault(display.casefold(), display)
+
+    for (raw_location,) in location_rows:
+        add_location_values(raw_location or "")
+    for raw_location, description in explicit_location_rows:
+        add_location_values(raw_location or "", description or "")
     labels = list(values.values())
     return {"locations": sorted(labels, key=lambda value: value.casefold())}
 
