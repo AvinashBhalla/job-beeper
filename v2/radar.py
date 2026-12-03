@@ -10315,7 +10315,7 @@ def _issue_user_session(request: Request, response: Response, user: dict[str, An
     if previous_session:
         auth.revoke_session(DB_PATH, previous_session)
     session_token, csrf_token, _ = auth.create_session(DB_PATH, user["id"])
-    with connect_sqlite(DB_PATH) as conn:
+    with DB_LOCK, connect_sqlite(DB_PATH) as conn:
         conn.execute("UPDATE users SET last_login_at=? WHERE id=?", (iso(now()), user["id"]))
     cookie_options = {
         "path": "/",
