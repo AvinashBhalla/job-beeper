@@ -12612,7 +12612,12 @@ def auto_add_verified_global_ats_candidates(limit: int = 2) -> dict[str, int]:
                ORDER BY b.directory_last_crawled DESC,b.last_seen_at DESC,b.id DESC LIMIT 100""",
             providers,
         ).fetchall()
-        candidates = [*discovered_candidates, *directory_candidates]
+        candidates = []
+        for index in range(max(len(discovered_candidates), len(directory_candidates))):
+            if index < len(discovered_candidates):
+                candidates.append(discovered_candidates[index])
+            if index < len(directory_candidates):
+                candidates.append(directory_candidates[index])
 
     attempted = added = failed = 0
     for row in candidates:
