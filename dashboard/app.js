@@ -4822,7 +4822,8 @@
     try {
       const cached = JSON.parse(localStorage.getItem(locationFilterCacheKey()) || 'null');
       if (cached?.scope === scope && Date.now() - cached.savedAt < 60_000 && Array.isArray(cached.locations)) {
-        cachedLocations = [...new Set(cached.locations.filter(Boolean))];
+        const values = [...new Set(cached.locations.filter(Boolean))];
+        if (values.length) cachedLocations = values;
       }
     } catch {
       cachedLocations = null;
