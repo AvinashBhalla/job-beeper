@@ -511,7 +511,7 @@
   }
 
   class LocationWorkModeDropdown {
-    constructor({ container, id, ariaLabel, onChange }) {
+    constructor({ container, id, ariaLabel, onChange, onOpen }) {
       this.container = typeof container === 'string' ? document.getElementById(container) : container;
       this.id = id;
       this.ariaLabel = ariaLabel;
@@ -520,12 +520,14 @@
       this.selectedModes = [];
       this.locationQuery = '';
       this.isLoading = true;
+      this.loadError = false;
       this.workModes = [
         { value: 'remote', label: 'Remote' },
         { value: 'hybrid', label: 'Hybrid' },
         { value: 'onsite', label: 'On-site' },
       ];
       this.onChange = onChange;
+      this.onOpen = onOpen;
       this.isOpen = false;
       this.render();
       activeDropdownInstances.push(this);
@@ -553,7 +555,7 @@
             <div class="location-workmode-columns">
               <section class="location-workmode-column">
                 <div class="location-workmode-heading">Locations</div>
-                ${visibleLocations.length ? visibleLocations.map(value => this.optionMarkup('location', value, value)).join('') : `<span class="location-workmode-empty">${this.isLoading ? 'Loading locations…' : query ? 'No matching locations' : 'No locations available'}</span>`}
+                ${visibleLocations.length ? visibleLocations.map(value => this.optionMarkup('location', value, value)).join('') : `<span class="location-workmode-empty">${this.isLoading ? 'Loading locations…' : this.loadError ? 'Could not load locations. Reopen to retry.' : query ? 'No matching locations' : 'No locations available'}</span>`}
                 ${matchingLocations.length > visibleLocations.length ? '<span class="location-workmode-empty">Search to find more locations</span>' : ''}
               </section>
               <section class="location-workmode-column location-workmode-mode-column">
@@ -611,6 +613,7 @@
     }
 
     open() {
+      const wasClosed = !this.isOpen;
       closeAllDropdowns(this);
       this.isOpen = true;
       this.triggerEl?.classList.add('is-open');
@@ -622,6 +625,7 @@
       const canAlignRight = rect && triggerRect && triggerRect.right - rect.width >= 12;
       this.menuEl?.classList.toggle('align-right', Boolean(rect && rect.right > viewportWidth - 12 && canAlignRight));
       if (rect && rect.bottom > window.innerHeight - 10) this.menuEl.classList.add('open-upward');
+      if (wasClosed) this.onOpen?.();
     }
 
     close() {
@@ -638,6 +642,7 @@
 
     setLocations(values) {
       this.isLoading = false;
+      this.loadError = false;
       const allowed = new Set(values || []);
       this.locations = [...allowed].sort((a, b) => a.localeCompare(b));
       this.selectedLocations = this.selectedLocations.filter(value => allowed.has(value));
@@ -646,6 +651,13 @@
 
     setLoading(value) {
       this.isLoading = Boolean(value);
+      if (this.isLoading) this.loadError = false;
+      this.render();
+    }
+
+    setLoadError() {
+      this.isLoading = false;
+      this.loadError = true;
       this.render();
     }
 
@@ -4839,7 +4851,7 @@
       dropdowns.location.setValues(state.filters.locations, state.filters.workModes);
       if (state.filters.locations.length !== previousCount) void loadJobsFeed();
     } catch {
-      if (locationOptionsScope === scope && !cachedLocations) dropdowns.location.setLoading(false);
+      if (locationOptionsScope === scope && !cachedLocations) dropdowns.location.setLoadError();
     } finally {
       window.clearTimeout(timeout);
       if (locationOptionsPendingScope === scope) locationOptionsPendingScope = '';
@@ -5312,6 +5324,11 @@
         state.filters.workModes = workModes;
         state.feedPage = 1;
         loadJobsFeed();
+      },
+      onOpen: () => {
+        if (!locationOptionsLoadedAt || Date.now() - locationOptionsLoadedAt >= 60_000) {
+          void populateLocationFilterOptions();
+        }
       },
     });
 

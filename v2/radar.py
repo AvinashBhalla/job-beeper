@@ -15600,6 +15600,22 @@ def job_locations(
         joins += " LEFT JOIN user_job_evaluations e ON e.job_id=j.id AND e.user_id=:user_id"
     if query or (is_admin and (evaluation_filters or status != "all")):
         joins += " LEFT JOIN job_evaluations ge ON ge.job_id=j.id"
+
+    values = {}
+
+    def add_location_values(raw_location: str, description: str = "") -> None:
+        resolved_locations = split_location_values(_feed_location(description, raw_location))
+        for label in resolved_locations:
+            display = classify_location(label)["label"]
+            if not valid_location_option(display):
+                display = label
+            # Keep a dropdown value only when this exact visible job location
+            # matches it. This prevents classifier aliases or malformed source
+            # labels from creating selectable options that return zero jobs.
+            if not valid_location_option(display) or not location_matches_filter(label, display):
+                continue
+            values.setdefault(display.casefold(), display)
+
     with connect_sqlite(DB_PATH) as conn:
         if work_modes:
             conn.create_function("feed_work_mode", 3, _feed_work_mode, deterministic=True)
@@ -15618,8 +15634,17 @@ def job_locations(
         location_rows = conn.execute(
             "SELECT DISTINCT j.location FROM jobs j" + joins + where_sql, params,
         ).fetchall()
+        for (raw_location,) in location_rows:
+            add_location_values(raw_location or "")
+
+        # Some feeds put location only in the JD. Limit the description scan
+        # to cards without a usable location instead of scanning every JD on
+        # every dropdown request.
         explicit_location_rows = conn.execute(
-            "SELECT DISTINCT j.location, j.description FROM jobs j" + joins + where_sql + " AND ("
+            "SELECT DISTINCT j.location, j.description FROM jobs j" + joins + where_sql + " AND "
+            "(j.location IS NULL OR trim(j.location)='' OR "
+            "lower(trim(j.location)) IN ('remote', 'hybrid', 'onsite', 'on-site', 'remote/hybrid', 'remote / hybrid')) "
+            "AND ("
             "instr(lower(COALESCE(j.description, '')), 'location:') > 0 OR "
             "instr(lower(COALESCE(j.description, '')), 'locations:') > 0 OR "
             "instr(lower(COALESCE(j.description, '')), 'location -') > 0 OR "
@@ -15629,25 +15654,8 @@ def job_locations(
             "instr(lower(COALESCE(j.description, '')), 'location —') > 0 OR "
             "instr(lower(COALESCE(j.description, '')), 'locations —') > 0)", params,
         ).fetchall()
-    values = {}
-
-    def add_location_values(raw_location: str, description: str = "") -> None:
-        resolved_locations = split_location_values(_feed_location(description, raw_location))
-        for label in resolved_locations:
-            display = classify_location(label)["label"]
-            if not valid_location_option(display):
-                display = label
-            # Keep a dropdown value only when this exact visible job location
-            # matches it. This prevents classifier aliases or malformed source
-            # labels from creating selectable options that return zero jobs.
-            if not valid_location_option(display) or not location_matches_filter(label, display):
-                continue
-            values.setdefault(display.casefold(), display)
-
-    for (raw_location,) in location_rows:
-        add_location_values(raw_location or "")
-    for raw_location, description in explicit_location_rows:
-        add_location_values(raw_location or "", description or "")
+        for raw_location, description in explicit_location_rows:
+            add_location_values(raw_location or "", description or "")
     labels = list(values.values())
     return {"locations": sorted(labels, key=lambda value: value.casefold())}
 
