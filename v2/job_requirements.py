@@ -72,6 +72,11 @@ _CARD_PHRASE_LOCATION = re.compile(
     r"(?:(?P<mode>remote|hybrid|on[- ]?site|onsite)\s+(?:in|at)\s+)?(?P<location>.+)$",
     re.I,
 )
+_TITLE_BASED_LOCATION = re.compile(
+    r"\b(?:based|located)\s+in\s+(?P<location>[A-Za-z][A-Za-z.' -]{1,60}"
+    r"(?:,\s*[A-Za-z][A-Za-z.' -]{1,60})?)(?=\s*[)\]}|–—-]|$)",
+    re.I,
+)
 _CARD_ROLE_LOCATION = re.compile(
     r"^this\s+is\s+(?:a\s+)?(?P<mode>remote|hybrid|on[- ]?site|onsite)\s+role"
     r"(?:\s+(?:in|at)\s+)?(?P<location>.*)$",
@@ -560,8 +565,34 @@ def extract_explicit_work_location(description: str) -> str | None:
     return None
 
 
-def resolve_work_location(description: str, card_location: str) -> tuple[str, str | None]:
-    """Return the JD-first location and any workplace mode supplied as the card location."""
+def extract_title_work_location(title: str) -> str | None:
+    """Extract geography only from explicit title phrases such as 'Based in Melbourne'."""
+    title_text = str(title or "")
+    match = _TITLE_BASED_LOCATION.search(title_text)
+    if not match:
+        return None
+    candidate = normalize_location(match["location"].strip(" ,.-"))
+    if not candidate or not all(valid_location_option(part) for part in split_location_values(candidate)):
+        return None
+
+    # Titles that include ANZ can disambiguate cities shared by multiple countries.
+    # Keep the plain city when that regional hint does not resolve it uniquely.
+    if re.search(r"\bANZ\b", title_text, re.I) and not classify_location(candidate).get("country_code"):
+        resolved = {
+            place["label"]
+            for country in ("Australia", "New Zealand")
+            if (place := classify_location(f"{candidate}, {country}")).get("city")
+            or place.get("state")
+        }
+        if len(resolved) == 1:
+            return next(iter(resolved))
+    return candidate
+
+
+def resolve_work_location(
+    description: str, card_location: str, title: str = "",
+) -> tuple[str, str | None]:
+    """Return JD-first geography, title fallback, and any supplied workplace mode."""
     card_location, workplace = _card_location_and_mode(card_location)
     if not workplace:
         workplace = _WORKPLACE_LABELS.get(card_location.casefold())
@@ -571,7 +602,8 @@ def resolve_work_location(description: str, card_location: str) -> tuple[str, st
         if explicit_location:
             return explicit_location, explicit_mode or _description_work_mode(description) or workplace
     # Keep the geography extracted beside a workplace mode; bare modes already resolve to "".
-    return normalize_location(card_location), workplace
+    location = normalize_location(card_location)
+    return location or extract_title_work_location(title) or "", workplace
 
 
 def experience_mismatch(low: float | None, high: float | None, preferences: dict) -> str | None:

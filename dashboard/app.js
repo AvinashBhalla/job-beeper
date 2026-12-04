@@ -30,6 +30,7 @@
   let locationOptionsRequestId = 0;
   let locationOptionsRequestController = null;
   let locationOptionsLoadedAt = 0;
+  const locationOptionsCache = new Map();
   const THEME_STORAGE_KEY = 'job_beeper_theme';
   const SIDEBAR_COLLAPSED_STORAGE_KEY = 'job_beeper_sidebar_collapsed';
 
@@ -255,7 +256,7 @@
   }
 
   document.addEventListener('click', (e) => {
-    if (!e.target.closest('.custom-dropdown-wrap') && !e.target.closest('.theme-dropdown-wrap')) {
+    if (!e.target.closest('.custom-dropdown-wrap') && !e.target.closest('.location-workmode-menu') && !e.target.closest('.theme-dropdown-wrap')) {
       closeAllDropdowns();
     }
   });
@@ -529,6 +530,10 @@
       this.onSearch = onSearch;
       this.searchTimer = null;
       this.isOpen = false;
+      this.viewportScrollHandler = event => {
+        if (!(event.target instanceof Node) || !this.menuEl?.contains(event.target)) this.positionMenu();
+      };
+      this.viewportResizeHandler = () => this.positionMenu();
       this.render();
       activeDropdownInstances.push(this);
     }
@@ -538,8 +543,7 @@
       const wasOpen = this.isOpen;
       const searchFocused = document.activeElement === this.searchEl;
       const query = this.locationQuery.trim().toLocaleLowerCase();
-      const matchingLocations = this.isLoading ? []
-        : this.locations.filter(value => !query || value.toLocaleLowerCase().includes(query));
+      const matchingLocations = this.locations.filter(value => !query || value.toLocaleLowerCase().includes(query));
       const visibleLocations = matchingLocations.slice(0, 100);
       const selectionLabel = this.selectedLocations.length || this.selectedModes.length
         ? `${this.selectedLocations.length ? `${this.selectedLocations.length} location${this.selectedLocations.length === 1 ? '' : 's'}` : 'All locations'}${this.selectedModes.length ? ` · ${this.selectedModes.map(mode => this.workModes.find(item => item.value === mode)?.label || mode).join(', ')}` : ''}`
@@ -551,11 +555,11 @@
             <svg class="icon icon-sm chevron-icon" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"></polyline></svg>
           </button>
           <div class="custom-dropdown-menu location-workmode-menu" id="menu_${this.id}" role="listbox" aria-label="${esc(this.ariaLabel)}" tabindex="-1">
-            <input type="search" class="location-workmode-search" placeholder="Search locations" aria-label="Search locations" value="${esc(this.locationQuery)}">
+            <input type="search" class="location-workmode-search" dir="ltr" placeholder="Search locations" aria-label="Search locations" value="${esc(this.locationQuery)}">
             <div class="location-workmode-columns">
               <section class="location-workmode-column">
                 <div class="location-workmode-heading">Locations</div>
-                ${visibleLocations.length ? visibleLocations.map(value => this.optionMarkup('location', value, value)).join('') : `<span class="location-workmode-empty">${this.isLoading ? 'Loading locations…' : this.loadError ? 'Could not load locations. Reopen to retry.' : query ? 'No matching locations' : 'No locations available'}</span>`}
+                ${visibleLocations.length ? visibleLocations.map(value => this.optionMarkup('location', value, value)).join('') : `<span class="location-workmode-empty">${this.isLoading ? (query ? 'Searching locations…' : 'Loading locations…') : this.loadError ? 'Could not load locations. Reopen to retry.' : query ? 'No matching locations' : 'No locations available'}</span>`}
                 ${matchingLocations.length > visibleLocations.length ? '<span class="location-workmode-empty">Search to find more locations</span>' : ''}
               </section>
               <section class="location-workmode-column location-workmode-mode-column">
@@ -570,6 +574,8 @@
       this.triggerEl = this.container.querySelector('.custom-dropdown-trigger');
       this.menuEl = this.container.querySelector('.custom-dropdown-menu');
       this.searchEl = this.container.querySelector('.location-workmode-search');
+      this.locationColumnEl = this.container.querySelector('.location-workmode-column:not(.location-workmode-mode-column)');
+      this.modeColumnEl = this.container.querySelector('.location-workmode-mode-column');
       this.bindEvents();
       if (wasOpen) this.open();
       if (searchFocused) this.searchEl?.focus();
@@ -582,6 +588,33 @@
       return `<button type="button" class="location-workmode-option ${selected ? 'selected' : ''}" data-filter-kind="${kind}" data-filter-value="${esc(value)}" role="option" aria-selected="${selected}">
         <span class="location-workmode-checkbox" aria-hidden="true"></span><span>${esc(label)}</span>
       </button>`;
+    }
+
+    renderOptionColumns() {
+      if (!this.locationColumnEl || !this.modeColumnEl) return;
+      const query = this.locationQuery.trim().toLocaleLowerCase();
+      const matchingLocations = this.locations.filter(value => !query || value.toLocaleLowerCase().includes(query));
+      const visibleLocations = matchingLocations.slice(0, 100);
+      this.locationColumnEl.innerHTML = `
+        <div class="location-workmode-heading">Locations</div>
+        ${visibleLocations.length ? visibleLocations.map(value => this.optionMarkup('location', value, value)).join('') : `<span class="location-workmode-empty">${this.isLoading ? (query ? 'Searching locations…' : 'Loading locations…') : this.loadError ? 'Could not load locations. Reopen to retry.' : query ? 'No matching locations' : 'No locations available'}</span>`}
+        ${matchingLocations.length > visibleLocations.length ? '<span class="location-workmode-empty">Search to find more locations</span>' : ''}
+      `;
+      this.modeColumnEl.innerHTML = `
+        <div class="location-workmode-heading">Work mode</div>
+        ${this.workModes.map(item => this.optionMarkup('mode', item.value, item.label)).join('')}
+      `;
+    }
+
+    updateTriggerLabel() {
+      const label = this.triggerEl?.querySelector('.custom-dropdown-label');
+      if (label) label.textContent = this.selectionLabel();
+    }
+
+    selectionLabel() {
+      return this.selectedLocations.length || this.selectedModes.length
+        ? `${this.selectedLocations.length ? `${this.selectedLocations.length} location${this.selectedLocations.length === 1 ? '' : 's'}` : 'All locations'}${this.selectedModes.length ? ` · ${this.selectedModes.map(mode => this.workModes.find(item => item.value === mode)?.label || mode).join(', ')}` : ''}`
+        : 'All Locations';
     }
 
     bindEvents() {
@@ -599,16 +632,13 @@
         const index = target.indexOf(value);
         if (index >= 0) target.splice(index, 1);
         else target.push(value);
-        this.render();
-        this.open();
+        this.updateTriggerLabel();
+        this.renderOptionColumns();
         this.onChange?.(this.selectedLocations.slice(), this.selectedModes.slice());
       });
       this.searchEl?.addEventListener('input', event => {
         this.locationQuery = event.target.value;
-        this.render();
-        this.open();
-        this.searchEl?.focus();
-        this.searchEl?.setSelectionRange(this.locationQuery.length, this.locationQuery.length);
+        this.renderOptionColumns();
         window.clearTimeout(this.searchTimer);
         this.searchTimer = window.setTimeout(() => this.onSearch?.(this.locationQuery), 180);
       });
@@ -620,14 +650,41 @@
       this.isOpen = true;
       this.triggerEl?.classList.add('is-open');
       this.triggerEl?.setAttribute('aria-expanded', 'true');
+      if (this.menuEl && this.menuEl.parentElement !== document.body) document.body.appendChild(this.menuEl);
       this.menuEl?.classList.add('is-open');
-      const rect = this.menuEl?.getBoundingClientRect();
-      const triggerRect = this.triggerEl?.getBoundingClientRect();
-      const viewportWidth = document.documentElement.clientWidth;
-      const canAlignRight = rect && triggerRect && triggerRect.right - rect.width >= 12;
-      this.menuEl?.classList.toggle('align-right', Boolean(rect && rect.right > viewportWidth - 12 && canAlignRight));
-      if (rect && rect.bottom > window.innerHeight - 10) this.menuEl.classList.add('open-upward');
+      this.positionMenu();
+      window.addEventListener('scroll', this.viewportScrollHandler, true);
+      window.addEventListener('resize', this.viewportResizeHandler);
       if (wasClosed) this.onOpen?.();
+    }
+
+    positionMenu() {
+      if (!this.isOpen || !this.menuEl || !this.triggerEl) return;
+      const viewportWidth = document.documentElement.clientWidth || window.innerWidth;
+      const viewportHeight = window.innerHeight;
+      const width = Math.max(0, Math.min(560, viewportWidth - 24));
+      const height = Math.max(120, Math.min(280, viewportHeight - 24));
+      const triggerRect = this.triggerEl.getBoundingClientRect();
+      this.menuEl.style.position = 'fixed';
+      this.menuEl.style.width = `${width}px`;
+      this.menuEl.style.maxWidth = `${width}px`;
+      this.menuEl.style.height = `${height}px`;
+      this.menuEl.style.maxHeight = `${height}px`;
+      this.menuEl.style.left = '0px';
+      this.menuEl.style.right = 'auto';
+      this.menuEl.style.top = '0px';
+      this.menuEl.style.bottom = 'auto';
+      const menuHeight = this.menuEl.getBoundingClientRect().height;
+      const left = Math.max(12, Math.min(triggerRect.right - width, viewportWidth - width - 12));
+      const roomBelow = viewportHeight - triggerRect.bottom - 8;
+      const roomAbove = triggerRect.top - 8;
+      const openUpward = roomBelow < Math.min(menuHeight, 200) && roomAbove > roomBelow;
+      const top = openUpward
+        ? Math.max(12, triggerRect.top - menuHeight - 4)
+        : Math.min(viewportHeight - menuHeight - 12, triggerRect.bottom + 4);
+      this.menuEl.style.left = `${left}px`;
+      this.menuEl.style.top = `${top}px`;
+      this.menuEl.classList.toggle('open-upward', openUpward);
     }
 
     close() {
@@ -635,6 +692,10 @@
       this.triggerEl?.classList.remove('is-open');
       this.triggerEl?.setAttribute('aria-expanded', 'false');
       this.menuEl?.classList.remove('is-open', 'open-upward');
+      window.removeEventListener('scroll', this.viewportScrollHandler, true);
+      window.removeEventListener('resize', this.viewportResizeHandler);
+      if (this.menuEl && this.wrapEl && this.menuEl.parentElement === document.body) this.wrapEl.appendChild(this.menuEl);
+      this.menuEl?.removeAttribute('style');
     }
 
     toggle() {
@@ -646,29 +707,28 @@
       this.isLoading = false;
       this.loadError = false;
       this.locations = [...new Set(values || [])].sort((a, b) => a.localeCompare(b));
-      this.render();
+      this.renderOptionColumns();
     }
 
     setLoading(value) {
       this.isLoading = Boolean(value);
       if (this.isLoading) {
         this.loadError = false;
-        this.locations = [];
       }
-      this.render();
+      this.renderOptionColumns();
     }
 
     setLoadError() {
       this.isLoading = false;
       this.loadError = true;
-      this.locations = [];
-      this.render();
+      this.renderOptionColumns();
     }
 
     setValues(locations, modes) {
       this.selectedLocations = [...new Set(locations || [])];
       this.selectedModes = [...new Set(modes || [])].filter(value => this.workModes.some(item => item.value === value));
-      this.render();
+      this.updateTriggerLabel();
+      this.renderOptionColumns();
     }
   }
 
@@ -4802,11 +4862,22 @@
   async function populateLocationFilterOptions({ query = "", force = false } = {}) {
     if (!dropdowns.location) return;
     const search = String(query || "").trim();
-    if (locationOptionsPendingQuery === search) return;
+    const cacheKey = search.toLocaleLowerCase();
+    const cached = locationOptionsCache.get(cacheKey);
+    if (cached && Date.now() - cached.loadedAt < 300_000) {
+      locationOptionsRequestController?.abort();
+      locationOptionsRequestId += 1;
+      locationOptionsPendingQuery = null;
+      locationOptionsRequestController = null;
+      dropdowns.location.setLocations(cached.locations);
+      dropdowns.location.setValues(state.filters.locations, state.filters.workModes);
+      return;
+    }
+    if (locationOptionsPendingQuery === cacheKey) return;
     if (!search && !force && Date.now() - locationOptionsLoadedAt < 300_000) return;
     locationOptionsRequestController?.abort();
     const requestId = ++locationOptionsRequestId;
-    locationOptionsPendingQuery = search;
+    locationOptionsPendingQuery = cacheKey;
     dropdowns.location.setLoading(true);
     const controller = new AbortController();
     locationOptionsRequestController = controller;
@@ -4822,6 +4893,10 @@
       if (requestId !== locationOptionsRequestId) return;
       const locations = [...new Set((data.locations || []).filter(Boolean))];
       if (!search) locationOptionsLoadedAt = Date.now();
+      locationOptionsCache.set(cacheKey, { locations, loadedAt: Date.now() });
+      if (locationOptionsCache.size > 64) {
+        locationOptionsCache.delete(locationOptionsCache.keys().next().value);
+      }
       dropdowns.location.setLocations(locations);
       dropdowns.location.setValues(state.filters.locations, state.filters.workModes);
     } catch {

@@ -6,6 +6,7 @@ from v2.job_requirements import (
     canonical_location_display,
     classify_location,
     description_to_markdown,
+    extract_title_work_location,
     location_matches_filter,
     location_option_label,
     normalize_location,
@@ -119,6 +120,23 @@ class WorkLocationTests(unittest.TestCase):
             resolve_work_location("Work Location: Braga, , Portugal", "Remote - India"),
             ("Braga, Portugal", "remote"),
         )
+
+    def test_explicit_title_location_fills_missing_card_location(self):
+        title = "Senior Customer Engineer, Strategic Pursuits, ANZ (Based in Melbourne)"
+        self.assertEqual(extract_title_work_location(title), "Melbourne, Victoria, Australia")
+        self.assertEqual(
+            resolve_work_location("", "", title),
+            ("Melbourne, Victoria, Australia", None),
+        )
+        self.assertEqual(
+            resolve_work_location("", "Remote", "Engineer (Based in Melbourne)"),
+            ("Melbourne", "remote"),
+        )
+        self.assertEqual(
+            resolve_work_location("Location: Toronto, Canada", "", title),
+            ("Toronto, Canada", None),
+        )
+        self.assertIsNone(extract_title_work_location("Senior Engineer - Melbourne"))
 
     def test_normalize_location_drops_bad_parts_without_losing_cities_or_countries(self):
         self.assertEqual(

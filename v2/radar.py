@@ -1243,7 +1243,7 @@ def normalize_job(
         )
         description_format = "markdown" if description else "plain"
     details = dict(source_details) if isinstance(source_details, dict) else {}
-    location, supplied_mode = resolve_work_location(description, location)
+    location, supplied_mode = resolve_work_location(description, location, title)
     if supplied_mode == "remote" and location:
         location = f"Remote - {location}"
     if supplied_mode and not details.get("workplace_type"):
@@ -4059,7 +4059,9 @@ def _serialize_job_description(job: dict[str, Any]) -> None:
     mode = _feed_work_mode(job.get("description", ""), job["source_details"], job.get("location", ""))
     job["work_mode"] = {"remote": "Remote", "hybrid": "Hybrid", "onsite": "On-site"}.get(mode, "Not specified")
     job["location"] = canonical_location_display(
-        resolve_work_location(job.get("description", ""), job.get("location", ""))[0]
+        resolve_work_location(
+            job.get("description", ""), job.get("location", ""), job.get("title", "")
+        )[0]
     )
     job["location_hierarchy"] = [
         classify_location(location)
@@ -4090,6 +4092,7 @@ def job_location_for_matching(
     """Prefer explicit work location and source-provided remote workplace data."""
     location, supplied_mode = resolve_work_location(
         str(job.get("description") or ""), str(job.get("location") or ""),
+        str(job.get("title") or ""),
     )
     if not remote_only:
         return location
@@ -14815,16 +14818,16 @@ _WORK_MODE_SENTENCE = re.compile(rf"\bthis (?:position|role|job) is (?:a )?{_WOR
 _WORK_MODE_CARD = re.compile(rf"\b{_WORK_MODE_LABEL}\b", re.I)
 
 
-def _feed_location(description: str, card: str) -> str:
-    resolved = resolve_work_location(description or "", card or "")[0]
+def _feed_location(description: str, card: str, title: str = "") -> str:
+    resolved = resolve_work_location(description or "", card or "", title or "")[0]
     return " / ".join(
         label for value in split_location_values(resolved)
         if (label := location_option_label(value)) and valid_location_option(label)
     )
 
 
-def _feed_location_matches(description: str, card: str, selected: str) -> int:
-    locations = split_location_values(_feed_location(description or "", card or ""))
+def _feed_location_matches(description: str, card: str, title: str, selected: str) -> int:
+    locations = split_location_values(_feed_location(description or "", card or "", title or ""))
     return int(any(location_matches_filter(location, selected or "") for location in locations))
 
 
@@ -15304,7 +15307,7 @@ def jobs(
             param_name = f"location_pattern_{index}"
             params[param_name] = value
             location_conditions.append(
-                f"feed_location_matches(j.description, j.location, :{param_name})=1"
+                f"feed_location_matches(j.description, j.location, j.title, :{param_name})=1"
             )
         conditions.append("(" + " OR ".join(location_conditions) + ")")
     if work_modes:
@@ -15340,7 +15343,7 @@ def jobs(
         conn.row_factory = sqlite3.Row
         if location_filters:
             conn.create_function(
-                "feed_location_matches", 3, _feed_location_matches,
+                "feed_location_matches", 4, _feed_location_matches,
                 deterministic=True,
             )
         if work_modes:

@@ -296,6 +296,24 @@ class MatcherTests(unittest.TestCase):
         details = match_details(job, BASE_CONFIG)
         self.assertTrue(details["match"])
 
+    def test_explicit_location_in_title_fills_missing_feed_location(self):
+        title = "Senior Customer Engineer, Strategic Pursuits, ANZ (Based in Melbourne)"
+        observation = normalize_job(
+            "greenhouse", "cloudflare-1", "Cloudflare", title, "",
+            "https://example.com/jobs/1", None, "unknown",
+        )
+        self.assertEqual(observation["location"], "Melbourne, Victoria, Australia")
+        response_job = {
+            **observation,
+            "source_details": {},
+        }
+        radar._serialize_job_description(response_job)
+        self.assertEqual(response_job["location"], "Melbourne, Victoria, Australia")
+        self.assertEqual(
+            radar.job_location_for_matching(response_job),
+            "Melbourne, Victoria, Australia",
+        )
+
     def test_work_location_parser_does_not_use_interview_venue(self):
         self.assertEqual(
             radar.extract_explicit_work_location(
