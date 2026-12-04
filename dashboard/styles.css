@@ -911,6 +911,8 @@ a:hover {
 
 .location-workmode-menu {
   box-sizing: border-box;
+  left: auto;
+  right: 0;
   width: min(560px, calc(100vw - 32px));
   max-width: min(560px, calc(100vw - 32px));
   padding: 10px;
