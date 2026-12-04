@@ -305,6 +305,7 @@ def _location_search_key(row, query: str) -> tuple[int, int, str]:
 def _options_query(conn, kind: str, q: str, parent_id: str | None, limit: int, include_disabled: bool) -> list[dict[str, Any]]:
     enabled_filter = "" if include_disabled else " AND t.enabled=1"
     params: list[Any] = [kind]
+    from_sql = "profile_taxonomy_items t"
     if parent_id:
         where = "t.kind=? AND t.parent_id=?" + enabled_filter
         params.append(parent_id)
@@ -313,8 +314,9 @@ def _options_query(conn, kind: str, q: str, parent_id: str | None, limit: int, i
     elif q.strip():
         fts = _fts_query(q)
         if fts and _FTS_AVAILABLE:
-            where = "t.kind=? AND t.id IN (SELECT id FROM profile_taxonomy_fts WHERE profile_taxonomy_fts MATCH ?)" + enabled_filter
-            params.append(fts)
+            from_sql = "profile_taxonomy_fts JOIN profile_taxonomy_items t ON t.id=profile_taxonomy_fts.id"
+            where = "profile_taxonomy_fts MATCH ? AND t.kind=?" + enabled_filter
+            params = [fts, kind]
         else:
             where = "t.kind=? AND (t.normalized_label LIKE ? OR lower(t.path) LIKE ?)" + enabled_filter
             pattern = f"%{_normalize(q)}%"
@@ -334,7 +336,7 @@ def _options_query(conn, kind: str, q: str, parent_id: str | None, limit: int, i
     sql = f"""
         SELECT t.id, t.label, t.parent_id, t.level, t.path,
           EXISTS(SELECT 1 FROM profile_taxonomy_items c WHERE c.kind=t.kind AND c.parent_id=t.id{child_enabled_filter}) AS has_children
-        FROM profile_taxonomy_items t WHERE {where}
+        FROM {from_sql} WHERE {where}
         ORDER BY {order_by} LIMIT ?
     """
     params.extend((*order_params, limit))

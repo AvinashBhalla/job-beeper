@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, Mock, patch
 import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 
 import v2.radar as radar
 from v2 import auth, user_preferences
@@ -54,11 +55,17 @@ class UserEvaluationInitializationSchedulingTests(unittest.TestCase):
         preferences = {"onboarding_complete": True}
         connection = MagicMock()
         connection.__enter__.return_value = connection
-        connection.execute.return_value.fetchone.return_value = (0, 1)
+        connection.execute.return_value.fetchone.return_value = (1,)
+        initialized = Event()
         with patch.object(
             radar.user_preferences, "preferences_complete", return_value=True
         ), patch.object(
-            radar, "ensure_user_job_evaluations_initialized", return_value=3
+            radar, "_with_user_role_title_context", side_effect=lambda _uid, value: value
+        ), patch.object(
+            radar.user_preferences, "preferences_fingerprint", return_value="test-v1"
+        ), patch.object(
+            radar, "ensure_user_job_evaluations_initialized",
+            side_effect=lambda *_args: initialized.set()
         ) as initialize, patch.object(
             radar, "connect_sqlite", return_value=connection
         ):
@@ -72,6 +79,7 @@ class UserEvaluationInitializationSchedulingTests(unittest.TestCase):
             self.assertEqual(len(tasks.tasks), 1)
             task = tasks.tasks[0]
             task.func(*task.args, **task.kwargs)
+            self.assertTrue(initialized.wait(1))
 
         initialize.assert_called_once_with(self.user_id, preferences)
         self.assertNotIn(self.user_id, radar._USER_EVALUATION_INIT_PENDING)
