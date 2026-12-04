@@ -71,6 +71,34 @@ class JobsFeedQueryTests(TestCase):
         self.assertEqual(last["pagination"]["page"], 3)
         self.assertFalse(last["pagination"]["has_next"])
 
+    def test_trigram_search_index_builds_and_tracks_job_edits(self):
+        with radar.connect_sqlite(radar.DB_PATH) as conn:
+            conn.execute("UPDATE jobs SET description='A unique needle in the job details' WHERE id=3")
+        self.assertTrue(radar.build_job_search_fts_index())
+        matches = radar.jobs(user=self.admin, all_time=True, search="needle")
+        self.assertEqual([job["id"] for job in matches["jobs"]], [3])
+        self.assertEqual(
+            [job["id"] for job in radar.jobs(user=self.admin, all_time=True, search="Zeta Python")["jobs"]],
+            [1],
+        )
+        self.assertEqual(
+            {job["id"] for job in radar.jobs(user=self.admin, all_time=True, search="100%_remote")["jobs"]},
+            {1, 4},
+        )
+        self.assertEqual(
+            [job["id"] for job in radar.jobs(user=self.admin, all_time=True, search="Global evidence")["jobs"]],
+            [4],
+        )
+
+        with radar.connect_sqlite(radar.DB_PATH) as conn:
+            conn.execute("UPDATE jobs SET description='Now the needle moved here' WHERE id=4")
+        updated = radar.jobs(user=self.admin, all_time=True, search="needle")
+        self.assertEqual({job["id"] for job in updated["jobs"]}, {3, 4})
+        with radar.connect_sqlite(radar.DB_PATH) as conn:
+            conn.execute("DELETE FROM jobs WHERE id=3")
+        remaining = radar.jobs(user=self.admin, all_time=True, search="needle")
+        self.assertEqual([job["id"] for job in remaining["jobs"]], [4])
+
     def test_admin_search_and_score_filter_include_global_evaluation(self):
         result = radar.jobs(
             user=self.admin, all_time=True, sort="match", search="Global evidence",

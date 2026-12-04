@@ -96,6 +96,7 @@ warnings.filterwarnings("ignore", category=MarkupResemblesLocatorWarning)
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 log = logging.getLogger("job-radar")
+_JOB_SEARCH_FTS_READY_DB_PATH: str | None = None
 
 
 class _RedactAccessQueryFilter(logging.Filter):
@@ -1483,6 +1484,86 @@ def backfill_canonical_opportunities() -> None:
         conn.commit()
 
 
+def _ensure_job_search_fts_schema(conn: sqlite3.Connection) -> bool:
+    """Create a trigram index and keep it current; return whether it was built."""
+    global _JOB_SEARCH_FTS_READY_DB_PATH
+    conn.execute("""
+        CREATE VIRTUAL TABLE IF NOT EXISTS jobs_search_fts USING fts5(
+            search_text,content='',tokenize='trigram'
+        )
+    """)
+    conn.executescript("""
+        CREATE TRIGGER IF NOT EXISTS jobs_search_fts_insert AFTER INSERT ON jobs BEGIN
+            INSERT INTO jobs_search_fts(rowid,search_text) VALUES(new.id,
+                COALESCE(new.company,'') || ' ' || COALESCE(new.title,'') || ' ' ||
+                COALESCE(new.location,'') || ' ' || COALESCE(new.source,'') || ' ' ||
+                COALESCE(new.source_job_id,'') || ' ' || COALESCE(new.description,'') || ' ' ||
+                COALESCE(new.source_details_json,'{}'));
+        END;
+        CREATE TRIGGER IF NOT EXISTS jobs_search_fts_delete AFTER DELETE ON jobs BEGIN
+            INSERT INTO jobs_search_fts(jobs_search_fts,rowid,search_text) VALUES('delete',old.id,
+                COALESCE(old.company,'') || ' ' || COALESCE(old.title,'') || ' ' ||
+                COALESCE(old.location,'') || ' ' || COALESCE(old.source,'') || ' ' ||
+                COALESCE(old.source_job_id,'') || ' ' || COALESCE(old.description,'') || ' ' ||
+                COALESCE(old.source_details_json,'{}'));
+        END;
+        CREATE TRIGGER IF NOT EXISTS jobs_search_fts_update
+        AFTER UPDATE OF company,title,location,source,source_job_id,description,source_details_json ON jobs BEGIN
+            INSERT INTO jobs_search_fts(jobs_search_fts,rowid,search_text) VALUES('delete',old.id,
+                COALESCE(old.company,'') || ' ' || COALESCE(old.title,'') || ' ' ||
+                COALESCE(old.location,'') || ' ' || COALESCE(old.source,'') || ' ' ||
+                COALESCE(old.source_job_id,'') || ' ' || COALESCE(old.description,'') || ' ' ||
+                COALESCE(old.source_details_json,'{}'));
+            INSERT INTO jobs_search_fts(rowid,search_text) VALUES(new.id,
+                COALESCE(new.company,'') || ' ' || COALESCE(new.title,'') || ' ' ||
+                COALESCE(new.location,'') || ' ' || COALESCE(new.source,'') || ' ' ||
+                COALESCE(new.source_job_id,'') || ' ' || COALESCE(new.description,'') || ' ' ||
+                COALESCE(new.source_details_json,'{}'));
+        END;
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS jobs_search_fts_state (
+            id INTEGER PRIMARY KEY CHECK(id=1), indexed_at TEXT NOT NULL
+        )
+    """)
+    ready = conn.execute("SELECT 1 FROM jobs_search_fts_state WHERE id=1").fetchone()
+    _JOB_SEARCH_FTS_READY_DB_PATH = str(DB_PATH.resolve()) if ready else None
+    return bool(ready)
+
+
+def build_job_search_fts_index() -> bool:
+    """Build the trigram index once; triggers maintain it after this point."""
+    global _JOB_SEARCH_FTS_READY_DB_PATH
+    path = str(DB_PATH.resolve())
+    with DB_LOCK, connect_sqlite(DB_PATH) as conn:
+        if _ensure_job_search_fts_schema(conn):
+            _JOB_SEARCH_FTS_READY_DB_PATH = path
+            return False
+        conn.execute("INSERT INTO jobs_search_fts(jobs_search_fts) VALUES('delete-all')")
+        conn.execute("""
+            INSERT INTO jobs_search_fts(rowid,search_text)
+            SELECT id,COALESCE(company,'') || ' ' || COALESCE(title,'') || ' ' ||
+                   COALESCE(location,'') || ' ' || COALESCE(source,'') || ' ' ||
+                   COALESCE(source_job_id,'') || ' ' || COALESCE(description,'') || ' ' ||
+                   COALESCE(source_details_json,'{}')
+            FROM jobs
+        """)
+        conn.execute(
+            "INSERT INTO jobs_search_fts_state(id,indexed_at) VALUES(1,?)",
+            (iso(now()),),
+        )
+        conn.commit()
+    _JOB_SEARCH_FTS_READY_DB_PATH = path
+    return True
+
+
+async def _build_job_search_fts_index_background() -> None:
+    try:
+        await asyncio.to_thread(build_job_search_fts_index)
+    except Exception:
+        log.warning("Job search index build failed; feed will use the compatible scan path", exc_info=True)
+
+
 def init_db() -> None:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with connect_sqlite(DB_PATH) as conn:
@@ -1917,6 +1998,7 @@ def init_db() -> None:
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_canonical_lookup ON canonical_opportunities(company_norm, location_norm)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_canonical_url ON canonical_opportunities(canonical_url)")
+        _ensure_job_search_fts_schema(conn)
         conn.commit()
     backfill_canonical_opportunities()
     user_applications.reconcile_canonical_ids(DB_PATH)
@@ -10393,6 +10475,7 @@ def ingest_hiring_post_leads(posts: list[dict[str, Any]]) -> dict[int, int]:
 async def startup() -> None:
     configure_posthog_log_exporter()
     init_db()
+    app.state.job_search_index_task = asyncio.create_task(_build_job_search_fts_index_background())
     profile_taxonomy.init_schema(DB_PATH, _JOB_ROLE_CATEGORIES, resume_parser.SKILLS)
     restore_linkedin_rate_limit_state()
     restore_workday_rate_limit_state()
@@ -12742,7 +12825,9 @@ def import_global_ats_candidates(payload: dict[str, Any]):
                            last_seen_at=excluded.last_seen_at,
                            review_status=CASE WHEN ats_global_discovery_candidates.review_status IN ('linked','rejected')
                                               THEN ats_global_discovery_candidates.review_status ELSE 'discovered' END,
-                           updated_at=excluded.updated_at""",
+                           updated_at=CASE WHEN ats_global_discovery_candidates.last_error_type IS NULL
+                                           THEN excluded.updated_at
+                                           ELSE ats_global_discovery_candidates.updated_at END""",
                     (
                         board["provider"], board["board_key"], board["board_url"], board["candidate_host"],
                         method, source_reference, captured_at, timestamp, timestamp, timestamp, timestamp,
@@ -12776,7 +12861,12 @@ AUTO_ADD_GLOBAL_ATS_PROVIDERS = {
     "keka": ("keka_boards", KEKA_MAX_BOARDS),
     "darwinbox": ("darwinbox_boards", DARWINBOX_MAX_BOARDS),
     "recruitee": ("recruitee_boards", recruitee.MAX_BOARDS),
+    "avature": ("avature_boards", public_job_boards.MAX_BOARDS),
+    "bamboohr": ("bamboohr_boards", public_job_boards.MAX_BOARDS),
+    "breezy": ("breezy_boards", public_job_boards.MAX_BOARDS),
+    "freshteam": ("freshteam_boards", public_job_boards.MAX_BOARDS),
 }
+GLOBAL_ATS_AUTO_ADD_RETRY_SECONDS = 6 * 60 * 60
 
 
 def auto_add_verified_global_ats_candidates(limit: int = 2) -> dict[str, int]:
@@ -12787,13 +12877,17 @@ def auto_add_verified_global_ats_candidates(limit: int = 2) -> dict[str, int]:
 
     provider_placeholders = ",".join("?" for _ in AUTO_ADD_GLOBAL_ATS_PROVIDERS)
     providers = tuple(AUTO_ADD_GLOBAL_ATS_PROVIDERS)
+    retry_before = iso(now() - dt.timedelta(seconds=GLOBAL_ATS_AUTO_ADD_RETRY_SECONDS))
     with connect_sqlite(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
         discovered_candidates = conn.execute(
             f"""SELECT g.id,g.provider,g.board_key,g.board_url,g.candidate_host,
                        'global' AS candidate_source,NULL AS company_name
                FROM ats_global_discovery_candidates g
-               WHERE g.review_status='discovered' AND g.last_error_type IS NULL
+               WHERE g.review_status='discovered'
+                 AND (g.last_error_type IS NULL OR (
+                     g.last_error_type<>'ExistingBoardRejected' AND g.updated_at<=?
+                 ))
                  AND g.provider IN ({provider_placeholders})
                  AND NOT EXISTS (
                      SELECT 1 FROM ats_board_registry b
@@ -12801,18 +12895,21 @@ def auto_add_verified_global_ats_candidates(limit: int = 2) -> dict[str, int]:
                        AND b.directory_last_crawled IS NOT NULL
                  )
                ORDER BY g.last_seen_at DESC,g.id DESC LIMIT 100""",
-            providers,
+            (retry_before, *providers),
         ).fetchall()
         directory_candidates = conn.execute(
             f"""SELECT b.id,b.provider,b.board_key,b.board_url,NULL AS candidate_host,
                       'directory' AS candidate_source,c.company_name
                FROM ats_board_registry b
                JOIN employer_companies c ON c.id=b.company_id
-               WHERE b.review_status='discovered' AND b.last_error_type IS NULL
+               WHERE b.review_status='discovered'
+                 AND (b.last_error_type IS NULL OR (
+                     b.last_error_type<>'ExistingBoardRejected' AND b.updated_at<=?
+                 ))
                  AND b.directory_last_crawled IS NOT NULL
                  AND b.provider IN ({provider_placeholders})
                ORDER BY b.directory_last_crawled DESC,b.last_seen_at DESC,b.id DESC LIMIT 100""",
-            providers,
+            (retry_before, *providers),
         ).fetchall()
         candidates = []
         for index in range(max(len(discovered_candidates), len(directory_candidates))):
@@ -12864,6 +12961,9 @@ def auto_add_verified_global_ats_candidates(limit: int = 2) -> dict[str, int]:
                 value = item.get("careers_url") or item.get("url")
                 existing = board_discovery.detect_ats_board(value) if isinstance(value, str) else None
                 return bool(existing and existing.get("provider") == provider and existing.get("board_key", "").casefold() == key)
+            if provider in public_job_boards.LABELS:
+                existing = public_job_boards.detect(item.get("careers_url"))
+                return bool(existing and existing.source == provider and existing.key.casefold() == key)
             return False
 
         configured_entry = next((item for item in entries if same_board(item)), None)
@@ -15352,19 +15452,33 @@ def jobs(
     if query:
         escaped_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         params["search_pattern"] = f"%{escaped_query.lower()}%"
-        conditions.append("""
-            LOWER(
-                COALESCE(j.company, '') || ' ' ||
-                COALESCE(j.title, '') || ' ' ||
-                COALESCE(j.location, '') || ' ' ||
-                COALESCE(j.source, '') || ' ' ||
-                COALESCE(j.source_job_id, '') || ' ' ||
-                COALESCE(j.description, '') || ' ' ||
-                COALESCE(j.source_details_json, '{}') || ' ' ||
-                COALESCE(e.reasons_json, '') || ' ' ||
-                COALESCE(ge.reasons_json, '')
-            ) LIKE :search_pattern ESCAPE '\\'
-        """)
+        if len(query) >= 3 and _JOB_SEARCH_FTS_READY_DB_PATH == str(DB_PATH.resolve()):
+            params["search_fts_query"] = '"' + query.replace('"', '""') + '"'
+            conditions.append("""
+                j.id IN (
+                    SELECT rowid FROM jobs_search_fts WHERE jobs_search_fts MATCH :search_fts_query
+                    UNION
+                    SELECT job_id FROM user_job_evaluations
+                    WHERE user_id=:user_id AND LOWER(reasons_json) LIKE :search_pattern ESCAPE '\\'
+                    UNION
+                    SELECT job_id FROM job_evaluations
+                    WHERE LOWER(reasons_json) LIKE :search_pattern ESCAPE '\\'
+                )
+            """)
+        else:
+            conditions.append("""
+                LOWER(
+                    COALESCE(j.company, '') || ' ' ||
+                    COALESCE(j.title, '') || ' ' ||
+                    COALESCE(j.location, '') || ' ' ||
+                    COALESCE(j.source, '') || ' ' ||
+                    COALESCE(j.source_job_id, '') || ' ' ||
+                    COALESCE(j.description, '') || ' ' ||
+                    COALESCE(j.source_details_json, '{}') || ' ' ||
+                    COALESCE(e.reasons_json, '') || ' ' ||
+                    COALESCE(ge.reasons_json, '')
+                ) LIKE :search_pattern ESCAPE '\\'
+            """)
     if source_filter:
         params["source"] = source_filter
         conditions.append("LOWER(j.source)=:source")

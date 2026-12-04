@@ -332,6 +332,69 @@ class GlobalDirectoryApiTests(unittest.TestCase):
             self.assertEqual(board, ("active", "high", 1))
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM ats_global_discovery_candidates").fetchone()[0], 0)
 
+    def test_verified_public_ats_candidates_are_added_for_configured_collectors(self):
+        urls = {
+            "avature": "https://acme.avature.net/CareerSite",
+            "bamboohr": "https://acme.bamboohr.com/careers",
+            "breezy": "https://acme.breezy.hr/",
+            "freshteam": "https://acme.freshteam.com/jobs",
+        }
+        response = self.client.post("/api/discovery/global-candidates/import", json={
+            "candidates": [self._global_candidate(url) for url in urls.values()],
+        }, headers={"X-CSRF-Token": self.csrf})
+        self.assertEqual(response.status_code, 200, response.text)
+        with patch.object(radar.board_discovery, "probe_public_board", return_value={
+            "verified": True, "http_status": 200, "jobs_observed": 1,
+            "verification_method": "public_board_endpoint_probe",
+        }), patch.object(radar.board_scheduler, "sync_config"):
+            first = radar.auto_add_verified_global_ats_candidates(limit=2)
+            second = radar.auto_add_verified_global_ats_candidates(limit=2)
+        self.assertEqual(first, {"attempted": 2, "added": 2, "failed": 0})
+        self.assertEqual(second, {"attempted": 2, "added": 2, "failed": 0})
+        config = radar.get_config()
+        for provider in urls:
+            self.assertTrue(config["source_enabled"][provider])
+            self.assertEqual(len(config[f"{provider}_boards"]), 1)
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            self.assertEqual(conn.execute(
+                "SELECT COUNT(*) FROM ats_board_registry WHERE review_status='active'"
+            ).fetchone()[0], 4)
+
+    def test_transient_board_probe_errors_retry_after_backoff(self):
+        candidate = self._global_candidate("https://job-boards.greenhouse.io/retry-example")
+        imported = self.client.post("/api/discovery/global-candidates/import", json={
+            "candidates": [candidate],
+        }, headers={"X-CSRF-Token": self.csrf})
+        self.assertEqual(imported.status_code, 200, imported.text)
+        first_seen = radar.now().replace(microsecond=0)
+        with patch.object(radar, "now", return_value=first_seen), \
+             patch.object(radar.board_discovery, "probe_public_board", side_effect=RuntimeError("temporary")):
+            failed = radar.auto_add_verified_global_ats_candidates()
+        self.assertEqual(failed, {"attempted": 1, "added": 0, "failed": 1})
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            failed_at = conn.execute(
+                "SELECT updated_at FROM ats_global_discovery_candidates"
+            ).fetchone()[0]
+
+        with patch.object(radar, "now", return_value=first_seen + radar.dt.timedelta(hours=1)):
+            repeated = self.client.post("/api/discovery/global-candidates/import", json={
+                "candidates": [candidate],
+            }, headers={"X-CSRF-Token": self.csrf})
+        self.assertEqual(repeated.status_code, 200, repeated.text)
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            self.assertEqual(conn.execute(
+                "SELECT updated_at FROM ats_global_discovery_candidates"
+            ).fetchone()[0], failed_at)
+
+        with patch.object(radar, "now", return_value=first_seen + radar.dt.timedelta(hours=5, minutes=59)):
+            early = radar.auto_add_verified_global_ats_candidates()
+        self.assertEqual(early["attempted"], 0)
+        with patch.object(radar, "now", return_value=first_seen + radar.dt.timedelta(hours=6, seconds=1)), \
+             patch.object(radar.board_discovery, "probe_public_board", return_value={"verified": True}), \
+             patch.object(radar.board_scheduler, "sync_config"):
+            retried = radar.auto_add_verified_global_ats_candidates()
+        self.assertEqual(retried, {"attempted": 1, "added": 1, "failed": 0})
+
     def test_last_round_boards_are_interleaved_with_global_candidates(self):
         directory_url = "https://job-boards.greenhouse.io/directory-example"
         seed = [{

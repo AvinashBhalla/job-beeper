@@ -29,6 +29,7 @@ COMMONCRAWL_USER_AGENT = "JobBeeper-GlobalDiscovery/1.0 (+public-candidate-disco
 COMMONCRAWL_CATALOGUE_TTL_SECONDS = 24 * 60 * 60
 COMMONCRAWL_MIN_INTERVAL_SECONDS = 60
 COMMONCRAWL_COOLDOWN_SECONDS = 24 * 60 * 60
+COMMONCRAWL_GATEWAY_COOLDOWN_SECONDS = 15 * 60
 COMMONCRAWL_LEASE_SECONDS = 180
 COMMONCRAWL_TIMEOUT_SECONDS = 20
 COMMONCRAWL_CATALOGUE_MAX_BYTES = 1_000_000
@@ -373,7 +374,10 @@ def _finish_cdx(
     finished_text = _iso(finished)
     ingestion = ingestion or {}
     next_provider = None
-    if provider and outcome in {"candidates_imported", "no_candidates", "cdx_http_error", "request_error"}:
+    if provider and (
+        outcome in {"candidates_imported", "no_candidates", "cdx_http_error", "request_error"}
+        or (outcome == "global_cooldown" and http_status == 504)
+    ):
         next_provider = COMMONCRAWL_PROVIDERS[
             (COMMONCRAWL_PROVIDERS.index(provider) + 1) % len(COMMONCRAWL_PROVIDERS)
         ]
@@ -394,7 +398,11 @@ def _finish_cdx(
             WHERE id=1 AND cdx_lease_token=?
         """, (
             next_provider, _iso(cooldown_until) if cooldown_until else None,
-            "Common Crawl rate limit (HTTP 503/429); automatic requests paused for 24 hours." if cooldown_until else None,
+            (
+                "Common Crawl gateway timeout (HTTP 504); automatic requests paused for 15 minutes."
+                if http_status == 504 else
+                "Common Crawl rate limit (HTTP 503/429); automatic requests paused for 24 hours."
+            ) if cooldown_until else None,
             finished_text, outcome, provider, http_status, response_records,
             len(candidates or []), int(ingestion.get("inserted", 0) or 0),
             int(ingestion.get("updated", 0) or 0),
@@ -523,9 +531,13 @@ def run_commoncrawl_once(
                 stream=True,
             )
             http_status = int(getattr(response, "status_code", 0) or 0)
-            if http_status in {429, 503}:
+            if http_status in {429, 503, 504}:
                 _close_response(response)
-                cooldown_until = current + dt.timedelta(seconds=COMMONCRAWL_COOLDOWN_SECONDS)
+                cooldown_seconds = (
+                    COMMONCRAWL_GATEWAY_COOLDOWN_SECONDS if http_status == 504
+                    else COMMONCRAWL_COOLDOWN_SECONDS
+                )
+                cooldown_until = current + dt.timedelta(seconds=cooldown_seconds)
                 outcome = "global_cooldown"
                 error_type = f"http_{http_status}"
             elif http_status != 200:
@@ -569,9 +581,13 @@ def run_commoncrawl_once(
                 stream=True,
             )
             http_status = int(getattr(response, "status_code", 0) or 0)
-            if http_status in {429, 503}:
+            if http_status in {429, 503, 504}:
                 _close_response(response)
-                cooldown_until = current + dt.timedelta(seconds=COMMONCRAWL_COOLDOWN_SECONDS)
+                cooldown_seconds = (
+                    COMMONCRAWL_GATEWAY_COOLDOWN_SECONDS if http_status == 504
+                    else COMMONCRAWL_COOLDOWN_SECONDS
+                )
+                cooldown_until = current + dt.timedelta(seconds=cooldown_seconds)
                 outcome = "global_cooldown"
                 error_type = f"http_{http_status}"
             elif http_status != 200:

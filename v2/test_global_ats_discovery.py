@@ -181,7 +181,7 @@ class GlobalDiscoveryTests(unittest.TestCase):
         self.assertEqual(blocked["outcome"], "cooldown")
         self.assertEqual(len(requester.calls), 1)
 
-    def test_provider_http_error_does_not_block_the_rotation(self):
+    def test_provider_http_504_uses_short_cooldown_then_rotates(self):
         with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute(
                 """UPDATE global_ats_discovery_state
@@ -190,11 +190,17 @@ class GlobalDiscoveryTests(unittest.TestCase):
             )
         requester = FakeRequester([FakeResponse(504), FakeResponse(200)])
         first = discovery.run_commoncrawl_once(str(self.db), requester=requester, at=self.now)
-        second = discovery.run_commoncrawl_once(
-            str(self.db), requester=requester, at=self.now + dt.timedelta(hours=1),
+        cooldown_reason = self.state()["cdx_cooldown_reason"]
+        blocked = discovery.run_commoncrawl_once(
+            str(self.db), requester=requester, at=self.now + dt.timedelta(minutes=10),
         )
-        self.assertEqual((first["outcome"], first["provider"]), ("cdx_http_error", "workday"))
+        second = discovery.run_commoncrawl_once(
+            str(self.db), requester=requester, at=self.now + dt.timedelta(minutes=16),
+        )
+        self.assertEqual((first["outcome"], first["provider"]), ("global_cooldown", "workday"))
+        self.assertEqual(blocked["outcome"], "cooldown")
         self.assertEqual((second["outcome"], second["provider"]), ("no_candidates", "keka"))
+        self.assertIn("15 minutes", cooldown_reason)
 
     def test_429_also_uses_the_conservative_global_cooldown(self):
         with closing(sqlite3.connect(self.db)) as conn, conn:

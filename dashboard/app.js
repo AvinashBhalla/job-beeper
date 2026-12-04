@@ -514,6 +514,7 @@
       this.id = id;
       this.ariaLabel = ariaLabel;
       this.locations = [];
+      this.searchLocations = [];
       this.selectedLocations = [];
       this.selectedModes = [];
       this.locationQuery = '';
@@ -542,7 +543,7 @@
       const wasOpen = this.isOpen;
       const searchFocused = document.activeElement === this.searchEl;
       const query = this.locationQuery.trim().toLocaleLowerCase();
-      const matchingLocations = this.locations.filter(value => !query || value.toLocaleLowerCase().includes(query));
+      const matchingLocations = this.matchingLocations(query);
       const visibleLocations = matchingLocations.slice(0, 100);
       const selectionLabel = this.selectedLocations.length || this.selectedModes.length
         ? `${this.selectedLocations.length ? `${this.selectedLocations.length} location${this.selectedLocations.length === 1 ? '' : 's'}` : 'All locations'}${this.selectedModes.length ? ` · ${this.selectedModes.map(mode => this.workModes.find(item => item.value === mode)?.label || mode).join(', ')}` : ''}`
@@ -592,7 +593,7 @@
     renderOptionColumns() {
       if (!this.locationColumnEl || !this.modeColumnEl) return;
       const query = this.locationQuery.trim().toLocaleLowerCase();
-      const matchingLocations = this.locations.filter(value => !query || value.toLocaleLowerCase().includes(query));
+      const matchingLocations = this.matchingLocations(query);
       const visibleLocations = matchingLocations.slice(0, 100);
       this.locationColumnEl.innerHTML = `
         <div class="location-workmode-heading">Locations</div>
@@ -603,6 +604,11 @@
         <div class="location-workmode-heading">Work mode</div>
         ${this.workModes.map(item => this.optionMarkup('mode', item.value, item.label)).join('')}
       `;
+    }
+
+    matchingLocations(query) {
+      const values = query ? [...this.locations, ...this.searchLocations] : this.locations;
+      return [...new Set(values)].filter(value => !query || value.toLocaleLowerCase().includes(query));
     }
 
     updateTriggerLabel() {
@@ -637,9 +643,10 @@
       });
       this.searchEl?.addEventListener('input', event => {
         this.locationQuery = event.target.value;
+        this.searchLocations = [];
         this.renderOptionColumns();
         window.clearTimeout(this.searchTimer);
-        this.searchTimer = window.setTimeout(() => this.onSearch?.(this.locationQuery), 180);
+        this.searchTimer = window.setTimeout(() => this.onSearch?.(this.locationQuery), 250);
       });
     }
 
@@ -665,6 +672,7 @@
       const height = Math.max(120, Math.min(280, viewportHeight - 24));
       const triggerRect = this.triggerEl.getBoundingClientRect();
       this.menuEl.style.position = 'fixed';
+      this.menuEl.style.minWidth = '0px';
       this.menuEl.style.width = `${width}px`;
       this.menuEl.style.maxWidth = `${width}px`;
       this.menuEl.style.height = `${height}px`;
@@ -673,8 +681,10 @@
       this.menuEl.style.right = 'auto';
       this.menuEl.style.top = '0px';
       this.menuEl.style.bottom = 'auto';
-      const menuHeight = this.menuEl.getBoundingClientRect().height;
-      const left = Math.max(12, Math.min(triggerRect.right - width, viewportWidth - width - 12));
+      const menuRect = this.menuEl.getBoundingClientRect();
+      const menuWidth = Math.min(width, menuRect.width || width);
+      const menuHeight = menuRect.height;
+      const left = Math.max(12, Math.min(triggerRect.right - menuWidth, viewportWidth - menuWidth - 12));
       const roomBelow = viewportHeight - triggerRect.bottom - 8;
       const roomAbove = triggerRect.top - 8;
       const openUpward = roomBelow < Math.min(menuHeight, 200) && roomAbove > roomBelow;
@@ -706,6 +716,14 @@
       this.isLoading = false;
       this.loadError = false;
       this.locations = [...new Set(values || [])].sort((a, b) => a.localeCompare(b));
+      this.renderOptionColumns();
+    }
+
+    setSearchLocations(values, query) {
+      if (String(query || '').trim().toLocaleLowerCase() !== this.locationQuery.trim().toLocaleLowerCase()) return;
+      this.isLoading = false;
+      this.loadError = false;
+      this.searchLocations = [...new Set(values || [])].sort((a, b) => a.localeCompare(b));
       this.renderOptionColumns();
     }
 
@@ -2852,10 +2870,13 @@
               ${SVG_ICONS.checkCircle}
               <h3 style="font-size:14px;color:var(--text-primary);font-weight:600;">No applied opportunities recorded</h3>
               <p style="font-size:12.5px;color:var(--text-muted);max-width:320px;">Click "Mark Applied" on any opportunity in the feed to track your submissions here.</p>
-              <button type="button" class="btn-action-primary" onclick="window.showSection('jobsSection')">Go to Jobs Feed</button>
+              <button type="button" class="btn-action-primary" data-go-jobs-feed>Go to Jobs Feed</button>
             </div>
           </td>
         </tr>`;
+      tbody.querySelector('[data-go-jobs-feed]')?.addEventListener('click', () => {
+        window.showSection('jobsSection');
+      });
       return;
     }
 
@@ -4849,7 +4870,8 @@
       locationOptionsRequestId += 1;
       locationOptionsPendingQuery = null;
       locationOptionsRequestController = null;
-      dropdowns.location.setLocations(cached.locations);
+      if (search) dropdowns.location.setSearchLocations(cached.locations, search);
+      else dropdowns.location.setLocations(cached.locations);
       dropdowns.location.setValues(state.filters.locations, state.filters.workModes);
       return;
     }
@@ -4877,7 +4899,8 @@
       if (locationOptionsCache.size > 64) {
         locationOptionsCache.delete(locationOptionsCache.keys().next().value);
       }
-      dropdowns.location.setLocations(locations);
+      if (search) dropdowns.location.setSearchLocations(locations, search);
+      else dropdowns.location.setLocations(locations);
       dropdowns.location.setValues(state.filters.locations, state.filters.workModes);
     } catch {
       if (requestId === locationOptionsRequestId) dropdowns.location.setLoadError();

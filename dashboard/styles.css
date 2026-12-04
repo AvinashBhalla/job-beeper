@@ -911,6 +911,7 @@ a:hover {
 
 .location-workmode-menu {
   box-sizing: border-box;
+  min-width: 0;
   z-index: 1000;
   left: auto;
   right: 0;
