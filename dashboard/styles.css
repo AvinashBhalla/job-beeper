@@ -1340,25 +1340,6 @@ a:hover {
   }
 }
 
-/* Feed Status Strip */
-.feed-status-strip {
-  padding: var(--space-8) var(--space-20);
-  background-color: var(--bg-canvas);
-  border-bottom: 1px solid var(--divider-subtle);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 13px;
-  color: var(--text-muted);
-}
-
-.feed-status-strip b {
-  font-family: var(--font-mono);
-  color: var(--text-primary);
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-}
-
 /* Feed Scroll List */
 .feed-scroll-list {
   flex: 1;
@@ -1397,39 +1378,6 @@ a:hover {
   max-width: 100%;
   overflow-x: hidden;
   position: relative;
-}
-
-.feed-refresh-indicator {
-  position: sticky;
-  top: var(--space-8);
-  z-index: 4;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: var(--space-8);
-  width: fit-content;
-  max-width: calc(100% - var(--space-24));
-  margin: var(--space-8) auto;
-  padding: 7px 12px;
-  border: 1px solid var(--accent-border);
-  border-radius: 999px;
-  background: var(--bg-elevated);
-  color: var(--text-secondary);
-  font-size: 12px;
-  pointer-events: none;
-}
-
-.feed-refresh-spinner {
-  width: 12px;
-  height: 12px;
-  border: 2px solid var(--divider-strong);
-  border-top-color: var(--accent-primary);
-  border-radius: 50%;
-  animation: feed-refresh-spin 0.8s linear infinite;
-}
-
-@keyframes feed-refresh-spin {
-  to { transform: rotate(360deg); }
 }
 
 .job-stale-banner {
@@ -3140,8 +3088,9 @@ body.user-ready #userWorkspace {
 .feed-pagination {
   display: flex;
   align-items: center;
-  justify-content: center;
-  gap: 14px;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 12px;
   padding: 14px 16px;
   border-top: 1px solid var(--divider);
   color: var(--text-muted);
@@ -3149,6 +3098,8 @@ body.user-ready #userWorkspace {
 }
 .feed-pagination[hidden] { display: none; }
 .feed-pagination button:disabled { opacity: 0.42; cursor: not-allowed; }
+.feed-pagination-controls { display: flex; align-items: center; gap: 14px; }
+.feed-pagination-controls[hidden] { display: none; }
 
 
 .experience-provenance-label {

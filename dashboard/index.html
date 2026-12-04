@@ -308,20 +308,17 @@
                 </div>
               </div>
 
-              <!-- Feed Status Strip -->
-              <div class="feed-status-strip">
-                <span id="feedCountText">Showing <b>0</b> jobs</span>
-                <span style="font-family:var(--font-mono);font-size:11px;" id="feedAutoRefreshText">Auto-refresh: 60s</span>
-              </div>
-
               <!-- High-Density Opportunity Feed Scroll List -->
               <div class="feed-scroll-list" id="jobsListContainer" role="feed" aria-busy="false">
                 <!-- Opportunity cards dynamically injected -->
               </div>
               <nav class="feed-pagination" id="feedPagination" aria-label="Job feed pages" hidden>
-                <button type="button" class="btn-action-secondary" id="previousJobsPageBtn" disabled>Previous</button>
-                <span id="feedPageLabel" aria-live="polite">Page 1 of 1</span>
-                <button type="button" class="btn-action-secondary" id="nextJobsPageBtn" disabled>Next</button>
+                <span id="feedCountText">Showing <b>0</b> jobs</span>
+                <div class="feed-pagination-controls">
+                  <button type="button" class="btn-action-secondary" id="previousJobsPageBtn" disabled>Previous</button>
+                  <span id="feedPageLabel" aria-live="polite">Page 1 of 1</span>
+                  <button type="button" class="btn-action-secondary" id="nextJobsPageBtn" disabled>Next</button>
+                </div>
               </nav>
             </div>
 

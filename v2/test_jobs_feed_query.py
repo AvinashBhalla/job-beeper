@@ -3,6 +3,8 @@ import gc
 from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
+import time
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -98,6 +100,36 @@ class JobsFeedQueryTests(TestCase):
             self.assertEqual(result["id"], 4)
             self.assertEqual(len(tasks.tasks), 1)
         finally:
+            with radar._USER_EVALUATION_INIT_LOCK:
+                radar._USER_EVALUATION_INIT_PENDING.discard(self.member["id"])
+
+    def test_jobs_feed_returns_while_first_user_scoring_runs_in_background(self):
+        preferences = user_preferences.save_user_preferences(
+            radar.DB_PATH, self.member["id"],
+            {"target_roles": ["Python Developer"], "locations": ["India"], "work_modes": ["Hybrid"]},
+        )
+        tasks = radar.BackgroundTasks()
+        started = Event()
+        release = Event()
+
+        def slow_initialization(*_args):
+            started.set()
+            release.wait(2)
+
+        try:
+            with patch.object(radar, "ensure_user_job_evaluations_initialized", side_effect=slow_initialization):
+                before = time.perf_counter()
+                result = radar.jobs(
+                    user=self.member, all_time=True, per_page=1,
+                    background_tasks=tasks,
+                )
+                self.assertEqual(len(result["jobs"]), 1)
+                self.assertLess(time.perf_counter() - before, 3.0)
+                self.assertEqual(len(tasks.tasks), 1)
+                tasks.tasks[0].func(*tasks.tasks[0].args, **tasks.tasks[0].kwargs)
+                self.assertTrue(started.wait(1))
+        finally:
+            release.set()
             with radar._USER_EVALUATION_INIT_LOCK:
                 radar._USER_EVALUATION_INIT_PENDING.discard(self.member["id"])
 

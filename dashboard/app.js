@@ -74,7 +74,6 @@
   const activeDropdownInstances = [];
   const linkedinDetailRequests = new Set();
   let jobsFeedRequest;
-  let nextJobsPage;
   let jobsSearchTimer;
   let dailySummaryRequest;
   let signingOut = false;
@@ -2246,8 +2245,12 @@
     const previous = $('previousJobsPageBtn');
     const next = $('nextJobsPageBtn');
     if (!nav || !label || !previous || !next) return;
+    const controls = nav.querySelector('.feed-pagination-controls');
+    if (!controls) return;
     const totalPages = Math.max(1, Number(pagination.total_pages || 0));
-    nav.hidden = Number(pagination.total || 0) <= Number(pagination.per_page || state.feedPageSize);
+    nav.hidden = false;
+    controls.hidden =
+      Number(pagination.total || 0) <= Number(pagination.per_page || state.feedPageSize);
     label.textContent = 'Page ' + pagination.page + ' of ' + totalPages;
     previous.disabled = !pagination.has_previous;
     next.disabled = !pagination.has_next;
@@ -4097,8 +4100,6 @@
     jobsSearchTimer = null;
     jobsFeedRequest?.controller.abort();
     jobsFeedRequest = null;
-    nextJobsPage?.controller.abort();
-    nextJobsPage = null;
   }
 
   function syncFeedViewButtons() {
@@ -4109,10 +4110,10 @@
     });
   }
 
-  function requestJobsPage(path, priority = 'auto') {
+  function requestJobsPage(path) {
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), 20_000);
-    const promise = authClient.request(path, { cache: 'no-store', signal: controller.signal, priority })
+    const promise = authClient.request(path, { cache: 'no-store', signal: controller.signal })
       .then(response => {
         if (response.status === 401) return null;
         if (!response.ok) throw new Error('Jobs endpoint unavailable');
@@ -4143,14 +4144,12 @@
     }
   }
 
-  async function loadJobsFeed({ usePrefetch = false, prefetchNext = true, refreshSummary = false, preferencesSaved = false } = {}) {
+  async function loadJobsFeed({ refreshSummary = false, preferencesSaved = false } = {}) {
     if (signingOut) return;
     const params = jobsFeedParams();
     const path = '/jobs?' + params.toString();
-    const prefetched = usePrefetch && nextJobsPage?.path === path ? nextJobsPage : null;
-    if (prefetched) nextJobsPage = null;
     cancelJobsFeed();
-    const request = prefetched || requestJobsPage(path);
+    const request = requestJobsPage(path);
     jobsFeedRequest = request;
     const refreshBtn = $('refreshFeedBtn');
     refreshBtn?.classList.add('is-loading');
@@ -4180,15 +4179,6 @@
         showJobInspector(selection, false);
       }
       if (refreshSummary || !state.summary) void loadDailySummary(refreshSummary);
-      if (prefetchNext && state.feedPage === 1 && state.pagination.has_next &&
-          state.activeSection === 'jobsSection' && document.visibilityState === 'visible') {
-        params.set('page', '2');
-        const page = requestJobsPage('/jobs?' + params.toString(), 'low');
-        nextJobsPage = page;
-        void page.promise.catch(() => {
-          if (nextJobsPage === page) nextJobsPage = null;
-        });
-      }
     } catch (err) {
       if (jobsFeedRequest !== request) return;
       state.feedPage = state.pagination?.page || 1;
@@ -4219,16 +4209,6 @@
     if (!container) return;
     container.classList.toggle('is-loading-results', isRefreshing);
     container.setAttribute('aria-busy', String(isRefreshing));
-    const existing = container.querySelector('.feed-refresh-indicator');
-    if (isRefreshing && !existing) {
-      container.insertAdjacentHTML('afterbegin', `
-        <div class="feed-refresh-indicator" role="status" aria-live="polite">
-          <span class="feed-refresh-spinner" aria-hidden="true"></span>
-          <span>Updating opportunities…</span>
-        </div>`);
-    } else if (!isRefreshing) {
-      existing?.remove();
-    }
   }
 
   function renderFeedLoading() {
@@ -5082,7 +5062,7 @@
     if ($('nextJobsPageBtn')) $('nextJobsPageBtn').addEventListener('click', () => {
       if (!jobsFeedRequest && !jobsSearchTimer && state.pagination?.has_next) {
         state.feedPage += 1;
-        loadJobsFeed({ usePrefetch: true });
+        loadJobsFeed();
       }
     });
 
@@ -5739,7 +5719,7 @@
 
     const refreshFeedIfVisible = () => {
       if (state.activeSection !== 'jobsSection' || document.visibilityState !== 'visible' || jobsFeedRequest || jobsSearchTimer) return;
-      void loadJobsFeed({ prefetchNext: false, refreshSummary: true });
+      void loadJobsFeed({ refreshSummary: true });
     };
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') refreshFeedIfVisible();
@@ -5798,7 +5778,7 @@
       if (!signedOut) {
         signingOut = false;
         buttons.forEach(button => { button.disabled = false; });
-        if (workspaceInitialized) void loadJobsFeed({ prefetchNext: false, refreshSummary: true });
+        if (workspaceInitialized) void loadJobsFeed({ refreshSummary: true });
       }
     }
   }

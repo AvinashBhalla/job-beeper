@@ -43,6 +43,7 @@ from v2.job_requirements import (
     description_to_markdown,
     experience_mismatch,
     extract_explicit_work_location,
+    extract_title_work_location,
     listed_skills,
     location_matches_filter,
     location_option_label,
@@ -2827,6 +2828,10 @@ def ensure_user_job_evaluations_initialized(
 ) -> int:
     if not user_preferences.preferences_complete(preferences):
         return 0
+    preferences = _with_user_role_title_context(user_id, preferences)
+    fingerprint = user_preferences.preferences_fingerprint(
+        preferences, MATCHER_RULES_VERSION
+    )
     with connect_sqlite(DB_PATH) as conn:
         tables = {
             row[0] for row in conn.execute(
@@ -2835,21 +2840,25 @@ def ensure_user_job_evaluations_initialized(
         }
         if not {"jobs", "user_job_evaluations"}.issubset(tables):
             return 0
-        jobs_count = conn.execute(
-            "SELECT COUNT(*) FROM jobs WHERE source_owner_user_id IS NULL OR source_owner_user_id=?",
-            (int(user_id),),
+        needs_refresh = conn.execute(
+            """SELECT EXISTS(
+                   SELECT 1 FROM jobs j
+                   LEFT JOIN user_job_evaluations e
+                     ON e.job_id=j.id AND e.user_id=?
+                   WHERE (j.source_owner_user_id IS NULL OR j.source_owner_user_id=?)
+                     AND (e.job_id IS NULL OR e.preference_fingerprint != ?)
+               )""",
+            (int(user_id), int(user_id), fingerprint),
         ).fetchone()[0]
-        existing = conn.execute(
-            "SELECT 1 FROM user_job_evaluations WHERE user_id=? LIMIT 1",
-            (int(user_id),),
-        ).fetchone()
-    if jobs_count and existing is None:
+    if needs_refresh:
         return refresh_user_job_evaluations(user_id, preferences)
     return 0
 
 
 _USER_EVALUATION_INIT_LOCK = threading.Lock()
 _USER_EVALUATION_INIT_PENDING: set[int] = set()
+_USER_EVALUATION_INIT_QUEUE: deque[tuple[int, dict[str, Any]]] = deque()
+_USER_EVALUATION_INIT_WORKER: threading.Thread | None = None
 
 
 def _run_user_job_evaluation_initialization(
@@ -2857,9 +2866,46 @@ def _run_user_job_evaluation_initialization(
 ) -> None:
     try:
         ensure_user_job_evaluations_initialized(user_id, preferences)
+    except Exception:
+        log.exception("User job evaluation initialization failed user_id=%s", user_id)
     finally:
         with _USER_EVALUATION_INIT_LOCK:
             _USER_EVALUATION_INIT_PENDING.discard(int(user_id))
+
+
+def _drain_user_job_evaluation_initialization_queue() -> None:
+    global _USER_EVALUATION_INIT_WORKER
+    while True:
+        with _USER_EVALUATION_INIT_LOCK:
+            if not _USER_EVALUATION_INIT_QUEUE:
+                _USER_EVALUATION_INIT_WORKER = None
+                return
+            user_id, preferences = _USER_EVALUATION_INIT_QUEUE.popleft()
+        _run_user_job_evaluation_initialization(user_id, preferences)
+
+
+def _enqueue_user_job_evaluation_initialization(
+    user_id: int, preferences: dict[str, Any]
+) -> None:
+    global _USER_EVALUATION_INIT_WORKER
+    with _USER_EVALUATION_INIT_LOCK:
+        if int(user_id) not in _USER_EVALUATION_INIT_PENDING:
+            return
+        _USER_EVALUATION_INIT_QUEUE.append((int(user_id), preferences))
+        if _USER_EVALUATION_INIT_WORKER and _USER_EVALUATION_INIT_WORKER.is_alive():
+            return
+        worker = threading.Thread(
+            target=_drain_user_job_evaluation_initialization_queue,
+            name="user-job-evaluation-init",
+            daemon=True,
+        )
+        _USER_EVALUATION_INIT_WORKER = worker
+        try:
+            worker.start()
+        except RuntimeError:
+            _USER_EVALUATION_INIT_WORKER = None
+            _USER_EVALUATION_INIT_PENDING.discard(int(user_id))
+            log.exception("Could not start user job evaluation worker")
 
 
 def schedule_user_job_evaluation_initialization(
@@ -2870,17 +2916,26 @@ def schedule_user_job_evaluation_initialization(
     """Queue the first full match pass without delaying a feed or filter response."""
     if not user_preferences.preferences_complete(preferences):
         return
+    if background_tasks is not None:
+        with _USER_EVALUATION_INIT_LOCK:
+            if int(user_id) in _USER_EVALUATION_INIT_PENDING:
+                return
+    preferences = _with_user_role_title_context(user_id, preferences)
+    fingerprint = user_preferences.preferences_fingerprint(
+        preferences, MATCHER_RULES_VERSION
+    )
     with connect_sqlite(DB_PATH) as conn:
-        row = conn.execute(
+        needs_refresh = conn.execute(
             """SELECT EXISTS(
-                     SELECT 1 FROM user_job_evaluations WHERE user_id=?
-                   ), EXISTS(
-                     SELECT 1 FROM jobs
-                     WHERE source_owner_user_id IS NULL OR source_owner_user_id=?
-                   )""",
-            (int(user_id), int(user_id)),
+                   SELECT 1 FROM jobs j
+                   LEFT JOIN user_job_evaluations e
+                     ON e.job_id=j.id AND e.user_id=?
+                   WHERE (j.source_owner_user_id IS NULL OR j.source_owner_user_id=?)
+                     AND (e.job_id IS NULL OR e.preference_fingerprint != ?)
+               )""",
+            (int(user_id), int(user_id), fingerprint),
         ).fetchone()
-    if row[0] or not row[1]:
+    if not needs_refresh or not needs_refresh[0]:
         return
     if background_tasks is None:
         # Keep direct calls used by scripts and unit tests behavior-compatible.
@@ -2892,7 +2947,7 @@ def schedule_user_job_evaluation_initialization(
         _USER_EVALUATION_INIT_PENDING.add(int(user_id))
     try:
         background_tasks.add_task(
-            _run_user_job_evaluation_initialization, int(user_id), preferences
+            _enqueue_user_job_evaluation_initialization, int(user_id), preferences
         )
     except Exception:
         with _USER_EVALUATION_INIT_LOCK:
@@ -14831,6 +14886,31 @@ def _feed_location_matches(description: str, card: str, title: str, selected: st
     return int(any(location_matches_filter(location, selected or "") for location in locations))
 
 
+def _feed_location_matcher(selected_locations: list[str]):
+    selected = tuple(value for value in selected_locations if value)
+
+    def matches(description: str, card: str, title: str) -> int:
+        explicit = extract_explicit_work_location(description or "")
+        raw_locations = split_location_values(explicit or card or "")
+        locations = [
+            label for value in raw_locations
+            if (label := location_option_label(value)) and valid_location_option(label)
+        ]
+        if not locations and not explicit:
+            title_location = extract_title_work_location(title or "")
+            locations = [
+                label for value in split_location_values(title_location or "")
+                if (label := location_option_label(value)) and valid_location_option(label)
+            ]
+        return int(any(
+            location_matches_filter(job_location, selected_location)
+            for job_location in locations
+            for selected_location in selected
+        ))
+
+    return matches
+
+
 def _feed_work_mode(description: str, details: dict | str | None, location: str) -> str:
     description = description or ""
     stated = _WORK_MODE_LINE.search(description) or _WORK_MODE_SENTENCE.search(description)
@@ -15302,14 +15382,9 @@ def jobs(
     if alertable_only:
         conditions.append(f"{alertable_sql}=1")
     if location_filters:
-        location_conditions = []
-        for index, value in enumerate(location_filters):
-            param_name = f"location_pattern_{index}"
-            params[param_name] = value
-            location_conditions.append(
-                f"feed_location_matches(j.description, j.location, j.title, :{param_name})=1"
-            )
-        conditions.append("(" + " OR ".join(location_conditions) + ")")
+        conditions.append(
+            "feed_location_matches_any(j.description, j.location, j.title)=1"
+        )
     if work_modes:
         mode_params = []
         for index, mode in enumerate(work_modes):
@@ -15322,11 +15397,12 @@ def jobs(
         )
 
     where_sql = " WHERE " + " AND ".join(conditions)
-    count_from = (
-        " FROM jobs j"
-        " LEFT JOIN user_job_evaluations e ON e.job_id=j.id AND e.user_id=:user_id"
-        " LEFT JOIN job_evaluations ge ON ge.job_id=j.id"
-    )
+    count_from = " FROM jobs j"
+    if status != "all" or query or min_score or alertable_only:
+        count_from += (
+            " LEFT JOIN user_job_evaluations e ON e.job_id=j.id AND e.user_id=:user_id"
+            " LEFT JOIN job_evaluations ge ON ge.job_id=j.id"
+        )
 
     posted_sql = "COALESCE(j.source_posted_at, j.discovered_at)"
     order_expressions = {
@@ -15343,7 +15419,8 @@ def jobs(
         conn.row_factory = sqlite3.Row
         if location_filters:
             conn.create_function(
-                "feed_location_matches", 4, _feed_location_matches,
+                "feed_location_matches_any", 3,
+                _feed_location_matcher(location_filters),
                 deterministic=True,
             )
         if work_modes:
@@ -15358,18 +15435,7 @@ def jobs(
         )
         # Keep the count, page IDs and details on the same snapshot while ingestion writes.
         conn.execute("BEGIN")
-        total = int(conn.execute(
-            "SELECT COUNT(*)" + count_from + where_sql, params,
-        ).fetchone()[0])
-        page_count = (total + page_size - 1) // page_size if total else 0
-        if paginated and page_count:
-            page_number = min(page_number, page_count)
-            offset = (page_number - 1) * page_size
-        elif paginated and not page_count:
-            page_number = 1
-            offset = 0
-
-        rows = conn.execute(
+        page_query = (
             """
             SELECT
                 j.*,
@@ -15391,7 +15457,8 @@ def jobs(
                 nl.decision_reason_json AS notification_decision_reasons_json,
                 nl.sent_at AS notification_sent_at,
                 nl.last_error AS notification_last_error,
-                nl.candidate_job_id AS notification_candidate_job_id
+                nl.candidate_job_id AS notification_candidate_job_id,
+                COUNT(*) OVER() AS feed_total
             FROM jobs j
             LEFT JOIN user_job_evaluations e
               ON e.job_id=j.id AND e.user_id=:user_id
@@ -15402,13 +15469,25 @@ def jobs(
             """
             + where_sql
             + " " + order_sql
-            + " LIMIT :page_size OFFSET :offset",
-            {
-                **params,
-                "page_size": page_size,
-                "offset": offset,
-            },
-        ).fetchall()
+            + " LIMIT :page_size OFFSET :offset"
+        )
+        page_params = {**params, "page_size": page_size, "offset": offset}
+        rows = conn.execute(page_query, page_params).fetchall()
+        total = int(rows[0]["feed_total"]) if rows else 0
+        page_count = (total + page_size - 1) // page_size if total else 0
+        # A stale/out-of-range page needs a count to clamp it to the last page.
+        if paginated and not rows and page_number > 1:
+            total = int(conn.execute(
+                "SELECT COUNT(*)" + count_from + where_sql, params,
+            ).fetchone()[0])
+            page_count = (total + page_size - 1) // page_size if total else 0
+            if page_count:
+                page_number = min(page_number, page_count)
+                page_params["offset"] = (page_number - 1) * page_size
+                rows = conn.execute(page_query, page_params).fetchall()
+        if paginated and not page_count:
+            page_number = 1
+            page_params["offset"] = 0
 
     def parse_json_list(value: Any) -> list[Any]:
         try:
@@ -15420,6 +15499,7 @@ def jobs(
     result = []
     for row in rows:
         item = dict(row)
+        item.pop("feed_total", None)
         _serialize_job_description(item)
         item["source_details"] = merge_description_skills(
             item["source_details"], item.get("description"),
