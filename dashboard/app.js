@@ -555,7 +555,7 @@
             <svg class="icon icon-sm chevron-icon" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"></polyline></svg>
           </button>
           <div class="custom-dropdown-menu location-workmode-menu" id="menu_${this.id}" role="listbox" aria-label="${esc(this.ariaLabel)}" tabindex="-1">
-            <input type="search" name="location-filter-search" class="location-workmode-search" dir="ltr" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Search locations" aria-label="Search locations" value="${esc(this.locationQuery)}">
+            <input type="search" name="q" class="location-workmode-search" dir="ltr" autocomplete="new-password" autocapitalize="off" spellcheck="false" placeholder="Search locations" aria-label="Search locations" value="${esc(this.locationQuery)}">
             <div class="location-workmode-columns">
               <section class="location-workmode-column">
                 <div class="location-workmode-heading">Locations</div>
