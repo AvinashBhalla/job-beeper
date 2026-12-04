@@ -555,7 +555,7 @@
             <svg class="icon icon-sm chevron-icon" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"></polyline></svg>
           </button>
           <div class="custom-dropdown-menu location-workmode-menu" id="menu_${this.id}" role="listbox" aria-label="${esc(this.ariaLabel)}" tabindex="-1">
-            <input type="search" class="location-workmode-search" dir="ltr" placeholder="Search locations" aria-label="Search locations" value="${esc(this.locationQuery)}">
+            <input type="search" name="location-filter-search" class="location-workmode-search" dir="ltr" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Search locations" aria-label="Search locations" value="${esc(this.locationQuery)}">
             <div class="location-workmode-columns">
               <section class="location-workmode-column">
                 <div class="location-workmode-heading">Locations</div>
@@ -661,15 +661,25 @@
       this.positionMenu();
       window.addEventListener('scroll', this.viewportScrollHandler, true);
       window.addEventListener('resize', this.viewportResizeHandler);
+      window.visualViewport?.addEventListener('scroll', this.viewportScrollHandler);
+      window.visualViewport?.addEventListener('resize', this.viewportResizeHandler);
       if (wasClosed) this.onOpen?.();
     }
 
     positionMenu() {
       if (!this.isOpen || !this.menuEl || !this.triggerEl) return;
-      const viewportWidth = document.documentElement.clientWidth || window.innerWidth;
-      const viewportHeight = window.innerHeight;
-      const width = Math.max(0, Math.min(560, viewportWidth - 24));
-      const height = Math.max(120, Math.min(280, viewportHeight - 24));
+      const visualViewport = window.visualViewport;
+      const layoutWidth = document.documentElement.clientWidth || window.innerWidth;
+      const layoutHeight = document.documentElement.clientHeight || window.innerHeight;
+      const viewportLeft = visualViewport?.offsetLeft || 0;
+      const viewportTop = visualViewport?.offsetTop || 0;
+      const viewportRight = Math.min(layoutWidth, viewportLeft + (visualViewport?.width || layoutWidth));
+      const viewportBottom = Math.min(layoutHeight, viewportTop + (visualViewport?.height || layoutHeight));
+      const viewportWidth = Math.max(0, viewportRight - viewportLeft);
+      const viewportHeight = Math.max(0, viewportBottom - viewportTop);
+      const gutter = Math.min(40, Math.max(16, viewportWidth * 0.03));
+      const width = Math.max(0, Math.min(560, viewportWidth - gutter * 2));
+      const height = Math.max(0, Math.min(280, viewportHeight - gutter * 2));
       const triggerRect = this.triggerEl.getBoundingClientRect();
       this.menuEl.style.position = 'fixed';
       this.menuEl.style.minWidth = '0px';
@@ -684,13 +694,13 @@
       const menuRect = this.menuEl.getBoundingClientRect();
       const menuWidth = Math.min(width, menuRect.width || width);
       const menuHeight = menuRect.height;
-      const left = Math.max(12, Math.min(triggerRect.right - menuWidth, viewportWidth - menuWidth - 12));
-      const roomBelow = viewportHeight - triggerRect.bottom - 8;
-      const roomAbove = triggerRect.top - 8;
+      const left = Math.max(viewportLeft + gutter, Math.min(triggerRect.right - menuWidth, viewportRight - menuWidth - gutter));
+      const roomBelow = viewportBottom - triggerRect.bottom - 8;
+      const roomAbove = triggerRect.top - viewportTop - 8;
       const openUpward = roomBelow < Math.min(menuHeight, 200) && roomAbove > roomBelow;
       const top = openUpward
-        ? Math.max(12, triggerRect.top - menuHeight - 4)
-        : Math.min(viewportHeight - menuHeight - 12, triggerRect.bottom + 4);
+        ? Math.max(viewportTop + gutter, triggerRect.top - menuHeight - 4)
+        : Math.min(viewportBottom - menuHeight - gutter, triggerRect.bottom + 4);
       this.menuEl.style.left = `${left}px`;
       this.menuEl.style.top = `${top}px`;
       this.menuEl.classList.toggle('open-upward', openUpward);
@@ -703,6 +713,8 @@
       this.menuEl?.classList.remove('is-open', 'open-upward');
       window.removeEventListener('scroll', this.viewportScrollHandler, true);
       window.removeEventListener('resize', this.viewportResizeHandler);
+      window.visualViewport?.removeEventListener('scroll', this.viewportScrollHandler);
+      window.visualViewport?.removeEventListener('resize', this.viewportResizeHandler);
       if (this.menuEl && this.wrapEl && this.menuEl.parentElement === document.body) this.wrapEl.appendChild(this.menuEl);
       this.menuEl?.removeAttribute('style');
     }
