@@ -85,6 +85,35 @@ def _clean(value: Any) -> str | None:
     return value[:MAX_FIELD_CHARS] or None
 
 
+def _career_evidence(parsed: dict[str, list[dict[str, str]]], skills: list[str]) -> list[dict[str, str]]:
+    entries: list[dict[str, str]] = []
+    sections = (
+        ("positions.csv", "positions", "experience", ("title", "company", "started_on", "finished_on", "description")),
+        ("projects.csv", "projects", "project", ("title", "started_on", "finished_on", "description", "url")),
+        ("education.csv", "education", "education", ("school", "degree", "field_of_study", "started_on", "finished_on", "description")),
+        ("certifications.csv", "certifications", "certification", ("name", "authority", "started_on", "finished_on")),
+    )
+    labels = {
+        "title": "Title", "company": "Company", "started_on": "Started", "finished_on": "Finished",
+        "description": "Description", "url": "Link", "school": "School", "degree": "Degree",
+        "field_of_study": "Field", "name": "Certification", "authority": "Issuer",
+    }
+    for filename, section, kind, fields in sections:
+        for index, record in enumerate(parsed.get(filename, []), start=1):
+            content = "\n".join(
+                f"{labels[field]}: {record[field]}" for field in fields if record.get(field)
+            )
+            if content:
+                entries.append({"kind": kind, "text": content[:1_800], "source_ref": f"{filename}:{index}"})
+            if len(entries) >= 100:
+                return entries
+    for skill in skills:
+        if len(entries) >= 120:
+            break
+        entries.append({"kind": "skill", "text": skill[:1_800], "source_ref": "skills.csv"})
+    return entries[:120]
+
+
 def _read_csv(filename: str, content: bytes) -> list[dict[str, str]]:
     if len(content) > MAX_CSV_BYTES:
         raise LinkedInProfileParseError("A LinkedIn CSV file exceeds the 5 MB limit.")
@@ -255,6 +284,7 @@ def parse_linkedin_export(
     skill_set = {item.casefold() for item in skills}
     skills.extend(item for item in inferred_skills if item.casefold() not in skill_set)
     skills = skills[:100]
+    career_evidence = _career_evidence(parsed, skills)
     certifications = list(dict.fromkeys(
         row["name"] for row in parsed.get("certifications.csv", []) if row.get("name")
     ))
@@ -262,6 +292,7 @@ def parse_linkedin_export(
     if sections.get("certifications"):
         profile_details["certifications"] = sections["certifications"]
     return {
+        "career_evidence": career_evidence,
         "suggestions": {
             "name": name,
             "phone": phone,

@@ -236,11 +236,12 @@ def _queue_new_matches(
           )
           AND (j.discovered_at>=? OR COALESCE(go.history_backfill,0)=1)
           AND j.discovered_at>=?
+          AND (j.source<>'hackernews' OR julianday(j.source_posted_at)>=julianday(?))
           AND j.canonical_opportunity_id IS NOT NULL
         ORDER BY j.discovered_at,j.id""",
         (
             user_id, stamp, stamp, user_id, user_id, threshold,
-            expected_fingerprint, user_id, enabled_at, fresh_after,
+            expected_fingerprint, user_id, enabled_at, fresh_after, fresh_after,
         ),
     )
     return max(0, int(cursor.rowcount))
@@ -325,6 +326,7 @@ def _still_deliverable(
     with _connect(Path(db_path)) as conn:
         row = conn.execute(f"""SELECT l.user_id,l.canonical_opportunity_id,
           l.backlog_override,s.gmail_backfill_paused,s.enabled_at,t.chat_id,j.discovered_at,
+          j.source,j.source_posted_at,
           j.source_owner_user_id,e.preference_fingerprint,e.match,e.score,e.alertable,p.preferences_json,
           {ALERT_EXPERIENCE_COLUMNS}
           FROM user_notification_ledger l
@@ -393,6 +395,15 @@ def _still_deliverable(
     if (low, high) != (item.get("experience_min_years"), item.get("experience_max_years")):
         return False
     fresh_after = _stamp(_now() - timedelta(hours=max_age_hours))
+    if row["source"] == "hackernews":
+        try:
+            posted_at = datetime.fromisoformat(str(row["source_posted_at"]).replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return False
+        if posted_at.tzinfo is None:
+            posted_at = posted_at.replace(tzinfo=timezone.utc)
+        if posted_at < _now() - timedelta(hours=max_age_hours):
+            return False
     return row["discovered_at"] >= fresh_after
 
 

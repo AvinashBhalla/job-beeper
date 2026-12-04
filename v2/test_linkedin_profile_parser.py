@@ -76,7 +76,10 @@ class LinkedInProfileParserTests(unittest.TestCase):
         self.assertEqual(suggestions["name"], "Ada Lovelace")
         self.assertEqual(suggestions["phone"], "+12025550100")
         for private_history in ("Analytical Engines", "Jan 2020", "London", "University", "'title': 'Engine'"):
-            self.assertNotIn(private_history, str(result))
+            self.assertNotIn(private_history, str(suggestions))
+        career_text = "\n".join(item["text"] for item in result["career_evidence"])
+        for confirmed_detail in ("Company: Analytical Engines", "Started: Jan 2020", "Title: Engine"):
+            self.assertIn(confirmed_detail, career_text)
         self.assertNotIn("skills", suggestions["profile_details"])
         self.assertTrue(result["requires_confirmation"])
         self.assertTrue(all("source" in row and "evidence" in row

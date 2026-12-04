@@ -33,6 +33,7 @@
   let locationOptionsPendingScope = '';
   let locationOptionsLoadedAt = 0;
   const THEME_STORAGE_KEY = 'job_beeper_theme';
+  const SIDEBAR_COLLAPSED_STORAGE_KEY = 'job_beeper_sidebar_collapsed';
 
   const state = {
     jobs: [],
@@ -79,6 +80,7 @@
   let dailySummaryRequest;
   let signingOut = false;
   let appliedJobsReady;
+  const careerEvidencePending = { resume: [], linkedin: [] };
 
   const SVG_ICONS = {
     briefcase: '<svg class="icon icon-sm" viewBox="0 0 24 24"><rect width="20" height="14" x="2" y="7" rx="2" ry="2"></rect><path d="M16 21V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16"></path></svg>',
@@ -98,6 +100,32 @@
   };
 
   const $ = id => document.getElementById(id);
+
+  function initSidebarToggle() {
+    const shell = document.querySelector('.app-shell');
+    const toggle = $('sidebarToggle');
+    if (!shell || !toggle) return;
+
+    shell.querySelectorAll('.nav-link-item').forEach(link => {
+      const label = link.querySelector('span:not(.nav-counter):not(.pulse-dot)')?.textContent.trim();
+      if (label) link.setAttribute('aria-label', label);
+    });
+
+    let collapsed = false;
+    try { collapsed = localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) === 'true'; } catch (_) { }
+    const applyCollapsedState = value => {
+      collapsed = Boolean(value);
+      shell.classList.toggle('sidebar-collapsed', collapsed);
+      const label = collapsed ? 'Expand sidebar' : 'Collapse sidebar';
+      toggle.setAttribute('aria-label', label);
+      toggle.setAttribute('title', label);
+      toggle.setAttribute('aria-expanded', String(!collapsed));
+      try { localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, String(collapsed)); } catch (_) { }
+    };
+
+    applyCollapsedState(collapsed);
+    toggle.addEventListener('click', () => applyCollapsedState(!collapsed));
+  }
 
   function esc(value) {
     return String(value ?? '').replace(/[&<>"']/g, char => ({
@@ -1662,6 +1690,7 @@
           target.id === 'jobsSection' ? 'Jobs Feed' :
           target.id === 'hiringPostsSection' ? 'Hiring Posts' :
           target.id === 'appliedSection' ? 'Applied Jobs' :
+          target.id === 'careerProfileSection' ? 'Resume profile' :
           target.id === 'preferencesSection' ? 'Matching Preferences' :
           target.id === 'sourcesSection' ? 'Source Health' :
           target.id === 'accessSection' ? 'Account' : 'Jobs Feed';
@@ -1669,6 +1698,8 @@
 
       if (target.id === 'appliedSection') {
         renderAppliedTable();
+      } else if (target.id === 'careerProfileSection') {
+        void loadCareerEvidence();
       } else if (target.id === 'hiringPostsSection') {
         void loadHiringPosts();
       } else if (target.id === 'preferencesSection' && state.isAdmin) {
@@ -1693,6 +1724,7 @@
         const route =
           target.id === 'appliedSection' ? 'applied' :
           target.id === 'hiringPostsSection' ? 'hiring-posts' :
+          target.id === 'careerProfileSection' ? 'resume' :
           target.id === 'preferencesSection' ? 'preferences' :
           target.id === 'sourcesSection' ? 'sources' :
           target.id === 'accessSection' ? 'access' : 'jobs';
@@ -1721,6 +1753,8 @@
       window.showSection('appliedSection', false);
     } else if (route === 'hiring-posts') {
       window.showSection('hiringPostsSection', false);
+    } else if (route === 'resume') {
+      window.showSection('careerProfileSection', false);
     } else if (route === 'preferences' || route === 'filters') {
       window.showSection('preferencesSection', false);
     } else if (route === 'sources') {
@@ -1742,16 +1776,44 @@
         target.textContent = 'No recent hiring posts found for India.';
         return;
       }
-      target.innerHTML = posts.map(post => `
+      target.innerHTML = posts.map(post => {
+        const experience = post.experience_min_years != null && post.experience_max_years != null
+          ? `${post.experience_min_years}–${post.experience_max_years} years`
+          : post.experience_min_years != null ? `${post.experience_min_years}+ years`
+            : post.experience_max_years != null ? `Up to ${post.experience_max_years} years` : '';
+        const facts = [
+          experience && `Experience: ${experience}`,
+          post.work_mode && `Work mode: ${post.work_mode}`,
+          post.employment_type && `Type: ${post.employment_type}`,
+          post.seniority && `Level: ${post.seniority}`,
+          post.salary && `Compensation: ${post.salary}`,
+        ].filter(Boolean);
+        const skills = Array.isArray(post.skills) ? post.skills : [];
+        const hasScore = post.match_score !== null && post.match_score !== undefined;
+        const reasons = Array.isArray(post.match_reasons) ? post.match_reasons : [];
+        const postUrl = `https://news.ycombinator.com/item?id=${encodeURIComponent(post.id)}`;
+        return `
         <article class="hiring-post-card">
-          <h2 class="opportunity-title">${esc(post.title)}</h2>
-          <div class="opportunity-company">${esc(post.company)}</div>
-          <div class="auth-description">${esc(post.location)} · Hacker News · ${esc(new Date(post.posted_at).toLocaleDateString())}</div>
-          <div class="hiring-post-actions">
-            <a class="btn-action-secondary" href="https://news.ycombinator.com/item?id=${encodeURIComponent(post.id)}" target="_blank" rel="noopener noreferrer">Read post</a>
-            ${post.job_id ? `<button type="button" class="btn-action-primary" data-post-job-id="${esc(post.job_id)}">View job</button>` : ''}
+          <div class="hiring-post-heading">
+            <div>
+              <h2 class="opportunity-title">${esc(post.title)}</h2>
+              <div class="opportunity-company">${esc(post.company)}</div>
+              <div class="auth-description">${esc(post.location)} · Hacker News · ${esc(new Date(post.posted_at).toLocaleString())}</div>
+            </div>
+            ${hasScore ? `<div class="hiring-post-score${post.match ? ' is-match' : ''}"><strong>${Math.round(Number(post.match_score) || 0)}%</strong><span>match</span></div>` : '<span class="hiring-post-score-pending">Match score unavailable</span>'}
           </div>
-        </article>`).join('');
+          ${facts.length ? `<div class="hiring-post-facts">${facts.map(fact => `<span>${esc(fact)}</span>`).join('')}</div>` : ''}
+          ${skills.length ? `<div class="hiring-post-skills"><strong>Key skills</strong>${skills.map(skill => `<span>${esc(skill)}</span>`).join('')}</div>` : ''}
+          ${post.alertable ? '<div class="hiring-post-alertable">Matches your alert preferences</div>' : ''}
+          ${reasons.length ? `<ul class="hiring-post-reasons">${reasons.map(reason => `<li>${esc(reason)}</li>`).join('')}</ul>` : ''}
+          ${post.description ? `<details class="hiring-post-details"><summary>Full post details</summary><div class="job-description-content">${renderMarkdownDescription(post.description)}</div></details>` : '<p class="auth-description">Post description was not available.</p>'}
+          <div class="hiring-post-actions">
+            ${post.apply_url ? `<a class="btn-action-primary" href="${esc(post.apply_url)}" target="_blank" rel="noopener noreferrer">Apply Direct ↗</a>` : '<span class="auth-description">No direct application link found in this post.</span>'}
+            <a class="btn-action-secondary" href="${postUrl}" target="_blank" rel="noopener noreferrer">Read post</a>
+            ${post.job_id ? `<button type="button" class="btn-action-secondary" data-post-job-id="${esc(post.job_id)}">View scored job</button>` : ''}
+          </div>
+        </article>`;
+      }).join('');
       target.querySelectorAll('[data-post-job-id]').forEach(button => {
         button.addEventListener('click', () => {
           setPortalRoute(`job/${button.dataset.postJobId}`);
@@ -1760,6 +1822,141 @@
       });
     } catch {
       target.textContent = 'Could not load hiring posts. Try opening this view again.';
+    }
+  }
+
+  function renderCareerEvidencePreview() {
+    const container = $('careerEvidencePreview');
+    if (!container) return;
+    container.replaceChildren();
+    const rows = ['resume', 'linkedin'].flatMap(source =>
+      careerEvidencePending[source].map((item, index) => ({ source, index, item }))
+    );
+    container.hidden = rows.length === 0;
+    for (const { source, index, item } of rows) {
+      const label = document.createElement('label');
+      label.className = 'career-evidence-item';
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.checked = true;
+      checkbox.dataset.careerSource = source;
+      checkbox.dataset.careerIndex = String(index);
+      const title = document.createElement('strong');
+      title.textContent = `${item.kind.replaceAll('_', ' ')} · ${source === 'resume' ? 'Resume' : 'LinkedIn'} · ${item.source_ref || 'Extracted detail'}`;
+      const content = document.createElement('p');
+      content.textContent = item.text;
+      label.append(checkbox, document.createTextNode(' '), title, content);
+      container.appendChild(label);
+    }
+    const consented = Boolean($('careerEvidenceConsent')?.checked);
+    document.querySelectorAll('[data-career-save-source]').forEach(button => {
+      button.disabled = !consented || careerEvidencePending[button.dataset.careerSaveSource].length === 0;
+    });
+  }
+
+  async function loadCareerEvidence() {
+    const status = $('savedCareerEvidenceStatus');
+    const container = $('savedCareerEvidenceList');
+    if (!container) return;
+    try {
+      const response = await authClient.request('/career-profile/evidence', { cache: 'no-store' });
+      if (response.status === 401) { window.location.reload(); return; }
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.detail || 'Could not load saved career evidence.');
+      const items = Array.isArray(result.items) ? result.items : [];
+      container.replaceChildren();
+      if (!items.length) {
+        if (status) status.textContent = 'No saved evidence yet. Upload a resume or LinkedIn export above to get started.';
+        return;
+      }
+      for (const item of items) {
+        const card = document.createElement('article');
+        card.className = 'career-evidence-item';
+        const title = document.createElement('strong');
+        title.textContent = `${String(item.kind || 'other').replaceAll('_', ' ')} · ${item.source === 'resume' ? 'Resume' : 'LinkedIn'} · ${item.source_ref || 'Extracted detail'}`;
+        const content = document.createElement('p');
+        content.textContent = item.content || '';
+        card.append(title, content);
+        container.appendChild(card);
+      }
+      if (status) status.textContent = `${items.length} saved item${items.length === 1 ? '' : 's'} in your private career profile.`;
+    } catch (error) {
+      if (status) status.textContent = error.message || 'Could not load saved career evidence.';
+    }
+  }
+
+  async function parseCareerProfileSource(source) {
+    const input = $(source === 'resume' ? 'careerResumeFile' : 'careerLinkedInFile');
+    const status = $('careerEvidenceStatus');
+    const file = input?.files?.[0];
+    if (!file) {
+      if (status) status.textContent = source === 'resume' ? 'Choose a PDF or DOCX resume first.' : 'Choose a LinkedIn export ZIP first.';
+      return;
+    }
+    const validName = source === 'resume' ? /\.(pdf|docx)$/i.test(file.name) : /\.zip$/i.test(file.name);
+    const maxBytes = source === 'resume' ? 5 * 1024 * 1024 : 20 * 1024 * 1024;
+    if (!validName || file.size > maxBytes) {
+      if (status) status.textContent = source === 'resume'
+        ? 'Choose a PDF or DOCX no larger than 5 MB.'
+        : 'Choose a LinkedIn ZIP no larger than 20 MB.';
+      return;
+    }
+    if (status) status.textContent = 'Extracting details locally…';
+    const body = new FormData();
+    body.append('file', file, file.name);
+    try {
+      const response = await authClient.request(`/career-profile/import/${source}`, { method: 'POST', body });
+      if (response.status === 401) { window.location.reload(); return; }
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.detail || 'Could not extract this file.');
+      careerEvidencePending[source] = Array.isArray(result.career_evidence) ? result.career_evidence : [];
+      renderCareerEvidencePreview();
+      if (status) status.textContent = careerEvidencePending[source].length
+        ? `Found ${careerEvidencePending[source].length} reviewable details. Select what to keep, then confirm below.`
+        : 'No career evidence was found in this file. You can still use your job preferences as before.';
+      input.value = '';
+    } catch (error) {
+      if (status) status.textContent = error.message || 'Could not extract this file.';
+    }
+  }
+
+  async function saveCareerProfileSource(source) {
+    const status = $('careerEvidenceStatus');
+    if (!$('careerEvidenceConsent')?.checked) {
+      if (status) status.textContent = 'Review the retention notice and check the consent box before saving.';
+      return;
+    }
+    const selected = [...document.querySelectorAll(`[data-career-source="${source}"]:checked`)]
+      .map(input => careerEvidencePending[source][Number(input.dataset.careerIndex)])
+      .filter(Boolean);
+    try {
+      const response = await authClient.request(`/career-profile/evidence/${source}`, {
+        method: 'PUT', body: { confirmed: true, items: selected },
+      });
+      if (response.status === 401) { window.location.reload(); return; }
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.detail || 'Could not save career evidence.');
+      careerEvidencePending[source] = [];
+      renderCareerEvidencePreview();
+      if (status) status.textContent = `${result.saved || 0} ${source === 'resume' ? 'resume' : 'LinkedIn'} evidence items saved.`;
+      await loadCareerEvidence();
+    } catch (error) {
+      if (status) status.textContent = error.message || 'Could not save career evidence.';
+    }
+  }
+
+  async function clearCareerEvidence() {
+    if (!window.confirm('Delete all saved career evidence from your profile?')) return;
+    const status = $('careerEvidenceStatus');
+    try {
+      const response = await authClient.request('/career-profile/evidence', { method: 'DELETE' });
+      if (response.status === 401) { window.location.reload(); return; }
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.detail || 'Could not delete career evidence.');
+      if (status) status.textContent = `${result.deleted || 0} saved items deleted.`;
+      await loadCareerEvidence();
+    } catch (error) {
+      if (status) status.textContent = error.message || 'Could not delete career evidence.';
     }
   }
 
@@ -4219,11 +4416,14 @@
       if (status) {
         const needsAttention = state.globalCandidates.filter(candidate => candidate.last_error_type).length;
         status.textContent = state.globalCandidates.length
-          ? 'Loaded ' + state.globalCandidates.length + ' ATS candidate records · ' +
-            (counts.discovered || 0) + ' discovered · ' + (counts.linked || 0) +
-            ' linked · ' + (counts.rejected || 0) + ' rejected · ' + needsAttention +
-            ' need attention. Verification and activation remain separate steps.'
+          ? `Loaded ${state.globalCandidates.length} ATS candidate records · ${counts.discovered || 0} discovered · ${counts.linked || 0} linked · ${counts.rejected || 0} rejected. Verification and activation remain separate steps.`
           : 'No unmatched ATS candidates yet. Add a captured public ATS URL above or wait for a discovery source.';
+        if (needsAttention && state.globalCandidates.length) {
+          status.textContent = status.textContent.replace(
+            'Verification and activation remain separate steps.',
+            `${needsAttention} need attention. Verification and activation remain separate steps.`
+          );
+        }
       }
       renderGlobalDiscoveryCandidates();
     } catch (error) {
@@ -4334,8 +4534,7 @@
           esc(candidate.manifest_review_reason || 'Review required') + '</div>'
         : '';
       const probeError = candidate.last_error_type
-        ? '<div style="font-size:11px;color:var(--status-error);margin-top:3px;">Last probe failed: ' +
-          esc(candidate.last_error_type) + '</div>'
+        ? `<div style="font-size:11px;color:var(--status-error);margin-top:3px;">Last probe failed: ${esc(candidate.last_error_type)}</div>`
         : '';
       return `<tr>
         <td>${esc(candidate.provider)}</td>
@@ -5005,6 +5204,13 @@
     // Preferences save button
     if ($('savePreferencesBtn')) $('savePreferencesBtn').addEventListener('click', savePreferences);
     if ($('parseResumeBtn')) $('parseResumeBtn').addEventListener('click', parseResumeForSuggestions);
+    $('careerResumeParseBtn')?.addEventListener('click', () => parseCareerProfileSource('resume'));
+    $('careerLinkedInParseBtn')?.addEventListener('click', () => parseCareerProfileSource('linkedin'));
+    $('careerEvidenceConsent')?.addEventListener('change', renderCareerEvidencePreview);
+    document.querySelectorAll('[data-career-save-source]').forEach(button => {
+      button.addEventListener('click', () => saveCareerProfileSource(button.dataset.careerSaveSource));
+    });
+    $('clearCareerEvidenceBtn')?.addEventListener('click', clearCareerEvidence);
     $('linkedinPreferencesParse')?.addEventListener('click', parseLinkedinPreferences);
     $('linkedinPreferencesApply')?.addEventListener('click', applyLinkedinPreferences);
     $('linkedinPreferencesHelp')?.addEventListener('click', async event => {
@@ -5694,6 +5900,7 @@
   }
 
   async function init() {
+    initSidebarToggle();
     initThemeSystem();
     bindAuthEvents();
     setAuthPanel('authLoadingPanel');

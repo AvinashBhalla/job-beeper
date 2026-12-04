@@ -20,6 +20,8 @@ services:
         required: false
       - path: /home/ubuntu/.config/job-beeper/prod-brightdata.env
         required: false
+      - path: /home/ubuntu/.config/job-beeper/prod-career-evidence.env
+        required: true
     # Preserve production's loopback-only listener and existing data volume.
     ports:
       - "127.0.0.1:8000:8000"

@@ -159,6 +159,29 @@ class UserNotificationServiceTests(unittest.TestCase):
             rows = [tuple(row) for row in conn.execute('SELECT user_id,candidate_job_id FROM user_notification_ledger ORDER BY user_id').fetchall()]
         self.assertEqual(rows, [(1, 1), (2, 2)])
 
+    def test_old_hackernews_post_is_not_queued_or_sent_as_fresh(self):
+        with user_notifications._connect(self.db) as conn:
+            conn.execute(
+                "UPDATE jobs SET source='hackernews',source_posted_at=? WHERE id=1",
+                ("2026-11-01T10:00:00+00:00",),
+            )
+            conn.execute(
+                "INSERT INTO user_notification_settings(user_id,enabled,enabled_at,updated_at) VALUES(1,1,'2026-11-07T00:00:00+00:00','2026-11-07T00:00:00+00:00')"
+            )
+            self.assertEqual(
+                user_notifications._queue_new_matches(
+                    conn, 1, "2026-11-07T00:00:00+00:00"
+                ),
+                0,
+            )
+            cursor = conn.execute(
+                """INSERT INTO user_notification_ledger(
+                    user_id,canonical_opportunity_id,candidate_job_id,status,created_at,updated_at
+                ) VALUES(1,101,1,'sending','2026-11-07T11:00:00+00:00','2026-11-07T11:00:00+00:00')"""
+            )
+            item = {"id": cursor.lastrowid, "chat_id": "111"}
+        self.assertFalse(user_notifications._still_deliverable(self.db, item))
+
     def test_disconnect_or_disable_cancels_pending_work_and_turns_off(self):
         user_notifications.set_enabled(self.db, 1, True)
         with user_notifications._connect(self.db) as conn:

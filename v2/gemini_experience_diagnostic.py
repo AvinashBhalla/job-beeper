@@ -230,7 +230,7 @@ def _evaluate_in_sandbox(
 
     with tempfile.TemporaryDirectory(prefix="job-radar-gemini-proof-") as directory:
         sandbox_path = Path(directory) / "probe.sqlite"
-        with sqlite3.connect(sandbox_path) as conn:
+        with closing(sqlite3.connect(sandbox_path)) as conn, conn:
             _create_sandbox_schema(conn)
             columns = ", ".join(f'"{column}"' for column in JOB_COLUMNS)
             placeholders = ", ".join("?" for _ in JOB_COLUMNS)

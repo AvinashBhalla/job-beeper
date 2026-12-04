@@ -207,13 +207,14 @@ const { createClient, resolveApiBase } = require('./dashboard/auth.js');
         self.assertIn('id="configureSourcesBtn"', section[:overview])
         for panel, child in (
             ("sourceBoardTools", "boardDiscoveryForm"),
-            ("sourceImportTools", "importLastRoundDirectoryBtn"),
+            ("sourceImportTools", "globalCandidatesPanel"),
             ("sourceDiagnostics", "sourceHealthTableBody"),
             ("hirebaseBudgetPanel", "hirebaseEstimateResults"),
         ):
             panel_markup = f'<details class="source-disclosure" id="{panel}">'
             self.assertGreater(section.index(panel_markup), overview)
             self.assertIn(f'id="{child}"', section.split(panel_markup, 1)[1].split("</details>", 1)[0])
+        self.assertNotIn("importLastRoundDirectoryBtn", section)
 
     def test_mobile_telemetry_header_uses_a_wrapping_grid_at_390px(self):
         css = (ROOT / "dashboard" / "styles.css").read_text(encoding="utf-8")

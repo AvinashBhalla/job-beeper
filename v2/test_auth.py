@@ -506,6 +506,8 @@ class AuthApiTests(unittest.TestCase):
                 self.assertIn(radar.require_authenticated, dependency_calls, route.path)
             elif route.path in {
                 "/api/preferences", "/api/preferences/resume", "/api/preferences/linkedin",
+                "/api/career-profile/evidence", "/api/career-profile/evidence/{source}",
+                "/api/career-profile/import/{source}",
                 "/api/onboarding", "/api/onboarding/phone-countries", "/api/onboarding/validate-phone",
                 "/api/onboarding/skip", "/api/onboarding/resume", "/api/onboarding/linkedin",
                 "/api/onboarding/complete", "/api/profile-taxonomy/options", "/api/profile-taxonomy/requests",

@@ -52,7 +52,7 @@ from v2.job_requirements import (
 )
 from v2.job_description_quality import assess_job_description
 from v2 import (
-    ats_directory, auth, board_discovery, board_scheduler, candidate_profile,
+    ats_directory, auth, board_discovery, board_scheduler, candidate_profile, career_evidence,
     clerk_auth, company_watch_manifest, global_ats_discovery, google_oauth,
     google_alerts_gmail, google_alerts_job_verifier, hirebase,
     theirstack_api, brightdata_linkedin, phone_numbers, profile_taxonomy,
@@ -2219,7 +2219,9 @@ def upsert_jobs(
                     and _linkedin_rate_limit_description_placeholder(str(existing[5] or ""))
                     and str((j.get("source_details") or {}).get("linkedin_detail_fetch_status") or "") == "fetched"
                 )
-                incoming_location = j.get("location") if public_board_job else None
+                incoming_location = j.get("location") if (
+                    public_board_job or j["source"] == "hackernews"
+                ) else None
                 next_precision = existing[4]
                 if precision_for_update == "minute" or (
                     public_board_job
@@ -9598,28 +9600,6 @@ def remoteok_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
     return jobs
 
 
-def himalayas_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
-    jobs = []
-    with requests.Session() as session:
-        for page in range(1, 4):
-            postings = himalayas_feed.search_india_page(session, page)
-            if not postings:
-                break
-            for posting in postings:
-                posted_at = (
-                    dt.datetime.fromtimestamp(posting.updated_at, tz=UTC)
-                    if posting.updated_at else None
-                )
-                jobs.append(normalize_job(
-                    "himalayas", posting.guid, posting.company, posting.title,
-                    "Remote, India", posting.application_url, posted_at,
-                    "minute" if posted_at else "unknown", posting.description,
-                    description_format="markdown",
-                    source_details={"expires_at": posting.expires_at, "board": "himalayas"},
-                ))
-    return jobs
-
-
 COLLECTORS = {
     "linkedin": linkedin_collect,
     "naukri": lambda config: naukri_collect(),
@@ -10267,7 +10247,9 @@ async def hiring_posts_worker() -> None:
     while not stop_event.is_set():
         interval = hiring_posts.POLL_SECONDS
         try:
-            count = await asyncio.to_thread(hiring_posts.scan, DB_PATH)
+            count = await asyncio.to_thread(
+                hiring_posts.scan, DB_PATH, ingest_hiring_post_leads
+            )
             log.info("Hiring posts scan accepted leads=%s", count)
         except Exception as exc:
             response = getattr(exc, "response", None)
@@ -10278,6 +10260,75 @@ async def hiring_posts_worker() -> None:
             await asyncio.wait_for(stop_event.wait(), timeout=interval)
         except asyncio.TimeoutError:
             pass
+
+
+def ingest_hiring_post_leads(posts: list[dict[str, Any]]) -> dict[int, int]:
+    """Send HN hiring posts through the shared scoring and notification pipeline."""
+    config = get_config()
+    jobs = []
+    for post in posts:
+        post_id = int(post["id"])
+        post_url = f"https://news.ycombinator.com/item?id={post_id}"
+        apply_url = str(post.get("apply_url") or "")
+        low = post.get("experience_min_years")
+        high = post.get("experience_max_years")
+        listing_experience = ""
+        if low is not None and high is not None:
+            listing_experience = f"{low:g}-{high:g} years"
+        elif low is not None:
+            listing_experience = f"{low:g}+ years"
+        elif high is not None:
+            listing_experience = f"Up to {high:g} years"
+        source_details = {
+            "job_board": "hackernews",
+            "listing_url": post_url,
+            "apply_url": apply_url,
+            "key_skills": post.get("skills") or [],
+            "listing_experience": listing_experience,
+            "experience_min_years": low,
+            "experience_max_years": high,
+            "workplace_type": post.get("work_mode") or "",
+            "employment_type": post.get("employment_type") or "",
+            "salary": post.get("salary") or "",
+            "seniority": post.get("seniority") or "",
+        }
+        jobs.append(normalize_job(
+            "hackernews",
+            f"hn-{post_id}",
+            str(post.get("company") or ""),
+            str(post.get("title") or ""),
+            str(post.get("location") or "India"),
+            post_url,
+            parse_relative(post.get("posted_at")),
+            "minute",
+            str(post.get("description") or ""),
+            description_format="markdown",
+            source_details=source_details,
+        ))
+
+    if not jobs:
+        return {}
+    upsert_jobs(jobs, config)
+    refresh_notification_decisions(config)
+
+    source_ids = [f"hn-{int(post['id'])}" for post in posts]
+    by_source_id = {}
+    with db_lock, connect_sqlite(DB_PATH) as conn:
+        for start in range(0, len(source_ids), 500):
+            batch = source_ids[start:start + 500]
+            placeholders = ",".join("?" for _ in batch)
+            rows = conn.execute(
+                f"SELECT source_job_id,id FROM jobs WHERE source='hackernews' "
+                f"AND source_job_id IN ({placeholders})",
+                batch,
+            ).fetchall()
+            by_source_id.update(
+                (str(source_id), int(job_id)) for source_id, job_id in rows
+            )
+    return {
+        int(post["id"]): by_source_id[f"hn-{int(post['id'])}"]
+        for post in posts if f"hn-{int(post['id'])}" in by_source_id
+    }
 
 
 @app.on_event("startup")
@@ -11665,6 +11716,83 @@ async def parse_onboarding_linkedin(
     return result
 
 
+@app.get("/api/career-profile/evidence")
+def read_career_profile_evidence(user: dict[str, Any] = Depends(require_authenticated)):
+    try:
+        return {"items": career_evidence.list_for_user(DB_PATH, int(user["id"]))}
+    except career_evidence.CareerEvidenceKeyError:
+        raise HTTPException(status_code=503, detail="Private career evidence storage is not configured.") from None
+
+
+@app.delete("/api/career-profile/evidence")
+def delete_career_profile_evidence(user: dict[str, Any] = Depends(require_authenticated)):
+    deleted = career_evidence.clear_for_user(DB_PATH, int(user["id"]))
+    return {"deleted": deleted}
+
+
+@app.post("/api/career-profile/import/{source}")
+async def parse_career_profile_source(
+    source: str,
+    file: UploadFile = File(...),
+    user: dict[str, Any] = Depends(require_authenticated),
+):
+    from v2 import linkedin_profile_parser
+
+    if source not in career_evidence.SOURCES:
+        await file.close()
+        raise HTTPException(status_code=404, detail="Choose a resume or LinkedIn export.")
+    _enforce_member_action_limit(
+        user, "profile_import", limit=20,
+        detail="You've reached the hourly profile import limit. Please try again later.",
+    )
+    filename = file.filename or ("resume.pdf" if source == "resume" else "profile.zip")
+    try:
+        if source == "resume":
+            suffix = Path(filename).suffix.lower()
+            if suffix not in resume_parser.SUPPORTED_EXTENSIONS:
+                raise HTTPException(status_code=422, detail="Upload a PDF or DOCX resume.")
+            content = await file.read(resume_parser.MAX_RESUME_BYTES + 1)
+            result = await asyncio.to_thread(_parse_resume_with_taxonomy, filename, content)
+        else:
+            if Path(filename).suffix.lower() != ".zip":
+                raise HTTPException(status_code=422, detail="Upload the full LinkedIn export ZIP.")
+            content = await file.read(linkedin_profile_parser.MAX_UPLOAD_BYTES + 1)
+            result = await asyncio.to_thread(
+                linkedin_profile_parser.parse_linkedin_export,
+                filename,
+                content,
+                extra_skills=profile_taxonomy.list_enabled_labels(DB_PATH, "skill"),
+                extra_roles=profile_taxonomy.list_enabled_labels(DB_PATH, "role"),
+            )
+    except resume_parser.ResumeParseError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except linkedin_profile_parser.LinkedInProfileParseError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    finally:
+        await file.close()
+    return {"career_evidence": result.get("career_evidence", [])}
+
+
+@app.put("/api/career-profile/evidence/{source}")
+def save_career_profile_evidence(
+    source: str,
+    payload: dict[str, Any],
+    user: dict[str, Any] = Depends(require_authenticated),
+):
+    if source not in career_evidence.SOURCES:
+        raise HTTPException(status_code=404, detail="Choose a resume or LinkedIn source.")
+    if set(payload) != {"confirmed", "items"} or payload.get("confirmed") is not True:
+        raise HTTPException(status_code=422, detail="Review and confirm the career evidence before saving it.")
+    try:
+        saved = career_evidence.replace_source(DB_PATH, int(user["id"]), source, payload.get("items"))
+        items = career_evidence.list_for_user(DB_PATH, int(user["id"]))
+    except career_evidence.CareerEvidenceKeyError:
+        raise HTTPException(status_code=503, detail="Private career evidence storage is not configured.") from None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"saved": saved, "items": items}
+
+
 @app.post("/api/onboarding/complete")
 def complete_user_onboarding(
     payload: dict[str, Any],
@@ -11678,11 +11806,26 @@ def complete_user_onboarding(
         "work_modes", "work_mode_locations", "remote_only", "certifications", "education", "positions", "projects",
         "linkedin_profile_imported", "resume_reviewed", "remote_worldwide",
         "hybrid_includes_onsite_locations", "hybrid_excluded_onsite_locations",
+        "career_evidence_consent", "career_evidence",
     }
     if set(payload) - allowed:
         raise HTTPException(status_code=422, detail="The profile contains unsupported fields.")
     if payload.get("resume_reviewed") is not True:
         raise HTTPException(status_code=422, detail="Review and confirm your resume details before continuing.")
+    evidence_consent = payload.get("career_evidence_consent", False)
+    if not isinstance(evidence_consent, bool):
+        raise HTTPException(status_code=422, detail="career_evidence_consent must be true or false.")
+    try:
+        evidence_items = career_evidence.normalize_sources(
+            payload.get("career_evidence", {}) if evidence_consent else {}
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if evidence_items:
+        try:
+            career_evidence.ensure_encryption_configured()
+        except career_evidence.CareerEvidenceKeyError:
+            raise HTTPException(status_code=503, detail="Private career evidence storage is not configured.") from None
     if not candidate_profile.resume_is_recently_processed(DB_PATH, user["id"]):
         raise HTTPException(status_code=422, detail="Upload and parse your resume before continuing.")
     name = payload.get("name")
@@ -11817,6 +11960,7 @@ def complete_user_onboarding(
         )
         candidate_profile.complete_onboarding(
             DB_PATH, int(user["id"]), display_name=name.strip(), phone=phone.strip(), profile=profile_data,
+            career_evidence_items=evidence_items,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -14654,9 +14798,11 @@ def import_user_applications(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-@app.get("/api/hiring-posts", dependencies=[Depends(require_authenticated)])
-def get_hiring_posts():
-    return {"posts": hiring_posts.recent(DB_PATH)}
+@app.get("/api/hiring-posts")
+def get_hiring_posts(user: dict[str, Any] = Depends(require_authenticated)):
+    return {"posts": hiring_posts.recent(
+        DB_PATH, user_id=int(user["id"]), is_admin=user["role"] == "admin"
+    )}
 
 
 _WORK_MODE_LABEL = r"(fully[ -]remote|remote|hybrid|on[ -]?site|work from home|wfh)"
@@ -15275,6 +15421,8 @@ def jobs(
         item["source_details"] = merge_description_skills(
             item["source_details"], item.get("description"),
         )
+        if item.get("source") == "hackernews":
+            item["url"] = item["source_details"].get("apply_url") or item.get("url", "")
         item["role_category"] = _feed_role_category(item.get("title"), role_categories)
         use_admin_evaluation = (
             user["role"] == "admin" and item.get("source_owner_user_id") is None
@@ -15714,6 +15862,8 @@ def job_detail(
     if _hydrate_linkedin_detail_for_response(result, int(user["id"]), preferences):
         background_tasks.add_task(refresh_configured_user_evaluations, [int(job_id)])
     _serialize_job_description(result)
+    if result.get("source") == "hackernews":
+        result["url"] = result["source_details"].get("apply_url") or result.get("url", "")
     result.pop("source_details_json", None)
     use_admin_evaluation = (
         user["role"] == "admin" and result.get("source_owner_user_id") is None
