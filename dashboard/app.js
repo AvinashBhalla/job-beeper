@@ -4135,13 +4135,15 @@
         updateTelemetry(0, 0, 0, 'Feed Offline');
         renderFeed();
       }
-      showToast(state.pagination
-        ? (preferencesSaved
-          ? 'Preferences were saved, but jobs could not be refreshed. Showing the last loaded jobs.'
-          : 'Sync failed. Showing the last loaded jobs.')
-        : (preferencesSaved
-          ? 'Preferences were saved, but live jobs are unavailable. Try Sync again.'
-          : 'Live jobs are unavailable. Try Sync again.'), 'error', 6000);
+      if (state.activeSection === 'jobsSection' || preferencesSaved) {
+        showToast(state.pagination
+          ? (preferencesSaved
+            ? 'Preferences were saved, but jobs could not be refreshed. Showing the last loaded jobs.'
+            : 'Sync failed. Showing the last loaded jobs.')
+          : (preferencesSaved
+            ? 'Preferences were saved, but live jobs are unavailable. Try Sync again.'
+            : 'Live jobs are unavailable. Try Sync again.'), 'error', 6000);
+      }
     } finally {
       if (jobsFeedRequest === request) {
         jobsFeedRequest = null;
@@ -5666,7 +5668,7 @@
     }
 
     const refreshFeedIfVisible = () => {
-      if (document.visibilityState !== 'visible' || jobsFeedRequest || jobsSearchTimer) return;
+      if (state.activeSection !== 'jobsSection' || document.visibilityState !== 'visible' || jobsFeedRequest || jobsSearchTimer) return;
       void loadJobsFeed({ prefetchNext: false, refreshSummary: true });
     };
     document.addEventListener('visibilitychange', () => {
