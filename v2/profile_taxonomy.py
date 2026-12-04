@@ -380,7 +380,8 @@ def list_options(
 ) -> list[dict[str, Any]]:
     if kind not in {"role", "skill", "location"}:
         raise ValueError("kind must be role, skill, or location")
-    bounded_limit = max(1, min(int(limit), 100))
+    max_limit = 300 if kind == "location" else 100
+    bounded_limit = max(1, min(int(limit), max_limit))
     query = _canonical_search_query(kind, str(q or "")[:160])
     with connect_sqlite(db_path) as conn:
         return _options_query(conn, kind, query, parent_id, bounded_limit, include_disabled)

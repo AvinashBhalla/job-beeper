@@ -26,11 +26,9 @@
 
   const LEGACY_APPLIED_STORAGE_KEY = 'job_beeper_applied_jobs_v1';
   const legacyAppliedStorageKey = () => state.currentUser && state.currentUser.id ? `${LEGACY_APPLIED_STORAGE_KEY}_user_${state.currentUser.id}` : LEGACY_APPLIED_STORAGE_KEY;
-  const LOCATION_FILTER_CACHE_KEY = 'job_beeper_location_options_v4';
-  const locationFilterCacheKey = () => state.currentUser && state.currentUser.id
-    ? `${LOCATION_FILTER_CACHE_KEY}_user_${state.currentUser.id}` : LOCATION_FILTER_CACHE_KEY;
-  let locationOptionsScope = '';
-  let locationOptionsPendingScope = '';
+  let locationOptionsPendingQuery = null;
+  let locationOptionsRequestId = 0;
+  let locationOptionsRequestController = null;
   let locationOptionsLoadedAt = 0;
   const THEME_STORAGE_KEY = 'job_beeper_theme';
   const SIDEBAR_COLLAPSED_STORAGE_KEY = 'job_beeper_sidebar_collapsed';
@@ -511,7 +509,7 @@
   }
 
   class LocationWorkModeDropdown {
-    constructor({ container, id, ariaLabel, onChange, onOpen }) {
+    constructor({ container, id, ariaLabel, onChange, onOpen, onSearch }) {
       this.container = typeof container === 'string' ? document.getElementById(container) : container;
       this.id = id;
       this.ariaLabel = ariaLabel;
@@ -528,6 +526,8 @@
       ];
       this.onChange = onChange;
       this.onOpen = onOpen;
+      this.onSearch = onSearch;
+      this.searchTimer = null;
       this.isOpen = false;
       this.render();
       activeDropdownInstances.push(this);
@@ -609,6 +609,8 @@
         this.open();
         this.searchEl?.focus();
         this.searchEl?.setSelectionRange(this.locationQuery.length, this.locationQuery.length);
+        window.clearTimeout(this.searchTimer);
+        this.searchTimer = window.setTimeout(() => this.onSearch?.(this.locationQuery), 180);
       });
     }
 
@@ -643,21 +645,23 @@
     setLocations(values) {
       this.isLoading = false;
       this.loadError = false;
-      const allowed = new Set(values || []);
-      this.locations = [...allowed].sort((a, b) => a.localeCompare(b));
-      this.selectedLocations = this.selectedLocations.filter(value => allowed.has(value));
+      this.locations = [...new Set(values || [])].sort((a, b) => a.localeCompare(b));
       this.render();
     }
 
     setLoading(value) {
       this.isLoading = Boolean(value);
-      if (this.isLoading) this.loadError = false;
+      if (this.isLoading) {
+        this.loadError = false;
+        this.locations = [];
+      }
       this.render();
     }
 
     setLoadError() {
       this.isLoading = false;
       this.loadError = true;
+      this.locations = [];
       this.render();
     }
 
@@ -4028,12 +4032,6 @@
     return params;
   }
 
-  function locationOptionsParams() {
-    const params = jobsFeedParams();
-    for (const key of ['page', 'per_page', 'sort_by', 'sort_order', 'location']) params.delete(key);
-    return params;
-  }
-
   function cancelJobsFeed() {
     clearTimeout(jobsSearchTimer);
     jobsSearchTimer = null;
@@ -4088,12 +4086,6 @@
   async function loadJobsFeed({ usePrefetch = false, prefetchNext = true, refreshSummary = false, preferencesSaved = false } = {}) {
     if (signingOut) return;
     const params = jobsFeedParams();
-    const nextLocationScope = locationOptionsParams().toString();
-    if (locationOptionsScope !== nextLocationScope) {
-      locationOptionsScope = nextLocationScope;
-      locationOptionsLoadedAt = 0;
-      dropdowns.location?.setLoading(true);
-    }
     const path = '/jobs?' + params.toString();
     const prefetched = usePrefetch && nextJobsPage?.path === path ? nextJobsPage : null;
     if (prefetched) nextJobsPage = null;
@@ -4123,9 +4115,6 @@
       if (!state.summary) updateTelemetry(0, 0, 0, 'Live Feed');
       setFeedRefreshing(false);
       renderFeed();
-      void populateLocationFilterOptions({
-        force: state.filters.locations.length > 0 && Number(jobsData.pagination?.total || 0) === 0,
-      });
       const selection = state.jobs.find(job => job.id === state.selectedJobId);
       if (previousSelection && selection && JSON.stringify(previousSelection) !== JSON.stringify(selection)) {
         showJobInspector(selection, false);
@@ -4810,52 +4799,39 @@
     }
   }
 
-  async function populateLocationFilterOptions({ force = false } = {}) {
+  async function populateLocationFilterOptions({ query = "", force = false } = {}) {
     if (!dropdowns.location) return;
-    const params = locationOptionsParams();
-    const scope = params.toString();
-    if (locationOptionsPendingScope === scope ||
-        (!force && locationOptionsScope === scope && Date.now() - locationOptionsLoadedAt < 60_000)) return;
-    locationOptionsScope = scope;
-    locationOptionsPendingScope = scope;
-    let cachedLocations = null;
-    try {
-      const cached = JSON.parse(localStorage.getItem(locationFilterCacheKey()) || 'null');
-      if (cached?.scope === scope && Date.now() - cached.savedAt < 60_000 && Array.isArray(cached.locations)) {
-        const values = [...new Set(cached.locations.filter(Boolean))];
-        if (values.length) cachedLocations = values;
-      }
-    } catch {
-      cachedLocations = null;
-    }
-    if (cachedLocations) dropdowns.location.setLocations(cachedLocations);
-    else {
-      dropdowns.location.setLocations([]);
-      dropdowns.location.setLoading(true);
-    }
+    const search = String(query || "").trim();
+    if (locationOptionsPendingQuery === search) return;
+    if (!search && !force && Date.now() - locationOptionsLoadedAt < 300_000) return;
+    locationOptionsRequestController?.abort();
+    const requestId = ++locationOptionsRequestId;
+    locationOptionsPendingQuery = search;
+    dropdowns.location.setLoading(true);
     const controller = new AbortController();
+    locationOptionsRequestController = controller;
     const timeout = window.setTimeout(() => controller.abort(), 12_000);
     try {
-      const response = await authClient.request('/job-locations?' + scope, {
-        cache: 'no-store',
+      const params = new URLSearchParams({ q: search, limit: search ? "24" : "300" });
+      const response = await authClient.request(`/job-locations?${params}`, {
+        cache: "no-store",
         signal: controller.signal,
       });
-      if (!response.ok) throw new Error('Location options unavailable');
+      if (!response.ok) throw new Error("Location options unavailable");
       const data = await response.json();
-      if (locationOptionsScope !== scope) return;
+      if (requestId !== locationOptionsRequestId) return;
       const locations = [...new Set((data.locations || []).filter(Boolean))];
-      localStorage.setItem(locationFilterCacheKey(), JSON.stringify({ scope, locations, savedAt: Date.now() }));
-      locationOptionsLoadedAt = Date.now();
-      const previousCount = state.filters.locations.length;
-      state.filters.locations = state.filters.locations.filter(value => locations.includes(value));
+      if (!search) locationOptionsLoadedAt = Date.now();
       dropdowns.location.setLocations(locations);
       dropdowns.location.setValues(state.filters.locations, state.filters.workModes);
-      if (state.filters.locations.length !== previousCount) void loadJobsFeed();
     } catch {
-      if (locationOptionsScope === scope && !cachedLocations) dropdowns.location.setLoadError();
+      if (requestId === locationOptionsRequestId) dropdowns.location.setLoadError();
     } finally {
       window.clearTimeout(timeout);
-      if (locationOptionsPendingScope === scope) locationOptionsPendingScope = '';
+      if (requestId === locationOptionsRequestId) {
+        locationOptionsPendingQuery = null;
+        locationOptionsRequestController = null;
+      }
     }
   }
 
@@ -5327,10 +5303,11 @@
         loadJobsFeed();
       },
       onOpen: () => {
-        if (!locationOptionsLoadedAt || Date.now() - locationOptionsLoadedAt >= 60_000) {
-          void populateLocationFilterOptions();
+        if (!locationOptionsLoadedAt || Date.now() - locationOptionsLoadedAt >= 300_000) {
+          void populateLocationFilterOptions({ query: dropdowns.location.locationQuery, force: true });
         }
       },
+      onSearch: query => void populateLocationFilterOptions({ query, force: true }),
     });
 
     dropdowns.score = new CustomDropdown({

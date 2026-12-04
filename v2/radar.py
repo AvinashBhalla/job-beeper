@@ -15491,173 +15491,18 @@ def jobs(
 
 @app.get("/api/job-locations")
 def job_locations(
-    minutes: int = 60,
-    today_only: bool = False,
-    all_time: bool = False,
     q: str = "",
-    search: str = "",
-    status: str | None = None,
-    source: str = "",
-    role_category: str = "",
-    experience_band: str = "",
-    min_score: int = 0,
-    max_age_hours: int | None = None,
-    alertable_only: bool = False,
-    remote_only: bool = False,
-    work_mode: str = "",
+    limit: int = 300,
     user: dict[str, Any] = Depends(require_authenticated),
-    background_tasks: BackgroundTasks = None,
 ):
-    """Return locations with jobs under the feed's current non-location filters."""
-    preferences = user_preferences.get_user_preferences(DB_PATH, user["id"])
-    browsing_without_preferences = not preferences["onboarding_complete"]
-    is_admin = user["role"] == "admin"
-    status = (status or "all").strip().casefold()
-    if status not in {"matched", "all", "unmatched"}:
-        raise HTTPException(status_code=422, detail="status must be matched, all, or unmatched.")
-    if not is_admin and status == "unmatched":
-        raise HTTPException(status_code=403, detail="Users can view all jobs or their matched jobs.")
-    if not browsing_without_preferences:
-        schedule_user_job_evaluation_initialization(
-            background_tasks, int(user["id"]), preferences
-        )
-
-    query = (search or q or "").strip()[:200]
-    source_filter = (source or "").strip().casefold()[:64]
-    role_category = str(role_category or "").strip()
-    role_categories = _supported_feed_role_categories()
-    selected_role_categories = _validated_feed_role_categories(role_category, role_categories)
-    experience_band = str(experience_band or "").strip().casefold()
-    if experience_band and experience_band not in _EXPERIENCE_BANDS:
-        raise HTTPException(status_code=422, detail="experience_band must be entry, junior, mid, senior, or unknown.")
-    work_modes = [value.strip().casefold() for value in str(work_mode or "").split("||") if value.strip()]
-    if set(work_modes) - {"remote", "hybrid", "onsite"}:
-        raise HTTPException(status_code=422, detail="work_mode must be remote, hybrid, or onsite.")
-    if remote_only and not work_modes:
-        work_modes = ["remote"]
-    min_score = max(0, min(int(min_score), 100))
-    max_age_hours = None if max_age_hours is None else max(1, min(int(max_age_hours), 72))
-    cutoff = iso(current_day_start_utc()) if today_only else (
-        "" if all_time else iso(now() - dt.timedelta(minutes=max(1, min(minutes, 10080))))
-    )
-    params = {"user_id": user["id"], "cutoff": cutoff}
-    conditions = [
-        "j.discovered_at >= :cutoff",
-        "(j.source_owner_user_id IS NULL OR j.source_owner_user_id=:user_id)",
-    ]
-    if status == "matched":
-        conditions.append("ge.match=1" if is_admin else "e.match=1")
-    elif status == "unmatched":
-        conditions.append("COALESCE(ge.match, 0)=0")
-    if query:
-        escaped_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        params["search_pattern"] = f"%{escaped_query.lower()}%"
-        conditions.append("""
-            LOWER(
-                COALESCE(j.company, '') || ' ' || COALESCE(j.title, '') || ' ' ||
-                COALESCE(j.location, '') || ' ' || COALESCE(j.source, '') || ' ' ||
-                COALESCE(j.source_job_id, '') || ' ' || COALESCE(j.description, '') || ' ' ||
-                COALESCE(j.source_details_json, '{}') || ' ' ||
-                COALESCE(e.reasons_json, '') || ' ' || COALESCE(ge.reasons_json, '')
-            ) LIKE :search_pattern ESCAPE '\\'
-        """)
-    if source_filter:
-        params["source"] = source_filter
-        conditions.append("LOWER(j.source)=:source")
-    _add_feed_role_category_filter(conditions, params, selected_role_categories)
-    if experience_band:
-        conditions.append(_experience_band_condition(experience_band))
-    score_sql = "COALESCE(e.score, 0)"
-    alertable_sql = "COALESCE(e.alertable, 0)"
-    match_sql = "COALESCE(e.match, 0)"
-    if is_admin:
-        score_sql = "CASE WHEN j.source_owner_user_id IS NULL THEN COALESCE(ge.score, 0) ELSE COALESCE(e.score, 0) END"
-        alertable_sql = "CASE WHEN j.source_owner_user_id IS NULL THEN COALESCE(ge.alertable, 0) ELSE COALESCE(e.alertable, 0) END"
-        match_sql = "CASE WHEN j.source_owner_user_id IS NULL THEN COALESCE(ge.match, 0) ELSE COALESCE(e.match, 0) END"
-    if min_score:
-        params["min_score"] = min_score
-        conditions.append(f"{score_sql} >= :min_score")
-        if min_score >= int(preferences.get("match_threshold", 55)):
-            conditions.append(f"{match_sql}=1")
-    if max_age_hours:
-        params["age_cutoff"] = iso(now() - dt.timedelta(hours=max_age_hours))
-        conditions.append("julianday(COALESCE(j.source_posted_at, j.discovered_at)) >= julianday(:age_cutoff)")
-    if alertable_only:
-        conditions.append(f"{alertable_sql}=1")
-    if work_modes:
-        mode_params = []
-        for index, mode in enumerate(work_modes):
-            key = f"work_mode_{index}"
-            params[key] = mode
-            mode_params.append(f":{key}")
-        conditions.append(
-            "feed_work_mode(j.description, j.source_details_json, j.location) IN ("
-            + ", ".join(mode_params) + ")"
-        )
-    joins = ""
-    evaluation_filters = bool(query or min_score or alertable_only)
-    if evaluation_filters or (not is_admin and status == "matched"):
-        joins += " LEFT JOIN user_job_evaluations e ON e.job_id=j.id AND e.user_id=:user_id"
-    if query or (is_admin and (evaluation_filters or status != "all")):
-        joins += " LEFT JOIN job_evaluations ge ON ge.job_id=j.id"
-
-    values = {}
-
-    def add_location_values(raw_location: str, description: str = "") -> None:
-        resolved_locations = split_location_values(_feed_location(description, raw_location))
-        for label in resolved_locations:
-            display = classify_location(label)["label"]
-            if not valid_location_option(display):
-                display = label
-            # Keep a dropdown value only when this exact visible job location
-            # matches it. This prevents classifier aliases or malformed source
-            # labels from creating selectable options that return zero jobs.
-            if not valid_location_option(display) or not location_matches_filter(label, display):
-                continue
-            values.setdefault(display.casefold(), display)
-
-    with connect_sqlite(DB_PATH) as conn:
-        if work_modes:
-            conn.create_function("feed_work_mode", 3, _feed_work_mode, deterministic=True)
-        if selected_role_categories:
-            conn.create_function(
-                "feed_role_category", 3,
-                lambda title, description, source_details: _feed_role_category(
-                    title, role_categories,
-                    description=_role_classification_evidence(source_details, description),
-                ),
-                deterministic=True,
-            )
-        where_sql = " WHERE " + " AND ".join(conditions)
-        # Card locations are enough for most jobs. Loading every full JD just to
-        # build this dropdown made the endpoint time out on production data.
-        location_rows = conn.execute(
-            "SELECT DISTINCT j.location FROM jobs j" + joins + where_sql, params,
-        ).fetchall()
-        for (raw_location,) in location_rows:
-            add_location_values(raw_location or "")
-
-        # Some feeds put location only in the JD. Limit the description scan
-        # to cards without a usable location instead of scanning every JD on
-        # every dropdown request.
-        explicit_location_rows = conn.execute(
-            "SELECT DISTINCT j.location, j.description FROM jobs j" + joins + where_sql + " AND "
-            "(j.location IS NULL OR trim(j.location)='' OR "
-            "lower(trim(j.location)) IN ('remote', 'hybrid', 'onsite', 'on-site', 'remote/hybrid', 'remote / hybrid')) "
-            "AND ("
-            "instr(lower(COALESCE(j.description, '')), 'location:') > 0 OR "
-            "instr(lower(COALESCE(j.description, '')), 'locations:') > 0 OR "
-            "instr(lower(COALESCE(j.description, '')), 'location -') > 0 OR "
-            "instr(lower(COALESCE(j.description, '')), 'locations -') > 0 OR "
-            "instr(lower(COALESCE(j.description, '')), 'location –') > 0 OR "
-            "instr(lower(COALESCE(j.description, '')), 'locations –') > 0 OR "
-            "instr(lower(COALESCE(j.description, '')), 'location —') > 0 OR "
-            "instr(lower(COALESCE(j.description, '')), 'locations —') > 0)", params,
-        ).fetchall()
-        for raw_location, description in explicit_location_rows:
-            add_location_values(raw_location or "", description or "")
-    labels = list(values.values())
-    return {"locations": sorted(labels, key=lambda value: value.casefold())}
+    """Return the shared admin-managed location catalog for the feed filter."""
+    del user
+    try:
+        items = profile_taxonomy.list_options(DB_PATH, "location", q, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    locations = [str(item.get("path") or item.get("label") or "").strip() for item in items]
+    return {"locations": list(dict.fromkeys(value for value in locations if value))}
 
 
 @app.get("/api/notification-queue", dependencies=[Depends(require_admin)])
