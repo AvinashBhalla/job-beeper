@@ -588,15 +588,15 @@
             <span class="custom-dropdown-label">${esc(selectionLabel)}</span>
             <svg class="icon icon-sm chevron-icon" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"></polyline></svg>
           </button>
-          <div class="custom-dropdown-menu location-workmode-menu" id="menu_${this.id}" role="listbox" aria-label="${esc(this.ariaLabel)}" tabindex="-1">
-            <input type="search" name="q" class="location-workmode-search" dir="ltr" autocomplete="new-password" autocapitalize="off" spellcheck="false" placeholder="Search locations" aria-label="Search locations" value="${esc(this.locationQuery)}">
-            <div class="location-workmode-columns">
-              <section class="location-workmode-column">
+          <div class="custom-dropdown-menu location-workmode-menu" id="menu_${this.id}" role="group" aria-label="${esc(this.ariaLabel)}" tabindex="-1">
+            <input type="search" class="custom-dropdown-search location-workmode-search" dir="ltr" autocomplete="new-password" autocapitalize="off" spellcheck="false" placeholder="Search locations" aria-label="Search locations" value="${esc(this.locationQuery)}">
+            <div class="location-workmode-columns" role="listbox" aria-label="Locations and work mode" aria-multiselectable="true">
+              <section class="location-workmode-column" role="group" aria-label="Locations">
                 <div class="location-workmode-heading">Locations</div>
                 ${visibleLocations.length ? visibleLocations.map(value => this.optionMarkup('location', value, value)).join('') : `<span class="location-workmode-empty">${this.isLoading ? (query ? 'Searching locations…' : 'Loading locations…') : this.loadError ? 'Could not load locations. Reopen to retry.' : query ? 'No matching locations' : 'No locations available'}</span>`}
                 ${matchingLocations.length > visibleLocations.length ? '<span class="location-workmode-empty">Search to find more locations</span>' : ''}
               </section>
-              <section class="location-workmode-column location-workmode-mode-column">
+              <section class="location-workmode-column location-workmode-mode-column" role="group" aria-label="Work mode">
                 <div class="location-workmode-heading">Work mode</div>
                 ${this.workModes.map(item => this.optionMarkup('mode', item.value, item.label)).join('')}
               </section>
@@ -619,8 +619,8 @@
       const selected = kind === 'location'
         ? this.selectedLocations.includes(value)
         : this.selectedModes.includes(value);
-      return `<button type="button" class="location-workmode-option ${selected ? 'selected' : ''}" data-filter-kind="${kind}" data-filter-value="${esc(value)}" role="option" aria-selected="${selected}">
-        <span class="location-workmode-checkbox" aria-hidden="true"></span><span>${esc(label)}</span>
+      return `<button type="button" class="custom-dropdown-option location-workmode-option ${selected ? 'selected' : ''}" data-filter-kind="${kind}" data-filter-value="${esc(value)}" role="option" aria-selected="${selected}">
+        <span class="option-label">${esc(label)}</span><span class="option-check" aria-hidden="true"><svg class="icon icon-sm" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg></span>
       </button>`;
     }
 
@@ -697,7 +697,10 @@
       window.addEventListener('resize', this.viewportResizeHandler);
       window.visualViewport?.addEventListener('scroll', this.viewportScrollHandler);
       window.visualViewport?.addEventListener('resize', this.viewportResizeHandler);
-      if (wasClosed) this.onOpen?.();
+      if (wasClosed) {
+        this.onOpen?.();
+        this.searchEl?.focus();
+      }
     }
 
     positionMenu() {
