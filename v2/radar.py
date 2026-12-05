@@ -10896,7 +10896,15 @@ def auth_login(payload: AuthLoginRequest, request: Request, response: Response):
 
         # A successful login replaces any browser session cookie already presented.
         _issue_user_session(request, response, user)
-        return {"user": user}
+        result = {"user": user}
+        if user["role"] == "user":
+            # Let the browser enter the workspace without a second serial
+            # request just to decide whether first-run setup is still needed.
+            try:
+                result["onboarding"] = candidate_profile.onboarding_state(DB_PATH, int(user["id"]))
+            except Exception:
+                log.warning("Could not include onboarding state in login response", exc_info=True)
+        return result
 
 
 @app.post("/api/admin/auth/login")

@@ -5808,7 +5808,7 @@
     if ($('authUnavailableMsg')) $('authUnavailableMsg').textContent = message || 'The authentication service could not be reached. No job data has been loaded.';
   }
 
-  async function initializeWorkspace(user, skipOnboarding = false) {
+  async function initializeWorkspace(user, skipOnboarding = false, initialSetup = null) {
     if (workspaceInitialized) return;
     if (user?.role === 'user' && !skipOnboarding) {
       // Clerk can emit session/token updates while onboarding is open. A second
@@ -5819,9 +5819,12 @@
       const gate = $('onboardingGate');
       const root = $('onboardingRoot');
       try {
-        const response = await authClient.request('/onboarding', { cache: 'no-store' });
-        const setup = response.ok ? await response.json() : null;
-        if (!response.ok) throw new Error('Profile setup could not be checked. Refresh and try again.');
+        let setup = initialSetup;
+        if (!setup) {
+          const response = await authClient.request('/onboarding', { cache: 'no-store' });
+          setup = response.ok ? await response.json() : null;
+          if (!response.ok) throw new Error('Profile setup could not be checked. Refresh and try again.');
+        }
         if (setup?.required) {
           await activateOnboardingStylesheet();
           if (!window.JobBeeperOnboarding || !root || !gate) throw new Error('Profile setup is unavailable. Refresh and try again.');
@@ -6156,8 +6159,24 @@
             if ($('authStatusMsg')) $('authStatusMsg').textContent = detail;
             return;
           }
+          const authResult = await response.json().catch(() => ({}));
+          const user = authResult?.user;
+          if (!user || !Number.isInteger(user.id) || !['admin', 'user'].includes(user.role)) {
+            throw new Error('The authentication response was invalid. Please try again.');
+          }
           if (passwordInput) passwordInput.value = '';
-          await refreshAuthentication();
+          if (user.role === 'admin') {
+            document.body.classList.add('auth-ready');
+            if ($('accountEmail')) $('accountEmail').textContent = user.email;
+            if ($('accountRole')) $('accountRole').textContent = user.role;
+          } else {
+            showUserPanel(user);
+          }
+          // The successful response already contains the authenticated user.
+          // Start the workspace immediately instead of serially repeating /auth/me.
+          void initializeWorkspace(user, false, authResult.onboarding || null).catch(() => {
+            if (!workspaceInitialized) showUnavailablePanel('Signed in, but the workspace could not be initialized. Refresh and try again.');
+          });
         } catch (_error) {
           if ($('authStatusMsg')) $('authStatusMsg').textContent = 'Authentication service unavailable. Please try again.';
         } finally {

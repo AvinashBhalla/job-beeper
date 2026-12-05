@@ -104,19 +104,11 @@ _CAREER_EVIDENCE_HEADING_KIND = {
 @lru_cache(maxsize=1)
 def _city_names() -> frozenset[str]:
     """Load the bundled city gazetteer once, only when location parsing needs it."""
-    path = Path(__file__).parent / "data" / "geonames_cities5000.json.gz"
+    path = Path(__file__).parent / "data" / "geonames_city_names.txt.gz"
     try:
         with gzip.open(path, "rt", encoding="utf-8") as stream:
-            next(stream, None)  # metadata row
-            return frozenset(
-                str(name).casefold()
-                for line in stream
-                for row in (json.loads(line),)
-                if isinstance(row, list) and len(row) > 2
-                for name in row[1:3]
-                if name
-            )
-    except (OSError, ValueError, json.JSONDecodeError):
+            return frozenset(line.strip().casefold() for line in stream if line.strip())
+    except OSError:
         return frozenset()
 
 
@@ -180,9 +172,8 @@ def _extract_experience_section(text: str) -> list[str]:
 
 def _location_from_line(line: str) -> str | None:
     """Recognize a resume location only when its city is in the bundled gazetteer."""
-    city_names = _city_names()
-    country_names = _country_names()
     normalized = re.sub(r"\s+", " ", line.replace("\ufffd", ",")).strip()
+    country_names = _country_names()
 
     # Country-qualified places, including "City, State, Country" and "City, Country".
     country_match = re.search(r"(?:,\s*|\s+)([A-Z][A-Za-z .'-]{1,40})\s*$", normalized)
@@ -194,7 +185,7 @@ def _location_from_line(line: str) -> str | None:
             state_match = re.search(r",\s*([A-Z]{2,3})\s*$", prefix)
             if state_match:
                 prefix = prefix[:state_match.start()].rstrip(" ,")
-            city = _longest_city_suffix(prefix, city_names)
+            city = _longest_city_suffix(prefix, _city_names())
             if city:
                 return f"{city}, {canonical_country}"
             if re.search(r"\bremote\b", prefix, re.I):
@@ -203,7 +194,7 @@ def _location_from_line(line: str) -> str | None:
     region_match = re.search(r",\s*([A-Z]{2,3})(?:,\s*(?:US|USA|United States))?\s*$", normalized)
     if region_match:
         prefix = normalized[:region_match.start()].rstrip(" ,")
-        city = _longest_city_suffix(prefix, city_names)
+        city = _longest_city_suffix(prefix, _city_names())
         if city:
             return f"{city}, {region_match.group(1)}"
     return None
@@ -372,8 +363,10 @@ def _technical_skill_excerpt(text: str) -> str:
 def _find_skills(text: str, extra_skills: tuple[str, ...] | list[str] = ()) -> list[str]:
     """Find canonical skills, including common spelling variants from skill sections."""
     found: list[str] = []
+    found_keys: set[str] = set()
     combined_c_cpp = bool(re.search(r"(?<![A-Za-z0-9+#])C\s*/\s*C\+\+(?![A-Za-z0-9+#])", text, re.I))
     technical_skills = _technical_skill_excerpt(text)
+    normalized_text = re.sub(r"\s+", " ", text.casefold())
 
     def matches_skill(source: str, candidate: str) -> bool:
         pattern = re.escape(candidate).replace(r"\ ", r"\s+")
@@ -385,12 +378,19 @@ def _find_skills(text: str, extra_skills: tuple[str, ...] | list[str] = ()) -> l
         candidates = _SKILL_ALIASES.get(skill, (skill,))
         search_text = technical_skills if skill in {"C", "R"} else text
         if any(matches_skill(search_text, candidate) for candidate in candidates):
-            if skill not in found:
+            if skill.casefold() not in found_keys:
                 found.append(skill)
+                found_keys.add(skill.casefold())
     for skill in extra_skills:
         canonical = " ".join(str(skill or "").split()).strip()
-        if canonical and matches_skill(text, canonical) and canonical.casefold() not in {value.casefold() for value in found}:
+        normalized = canonical.casefold()
+        # The catalog can contain thousands of labels. A cheap literal check
+        # avoids compiling and scanning a separate regex for every absent skill.
+        # Keep the regex as the final check so word-boundary behavior is unchanged.
+        if (canonical and (not normalized.isascii() or normalized in normalized_text)
+                and matches_skill(text, canonical) and normalized not in found_keys):
             found.append(canonical)
+            found_keys.add(normalized)
     return found
 
 
@@ -481,26 +481,40 @@ def _classify_resume_role(value: str) -> str:
     return "Other"
 
 
+@lru_cache(maxsize=8)
+def _available_role_catalog(taxonomy_roles: tuple[str, ...]) -> dict[str, str]:
+    return {
+        str(role).strip().casefold(): str(role).strip()
+        for role in taxonomy_roles if str(role).strip()
+    }
+
+
 def _classify_resume_roles(value: str, taxonomy_roles: tuple[str, ...] | list[str] = ()) -> list[str]:
     """Return only role category labels supported by the shared catalog."""
     text = re.sub(r"[^a-z0-9+#./ -]+", " ", str(value or "").casefold())
     builtins = {category.casefold(): category for category, _pattern in _RESUME_ROLE_RULES}
-    available = {str(role).strip().casefold(): str(role).strip() for role in taxonomy_roles if str(role).strip()}
+    role_catalog = taxonomy_roles if isinstance(taxonomy_roles, tuple) else tuple(str(role) for role in taxonomy_roles)
+    available = _available_role_catalog(role_catalog)
     if not available:
         available = builtins.copy()
     found: list[str] = []
+    found_keys: set[str] = set()
     for category, pattern in _RESUME_ROLE_RULES:
         canonical = available.get(category.casefold())
-        if canonical and re.search(pattern, text) and canonical.casefold() not in {item.casefold() for item in found}:
+        if canonical and re.search(pattern, text) and canonical.casefold() not in found_keys:
             found.append(canonical)
+            found_keys.add(canonical.casefold())
+    normalized_text = re.sub(r"\s+", " ", text)
     for key, canonical in available.items():
         if key in builtins or key == "other":
             continue
         phrase = re.sub(r"[^a-z0-9+#./ -]+", " ", key)
         phrase = re.sub(r"\s+", " ", phrase).strip()
-        if phrase and re.search(r"(?<![\w])" + re.escape(phrase).replace(r"\ ", r"\s+") + r"(?![\w])", text):
-            if canonical.casefold() not in {item.casefold() for item in found}:
-                found.append(canonical)
+        if phrase and (not phrase.isascii() or phrase in normalized_text) and re.search(
+            r"(?<![\w])" + re.escape(phrase).replace(r"\ ", r"\s+") + r"(?![\w])", text
+        ) and canonical.casefold() not in found_keys:
+            found.append(canonical)
+            found_keys.add(canonical.casefold())
     return found
 
 
@@ -630,6 +644,7 @@ def parse_resume(
     extra_roles: tuple[str, ...] | list[str] = (),
 ) -> dict[str, Any]:
     """Return editable suggestions; caller must obtain user confirmation to save."""
+    extra_roles = tuple(str(role) for role in extra_roles)
     text = _extract_text(filename, content)
     name, phone = _contact_details(text)
     position_titles = _extract_position_titles(text)
