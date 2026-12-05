@@ -15532,34 +15532,49 @@ def jobs(
         # Keep the count, page IDs and details on the same snapshot while ingestion writes.
         conn.execute("BEGIN")
         if selected_role_categories:
-            # Apply Python-backed role, location, and work-mode matching in one
-            # pass; the latter two would otherwise parse descriptions again in
-            # the final page query after filtering the candidate inventory.
-            candidate_columns = "j.id, j.title"
-            if location_filters or work_modes:
-                candidate_columns += ", j.description, j.location"
-            if work_modes:
-                candidate_columns += ", j.source_details_json"
             candidates = conn.execute(
-                "SELECT " + candidate_columns + count_from + where_sql, params,
+                "SELECT j.id, j.title" + count_from + where_sql, params,
             )
             location_matches = _feed_location_matcher(location_filters) if location_filters else None
             matched_ids = []
             for candidate in candidates:
-                if not _role_category_matches(
+                if _role_category_matches(
                     _feed_role_category(candidate["title"], role_categories),
                     selected_role_categories,
                 ):
-                    continue
-                if location_matches and not location_matches(
-                    candidate["description"], candidate["location"], candidate["title"],
-                ):
-                    continue
-                if work_modes and _feed_work_mode(
-                    candidate["description"], candidate["source_details_json"], candidate["location"],
-                ) not in work_modes:
-                    continue
-                matched_ids.append(int(candidate["id"]))
+                    matched_ids.append(int(candidate["id"]))
+
+            if matched_ids and (location_filters or work_modes):
+                # Read long descriptions only for role matches, then evaluate
+                # the expensive text filters once before the final page query.
+                conn.execute(
+                    "CREATE TEMP TABLE feed_role_candidates (job_id INTEGER PRIMARY KEY)"
+                )
+                conn.executemany(
+                    "INSERT INTO feed_role_candidates(job_id) VALUES (?)",
+                    ((job_id,) for job_id in matched_ids),
+                )
+                detail_columns = ["j.id"]
+                if location_filters:
+                    detail_columns.extend(("j.description", "j.location", "j.title"))
+                if work_modes:
+                    detail_columns.extend(("j.description", "j.location", "j.source_details_json"))
+                detail_query = (
+                    "SELECT " + ", ".join(dict.fromkeys(detail_columns))
+                    + " FROM jobs j JOIN feed_role_candidates c ON c.job_id=j.id"
+                )
+                filtered_ids = []
+                for candidate in conn.execute(detail_query):
+                    if location_matches and not location_matches(
+                        candidate["description"], candidate["location"], candidate["title"],
+                    ):
+                        continue
+                    if work_modes and _feed_work_mode(
+                        candidate["description"], candidate["source_details_json"], candidate["location"],
+                    ) not in work_modes:
+                        continue
+                    filtered_ids.append(int(candidate["id"]))
+                matched_ids = filtered_ids
             conn.execute(
                 "CREATE TEMP TABLE feed_role_matches (job_id INTEGER PRIMARY KEY)"
             )

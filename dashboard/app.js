@@ -27,6 +27,7 @@
   const LEGACY_APPLIED_STORAGE_KEY = 'job_beeper_applied_jobs_v1';
   const legacyAppliedStorageKey = () => state.currentUser && state.currentUser.id ? `${LEGACY_APPLIED_STORAGE_KEY}_user_${state.currentUser.id}` : LEGACY_APPLIED_STORAGE_KEY;
   const LOCATION_FILTER_CACHE_KEY = 'job_beeper_location_filter_catalog_v2';
+  const LOCATION_FILTER_CACHE_TTL_MS = 60_000;
   let locationOptionsRequestId = 0;
   let locationOptionsRequestController = null;
   let locationOptionsLoadedAt = 0;
@@ -641,7 +642,9 @@
 
     matchingLocations(query) {
       const values = query ? this.locations : this.defaultLocations;
-      return query ? values.filter(value => value.toLocaleLowerCase().includes(query)) : values;
+      const normalize = value => String(value).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase();
+      const normalizedQuery = normalize(query);
+      return query ? values.filter(value => normalize(value).includes(normalizedQuery)) : values;
     }
 
     updateTriggerLabel() {
@@ -5008,7 +5011,9 @@
       dropdowns.location.setValues(state.filters.locations, state.filters.workModes);
       locationOptionsLoadedAt = Number(cached.savedAt) || Date.now();
     }
-    if (locationOptionsLoadPending || (locationOptionsLoadedAt && !force)) return;
+    const cacheIsFresh = locationOptionsLoadedAt > 0
+      && Date.now() - locationOptionsLoadedAt < LOCATION_FILTER_CACHE_TTL_MS;
+    if (locationOptionsLoadPending || (cacheIsFresh && !force)) return;
     locationOptionsRequestController?.abort();
     const requestId = ++locationOptionsRequestId;
     locationOptionsLoadPending = true;
@@ -5519,7 +5524,10 @@
         scheduleJobsFeed();
       },
       onOpen: () => {
-        if (!locationOptionsLoadedAt && !locationOptionsLoadPending) void populateLocationFilterOptions({ force: true });
+        if (!locationOptionsLoadPending && (!locationOptionsLoadedAt
+          || Date.now() - locationOptionsLoadedAt >= LOCATION_FILTER_CACHE_TTL_MS)) {
+          void populateLocationFilterOptions();
+        }
       },
     });
     window.addEventListener('storage', handleLocationCatalogStorage);
@@ -5838,7 +5846,7 @@
 
     setupNavigation();
     initFilterDropdowns();
-    void populateLocationFilterOptions({ force: true });
+    void populateLocationFilterOptions();
     populateSourceFilterOptions();
     void populateRoleCategoryFilterOptions();
 
