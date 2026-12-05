@@ -43,6 +43,9 @@ SKILLS = (
     "Scala", "Perl", "MATLAB", "Tableau", "Power BI", "Apache Spark",
     "Airflow", "Hadoop", "LangChain", "Elasticsearch", "Kafka", "RabbitMQ",
     "Terraform", "Ansible", "Helm", "Prometheus", "Grafana", "Azure DevOps",
+    "Business Partnering", "Commercial Finance", "Planning & Budgeting",
+    "P&L Analysis", "SAP", "Oracle Database", "Microsoft Excel", "Google Sheets",
+    "Financial Analysis", "Financial Reporting", "Cost Accounting",
 )
 ROLES = (
     "Software Engineer", "Software Developer", "Full Stack Developer",
@@ -341,6 +344,10 @@ _SKILL_ALIASES = {
     "Pandas": ("Pandas", "pandas"),
     "NumPy": ("NumPy", "Numpy", "numpy"),
     "C/C++": ("C/C++", "C / C++"),
+    "Oracle Database": ("Oracle Database", "Oracle", "Oracle ERP"),
+    "Microsoft Excel": ("Microsoft Excel", "MS Excel", "Excel"),
+    "P&L Analysis": ("P&L Analysis", "Profit and Loss Analysis", "Profit & Loss Analysis"),
+    "Business Partnering": ("Business Partnering", "Business Parterning"),
 }
 
 
@@ -367,22 +374,22 @@ def _find_skills(text: str, extra_skills: tuple[str, ...] | list[str] = ()) -> l
     found: list[str] = []
     combined_c_cpp = bool(re.search(r"(?<![A-Za-z0-9+#])C\s*/\s*C\+\+(?![A-Za-z0-9+#])", text, re.I))
     technical_skills = _technical_skill_excerpt(text)
+
+    def matches_skill(source: str, candidate: str) -> bool:
+        pattern = re.escape(candidate).replace(r"\ ", r"\s+")
+        return bool(re.search(rf"(?<![A-Za-z0-9+#]){pattern}(?![A-Za-z0-9+#])", source, re.I))
+
     for skill in SKILLS:
         if combined_c_cpp and skill in {"C", "C++"}:
             continue
         candidates = _SKILL_ALIASES.get(skill, (skill,))
         search_text = technical_skills if skill in {"C", "R"} else text
-        if any(
-            re.search(rf"(?<![A-Za-z0-9+#]){re.escape(candidate)}(?![A-Za-z0-9+#])", search_text, re.I)
-            for candidate in candidates
-        ):
+        if any(matches_skill(search_text, candidate) for candidate in candidates):
             if skill not in found:
                 found.append(skill)
     for skill in extra_skills:
         canonical = " ".join(str(skill or "").split()).strip()
-        if canonical and re.search(
-            rf"(?<![A-Za-z0-9+#]){re.escape(canonical)}(?![A-Za-z0-9+#])", text, re.I
-        ) and canonical.casefold() not in {value.casefold() for value in found}:
+        if canonical and matches_skill(text, canonical) and canonical.casefold() not in {value.casefold() for value in found}:
             found.append(canonical)
     return found
 
@@ -460,7 +467,7 @@ _RESUME_ROLE_RULES = (
     ("Business & Finance", r"finance|accounting|business analyst|financial|risk analyst"),
     ("HR & Recruiting", r"recruit|talent acquisition|human resources|\bhr\b"),
     ("Operations", r"operations|program manager|project manager|supply chain"),
-    ("Support", r"support|help desk|service desk|technical assistance"),
+    ("Support", r"\b(?:technical|customer|client|it) support\b|\b(?:support (?:engineer|specialist|analyst|representative|agent|associate)|help desk|service desk)\b|technical assistance"),
     ("Research", r"research|scientist"),
     ("Engineering", r"engineer|developer|programmer|software|web"),
 )
@@ -477,10 +484,10 @@ def _classify_resume_role(value: str) -> str:
 def _classify_resume_roles(value: str, taxonomy_roles: tuple[str, ...] | list[str] = ()) -> list[str]:
     """Return only role category labels supported by the shared catalog."""
     text = re.sub(r"[^a-z0-9+#./ -]+", " ", str(value or "").casefold())
-    builtins = {category for category, _pattern in _RESUME_ROLE_RULES}
+    builtins = {category.casefold(): category for category, _pattern in _RESUME_ROLE_RULES}
     available = {str(role).strip().casefold(): str(role).strip() for role in taxonomy_roles if str(role).strip()}
     if not available:
-        available = {category.casefold(): category for category in builtins}
+        available = builtins.copy()
     found: list[str] = []
     for category, pattern in _RESUME_ROLE_RULES:
         canonical = available.get(category.casefold())
@@ -539,10 +546,21 @@ def _experience_years(text: str) -> float | None:
 
 
 def _contact_details(text: str) -> tuple[str, str]:
-    """Suggest contact details only from the resume header, never from job history."""
-    header = [line.strip() for line in text.splitlines()[:15] if line.strip()]
+    """Suggest contact details from the header or its nearby contact block."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    header = lines[:15]
+    contact_anchors = [
+        index for index, line in enumerate(lines)
+        if re.search(r"[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|linkedin\.com/", line, re.I)
+    ]
+    contact_line_indexes = {
+        index
+        for anchor in contact_anchors
+        for index in range(max(0, anchor - 4), min(len(lines), anchor + 5))
+    }
+    phone_lines = list(dict.fromkeys(header + [lines[index] for index in sorted(contact_line_indexes)]))
     phone = ""
-    for line in header:
+    for line in phone_lines:
         for match in phonenumbers.PhoneNumberMatcher(line, None):
             number = match.number
             if phonenumbers.is_possible_number(number) and phonenumbers.is_valid_number(number):
@@ -556,7 +574,7 @@ def _contact_details(text: str) -> tuple[str, str]:
         r"(?<![\w])(?:\+\d{1,3}[\s().-]*)?(?:\(?\d{2,4}\)?[\s().-]*)?\d{3,4}[\s().-]*\d{4}(?![\w])"
     )
     if not phone:
-        for line in header:
+        for line in phone_lines:
             for match in phone_pattern.finditer(line):
                 value = match.group().strip(" .-()")
                 if 10 <= len(re.sub(r"\D", "", value)) <= 15:
@@ -568,17 +586,39 @@ def _contact_details(text: str) -> tuple[str, str]:
     name = ""
     excluded = re.compile(
         r"\b(resume|curriculum|vitae|profile|contact|experience|education|skills|"
-        r"engineer|developer|analyst|manager|scientist|designer|student|university)\b", re.I
+        r"engineer|developer|analyst|manager|scientist|designer|student|university|"
+        r"professional|financial|accountant|finance|support|executive|associate|"
+        r"specialist|director|officer|consultant|expert|results|driven|proven)\b", re.I
     )
-    for line in header[:6]:
-        candidate = re.split(r"\s*[|•·]\s*", line, maxsplit=1)[0].strip()
+    def name_candidate(candidate: str) -> str:
+        candidate = re.split(r"\s*[|•·]\s*", candidate, maxsplit=1)[0].strip(" ,:-")
         words = candidate.split()
-        if (2 <= len(words) <= 4 and len(candidate) <= 80
-            and not excluded.search(candidate)
-            and all(re.fullmatch(r"[^\W\d_]+(?:['’-][^\W\d_]+)*", word, re.U) for word in words)
+        if (candidate.casefold().startswith(("a ", "an ", "the "))
+            or not 2 <= len(words) <= 4 or len(candidate) > 80
+            or excluded.search(candidate)
+            or not all(re.fullmatch(r"[^\W\d_]+(?:['’-][^\W\d_]+)*", word, re.U) for word in words)
             ):
-            name = _readable_name(candidate)
-            break
+            return ""
+        return _readable_name(candidate)
+
+    # Two-column PDF extraction can emit the sidebar after the main column.
+    # Prefer short name-like text immediately before the email/LinkedIn block,
+    # including names split across adjacent lines.
+    candidates: list[tuple[int, str]] = []
+    for anchor in contact_anchors:
+        start = max(0, anchor - 8)
+        for first in range(start, anchor):
+            for end in range(first + 1, min(anchor, first + 4) + 1):
+                candidate = name_candidate(" ".join(lines[first:end]))
+                if candidate:
+                    candidates.append((anchor - end, candidate))
+    if candidates:
+        name = min(candidates, key=lambda item: item[0])[1]
+    else:
+        for line in header[:6]:
+            name = name_candidate(line)
+            if name:
+                break
     return name, phone
 
 

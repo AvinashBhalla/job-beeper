@@ -10,7 +10,8 @@ from docx import Document
 
 from v2.resume_parser import (
     MAX_DOCX_ENTRIES, MAX_DOCX_UNCOMPRESSED_BYTES, MAX_EXTRACTED_CHARS,
-    MAX_PDF_PAGES, MAX_RESUME_BYTES, ResumeParseError, _extract_positions, parse_resume,
+    MAX_PDF_PAGES, MAX_RESUME_BYTES, ResumeParseError, _classify_resume_roles,
+    _extract_positions, parse_resume,
 )
 from datetime import date
 
@@ -158,6 +159,37 @@ Software Engineer 2010 - 2012
             make_docx("AVINASH BHALLA\nGurugram, Haryana | +91 79882 64729 | avinash@example.com"),
         )
         self.assertEqual(result["suggestions"]["phone"], "+91 79882 64729")
+
+    def test_two_column_contact_block_does_not_use_profile_summary_as_name(self):
+        content = make_docx("\n".join((
+            "PROFILE",
+            "A Results-Driven Financial Professional",
+            *[f"Experience detail {index}" for index in range(20)],
+            "Himanshu",
+            "Nassa",
+            "COST ACCOUNTANT",
+            "candidate@example.com",
+            "www.linkedin.com/in/candidate",
+            "+91 79882 64729",
+        )))
+        suggestions = parse_resume("candidate.docx", content)["suggestions"]
+        self.assertEqual(suggestions["name"], "Himanshu Nassa")
+        self.assertEqual(suggestions["phone"], "+91 79882 64729")
+
+    def test_extracts_explicit_finance_skills_and_wrapped_aliases(self):
+        content = make_docx(
+            "Skills\nBusiness Parterning\nCommercial Finance\nPlanning & Budgeting\n"
+            "P&L Analysis\nSAP/ ORACLE\nStrong hands-on MS Excel & Google\nSheets"
+        )
+        skills = parse_resume("candidate.docx", content)["suggestions"]["skills"]
+        self.assertEqual(skills, [
+            "Business Partnering", "Commercial Finance", "Planning & Budgeting",
+            "P&L Analysis", "SAP", "Oracle Database", "Microsoft Excel", "Google Sheets",
+        ])
+
+    def test_project_support_title_is_not_a_support_role_but_customer_support_is(self):
+        self.assertNotIn("Support", _classify_resume_roles("Project Support Professional"))
+        self.assertIn("Support", _classify_resume_roles("Customer Support Engineer"))
 
     def test_custom_role_suggestions_must_match_an_existing_taxonomy_label(self):
         content = make_docx("Experience\nClimate Tech Analyst 2021 - 2023\nProjects")
