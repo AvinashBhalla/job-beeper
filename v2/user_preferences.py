@@ -303,6 +303,11 @@ def init_preferences_schema(db_path: Path) -> None:
                 ON user_job_evaluations(user_id, match, evaluated_at DESC);
             CREATE INDEX IF NOT EXISTS idx_user_job_evaluations_fingerprint
                 ON user_job_evaluations(user_id, preference_fingerprint);
+            CREATE TABLE IF NOT EXISTS user_job_evaluation_initializations (
+                user_id INTEGER PRIMARY KEY REFERENCES user_preferences(user_id) ON DELETE CASCADE,
+                preference_fingerprint TEXT NOT NULL,
+                initialized_at TEXT NOT NULL
+            );
             """
         )
 

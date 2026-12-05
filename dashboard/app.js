@@ -4178,6 +4178,7 @@
 
   function scheduleJobsFeed(options) {
     clearTimeout(jobsFeedFilterTimer);
+    setFeedRefreshing(true);
     jobsFeedFilterTimer = window.setTimeout(() => {
       jobsFeedFilterTimer = null;
       void loadJobsFeed(options);
@@ -4233,8 +4234,6 @@
     cancelJobsFeed();
     const request = requestJobsPage(path);
     jobsFeedRequest = request;
-    const refreshBtn = $('refreshFeedBtn');
-    refreshBtn?.classList.add('is-loading');
     if (!state.pagination) renderFeedLoading();
     else setFeedRefreshing(true);
     renderActiveFiltersBar();
@@ -4281,20 +4280,18 @@
     } finally {
       if (jobsFeedRequest === request) {
         jobsFeedRequest = null;
-        refreshBtn?.classList.remove('is-loading');
         setFeedRefreshing(false);
       }
     }
   }
 
   function setFeedRefreshing(isRefreshing) {
+    $('refreshFeedBtn')?.classList.toggle('is-loading', isRefreshing);
     const container = $('jobsListContainer');
     if (container) {
       container.classList.toggle('is-loading-results', isRefreshing);
       container.setAttribute('aria-busy', String(isRefreshing));
     }
-    const status = $('feedLoadingState');
-    if (status) status.hidden = !isRefreshing;
     $('feedPagination')?.setAttribute('aria-busy', String(isRefreshing));
   }
 
@@ -5054,6 +5051,7 @@
         cancelJobsFeed();
         state.filters[filter] = val.trim();
         state.feedPage = 1;
+        setFeedRefreshing(true);
         jobsSearchTimer = setTimeout(loadJobsFeed, 250);
       });
     }

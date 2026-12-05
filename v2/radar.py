@@ -37,6 +37,7 @@ from posthog.integrations.asgi import PosthogASGIMiddleware
 from pydantic import BaseModel, Field
 
 from v2.job_requirements import (
+    _place_index,
     canonical_location_display,
     classify_location,
     clean_skills,
@@ -2876,6 +2877,17 @@ def refresh_user_job_evaluations(
             changed += refresh_user_job_evaluations(
                 user_id, preferences, pending_job_ids[start:start + 250]
             )
+        with db_lock, connect_sqlite(DB_PATH) as conn:
+            conn.execute(
+                """INSERT INTO user_job_evaluation_initializations
+                       (user_id, preference_fingerprint, initialized_at)
+                   VALUES (?, ?, ?)
+                   ON CONFLICT(user_id) DO UPDATE SET
+                       preference_fingerprint=excluded.preference_fingerprint,
+                       initialized_at=excluded.initialized_at""",
+                (int(user_id), fingerprint, iso(now())),
+            )
+            conn.commit()
         return changed
 
     changed = 0
@@ -2915,26 +2927,13 @@ def ensure_user_job_evaluations_initialized(
         preferences, MATCHER_RULES_VERSION
     )
     with connect_sqlite(DB_PATH) as conn:
-        tables = {
-            row[0] for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
-            )
-        }
-        if not {"jobs", "user_job_evaluations"}.issubset(tables):
-            return 0
-        needs_refresh = conn.execute(
-            """SELECT EXISTS(
-                   SELECT 1 FROM jobs j
-                   LEFT JOIN user_job_evaluations e
-                     ON e.job_id=j.id AND e.user_id=?
-                   WHERE (j.source_owner_user_id IS NULL OR j.source_owner_user_id=?)
-                     AND (e.job_id IS NULL OR e.preference_fingerprint != ?)
-               )""",
-            (int(user_id), int(user_id), fingerprint),
-        ).fetchone()[0]
-    if needs_refresh:
-        return refresh_user_job_evaluations(user_id, preferences)
-    return 0
+        initialized = conn.execute(
+            "SELECT preference_fingerprint FROM user_job_evaluation_initializations WHERE user_id=?",
+            (int(user_id),),
+        ).fetchone()
+    if initialized and initialized[0] == fingerprint:
+        return 0
+    return refresh_user_job_evaluations(user_id, preferences)
 
 
 _USER_EVALUATION_INIT_LOCK = threading.Lock()
@@ -3007,17 +3006,11 @@ def schedule_user_job_evaluation_initialization(
         preferences, MATCHER_RULES_VERSION
     )
     with connect_sqlite(DB_PATH) as conn:
-        needs_refresh = conn.execute(
-            """SELECT EXISTS(
-                   SELECT 1 FROM jobs j
-                   LEFT JOIN user_job_evaluations e
-                     ON e.job_id=j.id AND e.user_id=?
-                   WHERE (j.source_owner_user_id IS NULL OR j.source_owner_user_id=?)
-                     AND (e.job_id IS NULL OR e.preference_fingerprint != ?)
-               )""",
-            (int(user_id), int(user_id), fingerprint),
+        initialized = conn.execute(
+            "SELECT preference_fingerprint FROM user_job_evaluation_initializations WHERE user_id=?",
+            (int(user_id),),
         ).fetchone()
-    if not needs_refresh or not needs_refresh[0]:
+    if initialized and initialized[0] == fingerprint:
         return
     if background_tasks is None:
         # Keep direct calls used by scripts and unit tests behavior-compatible.
@@ -10475,6 +10468,9 @@ def ingest_hiring_post_leads(posts: list[dict[str, Any]]) -> dict[int, int]:
 async def startup() -> None:
     configure_posthog_log_exporter()
     init_db()
+    # Load the static GeoNames index before serving feed requests; its first lazy
+    # build otherwise adds several seconds to the first response in each process.
+    _place_index()
     app.state.job_search_index_task = asyncio.create_task(_build_job_search_fts_index_background())
     profile_taxonomy.init_schema(DB_PATH, _JOB_ROLE_CATEGORIES, resume_parser.SKILLS)
     restore_linkedin_rate_limit_state()
@@ -15190,24 +15186,6 @@ def _validated_feed_role_categories(value: str, categories: list[str]) -> list[s
     return selected
 
 
-def _add_feed_role_category_filter(conditions: list[str], params: dict, selected: list[str]) -> None:
-    if selected:
-        expanded = list(selected)
-        for category in selected:
-            expanded.extend(sorted(_LEGACY_ROLE_CATEGORY_CHILDREN.get(category.casefold(), ()), key=str.casefold))
-            expanded.extend(
-                legacy for legacy, children in _LEGACY_ROLE_CATEGORY_CHILDREN.items()
-                if category.casefold() in {child.casefold() for child in children}
-            )
-        expanded = list(dict.fromkeys(expanded))
-        placeholders = []
-        for index, category in enumerate(expanded):
-            key = f"role_category_{index}"
-            params[key] = category
-            placeholders.append(f":{key}")
-        conditions.append(f"feed_role_category(j.title) IN ({', '.join(placeholders)})")
-
-
 def _role_category_matches(category: str, selected: list[str]) -> bool:
     normalized = str(category or "").casefold()
     selected_labels = {str(value).casefold() for value in selected}
@@ -15482,7 +15460,6 @@ def jobs(
     if source_filter:
         params["source"] = source_filter
         conditions.append("LOWER(j.source)=:source")
-    _add_feed_role_category_filter(conditions, params, selected_role_categories)
     if experience_band:
         conditions.append(_experience_band_condition(experience_band))
     if min_score:
@@ -15539,13 +15516,31 @@ def jobs(
             )
         if work_modes:
             conn.create_function("feed_work_mode", 3, _feed_work_mode, deterministic=True)
-        conn.create_function(
-            "feed_role_category", 1,
-            lambda title: _feed_role_category(title, role_categories),
-            deterministic=True,
-        )
         # Keep the count, page IDs and details on the same snapshot while ingestion writes.
         conn.execute("BEGIN")
+        if selected_role_categories:
+            # Classify titles in Python once per candidate rather than crossing
+            # SQLite's Python-UDF boundary for every scanned row.
+            candidates = conn.execute(
+                "SELECT j.id, j.title" + count_from + where_sql, params,
+            ).fetchall()
+            matched_ids = [
+                int(candidate["id"])
+                for candidate in candidates
+                if _role_category_matches(
+                    _feed_role_category(candidate["title"], role_categories),
+                    selected_role_categories,
+                )
+            ]
+            conn.execute(
+                "CREATE TEMP TABLE feed_role_matches (job_id INTEGER PRIMARY KEY)"
+            )
+            conn.executemany(
+                "INSERT INTO feed_role_matches(job_id) VALUES (?)",
+                ((job_id,) for job_id in matched_ids),
+            )
+            conditions.append("j.id IN (SELECT job_id FROM feed_role_matches)")
+            where_sql = " WHERE " + " AND ".join(conditions)
         page_query = (
             """
             SELECT

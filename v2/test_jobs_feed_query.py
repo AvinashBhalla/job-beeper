@@ -267,6 +267,36 @@ class JobsFeedQueryTests(TestCase):
         self.assertEqual([job["id"] for job in second["jobs"]], [1])
         self.assertTrue(second["jobs"][0]["likely_match"])
 
+    def test_evaluation_initialization_marker_skips_inventory_scan_and_invalidates_on_preferences_change(self):
+        preferences = user_preferences.save_user_preferences(
+            radar.DB_PATH, self.member["id"],
+            {"target_roles": ["Python Developer"], "locations": ["India"], "work_modes": ["Hybrid"]},
+        )
+        radar.ensure_user_job_evaluations_initialized(self.member["id"], preferences)
+
+        with patch.object(radar, "refresh_user_job_evaluations") as refresh:
+            self.assertEqual(
+                radar.ensure_user_job_evaluations_initialized(
+                    self.member["id"], preferences
+                ),
+                0,
+            )
+            refresh.assert_not_called()
+            radar.schedule_user_job_evaluation_initialization(None, self.member["id"], preferences)
+            refresh.assert_not_called()
+
+        updated = user_preferences.save_user_preferences(
+            radar.DB_PATH, self.member["id"],
+            {"target_roles": ["Backend Engineer"], "locations": ["India"], "work_modes": ["Hybrid"]},
+        )
+        tasks = radar.BackgroundTasks()
+        try:
+            radar.schedule_user_job_evaluation_initialization(tasks, self.member["id"], updated)
+            self.assertEqual(len(tasks.tasks), 1)
+        finally:
+            with radar._USER_EVALUATION_INIT_LOCK:
+                radar._USER_EVALUATION_INIT_PENDING.discard(int(self.member["id"]))
+
     def test_members_can_browse_all_jobs_and_filter_role_and_experience_server_side(self):
         preferences = user_preferences.save_user_preferences(
             radar.DB_PATH, self.member["id"],
