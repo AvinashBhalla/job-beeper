@@ -2878,16 +2878,21 @@ def refresh_user_job_evaluations(
                 user_id, preferences, pending_job_ids[start:start + 250]
             )
         with db_lock, connect_sqlite(DB_PATH) as conn:
-            conn.execute(
-                """INSERT INTO user_job_evaluation_initializations
-                       (user_id, preference_fingerprint, initialized_at)
-                   VALUES (?, ?, ?)
-                   ON CONFLICT(user_id) DO UPDATE SET
-                       preference_fingerprint=excluded.preference_fingerprint,
-                       initialized_at=excluded.initialized_at""",
-                (int(user_id), fingerprint, iso(now())),
-            )
-            conn.commit()
+            marker_table_exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                ("user_job_evaluation_initializations",),
+            ).fetchone()
+            if marker_table_exists:
+                conn.execute(
+                    """INSERT INTO user_job_evaluation_initializations
+                           (user_id, preference_fingerprint, initialized_at)
+                       VALUES (?, ?, ?)
+                       ON CONFLICT(user_id) DO UPDATE SET
+                           preference_fingerprint=excluded.preference_fingerprint,
+                           initialized_at=excluded.initialized_at""",
+                    (int(user_id), fingerprint, iso(now())),
+                )
+                conn.commit()
         return changed
 
     changed = 0
@@ -2917,6 +2922,21 @@ def refresh_user_job_evaluations(
     return changed
 
 
+def _user_job_evaluation_initialization_fingerprint(user_id: int) -> str | None:
+    with connect_sqlite(DB_PATH) as conn:
+        marker_table_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            ("user_job_evaluation_initializations",),
+        ).fetchone()
+        if not marker_table_exists:
+            return None
+        initialized = conn.execute(
+            "SELECT preference_fingerprint FROM user_job_evaluation_initializations WHERE user_id=?",
+            (int(user_id),),
+        ).fetchone()
+    return str(initialized[0]) if initialized else None
+
+
 def ensure_user_job_evaluations_initialized(
     user_id: int, preferences: dict[str, Any]
 ) -> int:
@@ -2926,12 +2946,7 @@ def ensure_user_job_evaluations_initialized(
     fingerprint = user_preferences.preferences_fingerprint(
         preferences, MATCHER_RULES_VERSION
     )
-    with connect_sqlite(DB_PATH) as conn:
-        initialized = conn.execute(
-            "SELECT preference_fingerprint FROM user_job_evaluation_initializations WHERE user_id=?",
-            (int(user_id),),
-        ).fetchone()
-    if initialized and initialized[0] == fingerprint:
+    if _user_job_evaluation_initialization_fingerprint(user_id) == fingerprint:
         return 0
     return refresh_user_job_evaluations(user_id, preferences)
 
@@ -3005,12 +3020,7 @@ def schedule_user_job_evaluation_initialization(
     fingerprint = user_preferences.preferences_fingerprint(
         preferences, MATCHER_RULES_VERSION
     )
-    with connect_sqlite(DB_PATH) as conn:
-        initialized = conn.execute(
-            "SELECT preference_fingerprint FROM user_job_evaluation_initializations WHERE user_id=?",
-            (int(user_id),),
-        ).fetchone()
-    if initialized and initialized[0] == fingerprint:
+    if _user_job_evaluation_initialization_fingerprint(user_id) == fingerprint:
         return
     if background_tasks is None:
         # Keep direct calls used by scripts and unit tests behavior-compatible.
