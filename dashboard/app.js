@@ -1534,11 +1534,26 @@
       timer = setTimeout(async () => {
         const params = new URLSearchParams({ kind, q: query.slice(0, 120), limit: '12' });
         try {
-          const response = await authClient.request(`/profile-taxonomy/options?${params}`, { cache: 'no-store' });
-          if (!response.ok) throw new Error('suggestions unavailable');
-          const data = await response.json();
-          if (requestId !== sequence) return;
-          items = Array.isArray(data.items) ? data.items.filter(item => !(kind === 'role' && String(item.label || '').trim().toLocaleLowerCase() === 'other')) : [];
+          if (kind === 'location' && window.JobBeeperLocationCatalog) {
+            try {
+              await window.JobBeeperLocationCatalog.load(authClient);
+              if (requestId !== sequence) return;
+              items = window.JobBeeperLocationCatalog.search(query, 12);
+            } catch {
+              const response = await authClient.request(`/profile-taxonomy/options?${params}`, { cache: 'no-store' });
+              if (!response.ok) throw new Error('suggestions unavailable');
+              const data = await response.json();
+              if (requestId !== sequence) return;
+              items = Array.isArray(data.items) ? data.items : [];
+            }
+          } else {
+            const response = await authClient.request(`/profile-taxonomy/options?${params}`, { cache: 'no-store' });
+            if (!response.ok) throw new Error('suggestions unavailable');
+            const data = await response.json();
+            if (requestId !== sequence) return;
+            items = Array.isArray(data.items) ? data.items : [];
+          }
+          items = items.filter(item => !(kind === 'role' && String(item.label || '').trim().toLocaleLowerCase() === 'other'));
           active = -1;
           loading = false;
           render();
@@ -5044,6 +5059,7 @@
 
   function invalidateLocationFilterCache() {
     void deleteLocationFilterCache();
+    window.JobBeeperLocationCatalog?.invalidate({ clearPersisted: false });
     try { window.localStorage.setItem(LOCATION_FILTER_CACHE_INVALIDATION_KEY, String(Date.now())); } catch { /* Storage can be disabled. */ }
     locationOptionsRequestController?.abort();
     locationOptionsRequestId += 1;
@@ -5074,6 +5090,7 @@
           dropdowns.location.setLocationCatalog(cached.locations, cached.countries);
           dropdowns.location.setValues(state.filters.locations, state.filters.workModes);
           locationOptionsLoadedAt = Number(cached.savedAt) || Date.now();
+          window.JobBeeperLocationCatalog?.seed(cached.locations, locationOptionsLoadedAt);
         }
       }
       const cacheIsFresh = locationOptionsLoadedAt > 0
@@ -5097,6 +5114,7 @@
         locationOptionsLoadedAt = savedAt;
         dropdowns.location.setLocationCatalog(locations, countries);
         dropdowns.location.setValues(state.filters.locations, state.filters.workModes);
+        window.JobBeeperLocationCatalog?.seed(locations, savedAt);
         await writeLocationFilterCache({ scope: locationFilterCacheKey(), locations, countries, savedAt });
       } finally {
         window.clearTimeout(timeout);

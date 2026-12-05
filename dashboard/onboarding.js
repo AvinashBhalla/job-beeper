@@ -332,10 +332,12 @@
             <h2 id="jb-review-heading" tabindex="-1">Review your profile</h2>
             <p class="jb-onboarding__subheading">These details will be used to score jobs and set up your preferences.</p>
             <div class="jb-onboarding__review" data-role="review"></div>
-            <h3>Career evidence for future resume tailoring</h3>
-            <p class="jb-onboarding__subheading">Select the source-backed details to keep. Resume files are discarded; only selected text snippets and their source labels are saved. No hosted AI service receives your resume.</p>
-            <div class="career-evidence-list" data-role="career-evidence-review"></div>
-            <label class="jb-onboarding__confirm"><input type="checkbox" name="career_evidence_consent"><span>Save the selected career evidence to my private profile. I can delete it later from Resume.</span></label>
+            <div data-role="career-evidence-section" hidden>
+              <h3>Career evidence for future resume tailoring</h3>
+              <p class="jb-onboarding__subheading">Select the source-backed details to keep. Resume files are discarded; only selected text snippets and their source labels are saved. No hosted AI service receives your resume.</p>
+              <div class="career-evidence-list" data-role="career-evidence-review"></div>
+              <label class="jb-onboarding__confirm"><input type="checkbox" name="career_evidence_consent"><span>Save the selected career evidence to my private profile. I can delete it later from Resume.</span></label>
+            </div>
             <label class="jb-onboarding__confirm"><input type="checkbox" name="resume_reviewed" required><span>I reviewed the extracted details and corrected anything that was inaccurate.</span></label>
             <small class="jb-onboarding__field-error" data-field-error="resume_reviewed" role="alert" hidden></small>
           </section>
@@ -852,13 +854,27 @@
       const params = new URLSearchParams({ kind: fieldInfo.kind, q: picker.query, limit: key === 'skills' ? '30' : '24' });
       if (picker.parent?.id != null) params.set('parent_id', String(picker.parent.id));
       try {
-        const response = await client.request(`/profile-taxonomy/options?${params.toString()}`, controller ? { signal: controller.signal } : {});
-        let body = null;
-        try { body = await response.json(); } catch (_) { throw new Error('Invalid options response'); }
-        if (response.ok === false) throw new Error(apiErrorMessage(body, response));
+        if (fieldInfo.kind === 'location' && window.JobBeeperLocationCatalog) {
+          try {
+            await window.JobBeeperLocationCatalog.load(client);
+            if (requestId !== picker.requestId) return;
+            picker.items = window.JobBeeperLocationCatalog.search(picker.query, 24, picker.parent?.id);
+          } catch {
+            const response = await client.request(`/profile-taxonomy/options?${params.toString()}`, controller ? { signal: controller.signal } : {});
+            let body = null;
+            try { body = await response.json(); } catch (_) { throw new Error('Invalid options response'); }
+            if (response.ok === false) throw new Error(apiErrorMessage(body, response));
+            picker.items = Array.isArray(body?.items) ? body.items.slice(0, 30) : [];
+          }
+        } else {
+          const response = await client.request(`/profile-taxonomy/options?${params.toString()}`, controller ? { signal: controller.signal } : {});
+          let body = null;
+          try { body = await response.json(); } catch (_) { throw new Error('Invalid options response'); }
+          if (response.ok === false) throw new Error(apiErrorMessage(body, response));
+          picker.items = Array.isArray(body?.items) ? body.items.slice(0, 30) : [];
+        }
         if (requestId !== picker.requestId) return;
-        picker.items = Array.isArray(body?.items) ? body.items.slice(0, 30) : [];
-        picker.error = Array.isArray(body?.items) ? '' : 'Invalid options response';
+        picker.error = '';
       } catch (error) {
         if (requestId !== picker.requestId || error?.name === 'AbortError') return;
         picker.items = [];
@@ -927,6 +943,7 @@
 
     function goTo(step, { focusHeading = true } = {}) {
       state.step = step;
+      if (step === 1) void window.JobBeeperLocationCatalog?.load(client).catch(() => {});
       root.querySelectorAll('[data-panel]').forEach((panel) => { panel.hidden = Number(panel.dataset.panel) !== step; });
       root.querySelectorAll('[data-step-label]').forEach((item) => {
         const index = Number(item.dataset.stepLabel);
