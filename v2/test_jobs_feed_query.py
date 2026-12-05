@@ -101,6 +101,7 @@ class JobsFeedQueryTests(TestCase):
         self.assertEqual([job["id"] for job in remaining["jobs"]], [4])
 
     def test_admin_search_and_score_filter_include_global_evaluation(self):
+        radar.build_job_search_fts_index()
         result = radar.jobs(
             user=self.admin, all_time=True, sort="match", search="Global evidence",
             min_score=55, alertable_only=True, per_page=1,
@@ -117,6 +118,41 @@ class JobsFeedQueryTests(TestCase):
         self.assertEqual(detail["match_score"], 90)
         self.assertIn("Global evidence", detail["match_reasons"])
         self.assertTrue(detail["alertable"])
+
+    def test_search_fts_indexes_user_reasons_without_cross_user_matches(self):
+        with radar.connect_sqlite(radar.DB_PATH) as conn:
+            conn.execute("""
+                INSERT INTO user_job_evaluations (
+                    user_id,job_id,preference_fingerprint,evaluated_at,match,score,
+                    reasons_json,alertable,alertability_reasons_json
+                ) VALUES (?,?,?,?,?,?,?,?,?)
+            """, (
+                self.member["id"], 1, "test-fingerprint", radar.iso(radar.now()),
+                0, 0, '["UniqueMemberReasonNeedle"]', 0, "[]",
+            ))
+        radar.build_job_search_fts_index()
+        other_user = auth.create_user(
+            radar.DB_PATH, "other@example.com", "other-user-password-long",
+        )
+
+        own_matches = radar.jobs(
+            user=self.member, all_time=True, search="UniqueMemberReasonNeedle",
+        )
+        other_user_matches = radar.jobs(
+            user=other_user, all_time=True, search="UniqueMemberReasonNeedle",
+        )
+        self.assertIn(1, {job["id"] for job in own_matches["jobs"]})
+        self.assertNotIn(1, {job["id"] for job in other_user_matches["jobs"]})
+
+        with radar.connect_sqlite(radar.DB_PATH) as conn:
+            conn.execute(
+                "UPDATE user_job_evaluations SET reasons_json=? WHERE user_id=? AND job_id=1",
+                ('["UpdatedMemberReasonNeedle"]', self.member["id"]),
+            )
+        updated_matches = radar.jobs(
+            user=self.member, all_time=True, search="UpdatedMemberReasonNeedle",
+        )
+        self.assertIn(1, {job["id"] for job in updated_matches["jobs"]})
 
     def test_job_detail_remains_available_while_initial_evaluations_are_queued(self):
         user_preferences.save_user_preferences(

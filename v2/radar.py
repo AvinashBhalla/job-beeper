@@ -99,6 +99,8 @@ warnings.filterwarnings("ignore", category=MarkupResemblesLocatorWarning)
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 log = logging.getLogger("job-radar")
 _JOB_SEARCH_FTS_READY_DB_PATH: str | None = None
+_JOB_EVALUATION_REASONS_FTS_READY_DB_PATH: str | None = None
+_JOB_EVALUATION_SEARCH_ROWID_BASE = 1_000_000_000_000
 
 
 class _RedactAccessQueryFilter(logging.Filter):
@@ -1535,28 +1537,113 @@ def _ensure_job_search_fts_schema(conn: sqlite3.Connection) -> bool:
 
 def build_job_search_fts_index() -> bool:
     """Build the trigram index once; triggers maintain it after this point."""
-    global _JOB_SEARCH_FTS_READY_DB_PATH
+    global _JOB_SEARCH_FTS_READY_DB_PATH, _JOB_EVALUATION_REASONS_FTS_READY_DB_PATH
     path = str(DB_PATH.resolve())
+    jobs_index_built = False
     with DB_LOCK, connect_sqlite(DB_PATH) as conn:
-        if _ensure_job_search_fts_schema(conn):
-            _JOB_SEARCH_FTS_READY_DB_PATH = path
-            return False
-        conn.execute("INSERT INTO jobs_search_fts(jobs_search_fts) VALUES('delete-all')")
-        conn.execute("""
-            INSERT INTO jobs_search_fts(rowid,search_text)
-            SELECT id,COALESCE(company,'') || ' ' || COALESCE(title,'') || ' ' ||
-                   COALESCE(location,'') || ' ' || COALESCE(source,'') || ' ' ||
-                   COALESCE(source_job_id,'') || ' ' || COALESCE(description,'') || ' ' ||
-                   COALESCE(source_details_json,'{}')
-            FROM jobs
-        """)
-        conn.execute(
-            "INSERT INTO jobs_search_fts_state(id,indexed_at) VALUES(1,?)",
-            (iso(now()),),
-        )
+        if not _ensure_job_search_fts_schema(conn):
+            conn.execute("INSERT INTO jobs_search_fts(jobs_search_fts) VALUES('delete-all')")
+            conn.execute("""
+                INSERT INTO jobs_search_fts(rowid,search_text)
+                SELECT id,COALESCE(company,'') || ' ' || COALESCE(title,'') || ' ' ||
+                       COALESCE(location,'') || ' ' || COALESCE(source,'') || ' ' ||
+                       COALESCE(source_job_id,'') || ' ' || COALESCE(description,'') || ' ' ||
+                       COALESCE(source_details_json,'{}')
+                FROM jobs
+            """)
+            conn.execute(
+                "INSERT INTO jobs_search_fts_state(id,indexed_at) VALUES(1,?)",
+                (iso(now()),),
+            )
+            jobs_index_built = True
+        _ensure_job_evaluation_reasons_fts_schema(conn)
+        if not _job_evaluation_reasons_fts_is_ready(conn):
+            _build_job_evaluation_reasons_fts_index(conn)
         conn.commit()
     _JOB_SEARCH_FTS_READY_DB_PATH = path
-    return True
+    _JOB_EVALUATION_REASONS_FTS_READY_DB_PATH = path
+    return jobs_index_built
+
+
+def _ensure_job_evaluation_reasons_fts_schema(conn: sqlite3.Connection) -> None:
+    conn.execute("""
+        CREATE VIRTUAL TABLE IF NOT EXISTS job_evaluation_reasons_fts
+        USING fts5(search_text,content='',tokenize='trigram')
+    """)
+    conn.execute("""
+        CREATE VIRTUAL TABLE IF NOT EXISTS user_job_evaluation_reasons_fts
+        USING fts5(search_text,content='',tokenize='trigram')
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS job_evaluation_reasons_fts_state (
+            id INTEGER PRIMARY KEY CHECK(id=1), indexed_at TEXT NOT NULL
+        )
+    """)
+    conn.executescript(f"""
+        CREATE TRIGGER IF NOT EXISTS job_evaluation_reasons_fts_insert
+        AFTER INSERT ON job_evaluations BEGIN
+            INSERT INTO job_evaluation_reasons_fts(rowid,search_text)
+            VALUES(new.job_id,COALESCE(new.reasons_json,''));
+        END;
+        CREATE TRIGGER IF NOT EXISTS job_evaluation_reasons_fts_delete
+        AFTER DELETE ON job_evaluations BEGIN
+            INSERT INTO job_evaluation_reasons_fts(job_evaluation_reasons_fts,rowid,search_text)
+            VALUES('delete',old.job_id,COALESCE(old.reasons_json,''));
+        END;
+        CREATE TRIGGER IF NOT EXISTS job_evaluation_reasons_fts_update
+        AFTER UPDATE OF reasons_json ON job_evaluations BEGIN
+            INSERT INTO job_evaluation_reasons_fts(job_evaluation_reasons_fts,rowid,search_text)
+            VALUES('delete',old.job_id,COALESCE(old.reasons_json,''));
+            INSERT INTO job_evaluation_reasons_fts(rowid,search_text)
+            VALUES(new.job_id,COALESCE(new.reasons_json,''));
+        END;
+        CREATE TRIGGER IF NOT EXISTS user_job_evaluation_reasons_fts_insert
+        AFTER INSERT ON user_job_evaluations BEGIN
+            INSERT INTO user_job_evaluation_reasons_fts(rowid,search_text)
+            VALUES(-(new.user_id*{_JOB_EVALUATION_SEARCH_ROWID_BASE}+new.job_id),COALESCE(new.reasons_json,''));
+        END;
+        CREATE TRIGGER IF NOT EXISTS user_job_evaluation_reasons_fts_delete
+        AFTER DELETE ON user_job_evaluations BEGIN
+            INSERT INTO user_job_evaluation_reasons_fts(user_job_evaluation_reasons_fts,rowid,search_text)
+            VALUES('delete',-(old.user_id*{_JOB_EVALUATION_SEARCH_ROWID_BASE}+old.job_id),COALESCE(old.reasons_json,''));
+        END;
+        CREATE TRIGGER IF NOT EXISTS user_job_evaluation_reasons_fts_update
+        AFTER UPDATE OF user_id,job_id,reasons_json ON user_job_evaluations BEGIN
+            INSERT INTO user_job_evaluation_reasons_fts(user_job_evaluation_reasons_fts,rowid,search_text)
+            VALUES('delete',-(old.user_id*{_JOB_EVALUATION_SEARCH_ROWID_BASE}+old.job_id),COALESCE(old.reasons_json,''));
+            INSERT INTO user_job_evaluation_reasons_fts(rowid,search_text)
+            VALUES(-(new.user_id*{_JOB_EVALUATION_SEARCH_ROWID_BASE}+new.job_id),COALESCE(new.reasons_json,''));
+        END;
+    """)
+
+
+def _job_evaluation_reasons_fts_is_ready(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM job_evaluation_reasons_fts_state WHERE id=1"
+    ).fetchone()
+    return bool(row)
+
+
+def _build_job_evaluation_reasons_fts_index(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "INSERT INTO job_evaluation_reasons_fts(job_evaluation_reasons_fts) VALUES('delete-all')"
+    )
+    conn.execute("""
+        INSERT INTO job_evaluation_reasons_fts(rowid,search_text)
+        SELECT job_id,COALESCE(reasons_json,'') FROM job_evaluations
+    """)
+    conn.execute(
+        "INSERT INTO user_job_evaluation_reasons_fts(user_job_evaluation_reasons_fts) VALUES('delete-all')"
+    )
+    conn.execute(f"""
+        INSERT INTO user_job_evaluation_reasons_fts(rowid,search_text)
+        SELECT -(user_id*{_JOB_EVALUATION_SEARCH_ROWID_BASE}+job_id),COALESCE(reasons_json,'')
+        FROM user_job_evaluations
+    """)
+    conn.execute(
+        "INSERT INTO job_evaluation_reasons_fts_state(id,indexed_at) VALUES(1,?)",
+        (iso(now()),),
+    )
 
 
 async def _build_job_search_fts_index_background() -> None:
@@ -15402,6 +15489,14 @@ def jobs(
         cutoff = "" if all_time else iso(now() - dt.timedelta(minutes=minutes))
 
     query = (search or q or "").strip()[:200]
+    use_job_search_fts = (
+        len(query) >= 3
+        and _JOB_SEARCH_FTS_READY_DB_PATH == str(DB_PATH.resolve())
+    )
+    use_evaluation_reasons_fts = (
+        use_job_search_fts
+        and _JOB_EVALUATION_REASONS_FTS_READY_DB_PATH == str(DB_PATH.resolve())
+    )
     source_filter = (source or "").strip().casefold()[:64]
     role_category = str(role_category or "").strip()
     role_categories = _supported_feed_role_categories()
@@ -15470,7 +15565,26 @@ def jobs(
     if query:
         escaped_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         params["search_pattern"] = f"%{escaped_query.lower()}%"
-        if len(query) >= 3 and _JOB_SEARCH_FTS_READY_DB_PATH == str(DB_PATH.resolve()):
+        if use_evaluation_reasons_fts:
+            params["search_fts_query"] = '"' + query.replace('"', '""') + '"'
+            rowid_base = _JOB_EVALUATION_SEARCH_ROWID_BASE
+            params["user_eval_rowid_min"] = -((int(user["id"]) + 1) * rowid_base - 1)
+            params["user_eval_rowid_max"] = -(int(user["id"]) * rowid_base + 1)
+            params["user_eval_rowid_base"] = rowid_base
+            conditions.append("""
+                j.id IN (
+                    SELECT rowid FROM jobs_search_fts WHERE jobs_search_fts MATCH :search_fts_query
+                    UNION
+                    SELECT rowid FROM job_evaluation_reasons_fts
+                    WHERE job_evaluation_reasons_fts MATCH :search_fts_query
+                    UNION
+                    SELECT (-rowid % :user_eval_rowid_base)
+                    FROM user_job_evaluation_reasons_fts
+                    WHERE user_job_evaluation_reasons_fts MATCH :search_fts_query
+                      AND rowid BETWEEN :user_eval_rowid_min AND :user_eval_rowid_max
+                )
+            """)
+        elif use_job_search_fts:
             params["search_fts_query"] = '"' + query.replace('"', '""') + '"'
             conditions.append("""
                 j.id IN (
@@ -15532,7 +15646,12 @@ def jobs(
 
     where_sql = " WHERE " + " AND ".join(conditions)
     count_from = " FROM jobs j"
-    if status != "all" or query or min_score or alertable_only:
+    if (
+        status != "all"
+        or (query and not use_evaluation_reasons_fts)
+        or min_score
+        or alertable_only
+    ):
         count_from += (
             " LEFT JOIN user_job_evaluations e ON e.job_id=j.id AND e.user_id=:user_id"
             " LEFT JOIN job_evaluations ge ON ge.job_id=j.id"
