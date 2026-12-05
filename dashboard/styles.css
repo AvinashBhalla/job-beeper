@@ -952,6 +952,7 @@ a:hover {
   width: min(560px, calc(100vw - 32px));
   max-width: min(560px, calc(100vw - 32px));
   padding: 10px;
+  overflow: hidden;
 }
 
 .location-workmode-columns {
@@ -963,7 +964,7 @@ a:hover {
 
 .location-workmode-column {
   min-width: 0;
-  max-height: 250px;
+  max-height: var(--location-menu-list-height, 250px);
   overflow-y: auto;
 }
 

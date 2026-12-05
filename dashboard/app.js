@@ -716,7 +716,7 @@
       const viewportHeight = Math.max(0, viewportBottom - viewportTop);
       const gutter = Math.min(40, Math.max(16, viewportWidth * 0.03));
       const width = Math.max(0, Math.min(560, viewportWidth - gutter * 2));
-      const height = Math.max(0, Math.min(280, viewportHeight - gutter * 2));
+      const height = Math.max(0, Math.min(320, viewportHeight - gutter * 2));
       const triggerRect = this.triggerEl.getBoundingClientRect();
       this.menuEl.style.position = 'fixed';
       this.menuEl.style.minWidth = '0px';
@@ -724,6 +724,7 @@
       this.menuEl.style.maxWidth = `${width}px`;
       this.menuEl.style.height = `${height}px`;
       this.menuEl.style.maxHeight = `${height}px`;
+      this.menuEl.style.setProperty('--location-menu-list-height', `${Math.min(250, Math.max(0, height - 64))}px`);
       this.menuEl.style.left = '0px';
       this.menuEl.style.right = 'auto';
       this.menuEl.style.top = '0px';
