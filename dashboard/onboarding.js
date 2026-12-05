@@ -929,7 +929,6 @@
         ['Experience', state.data.candidate_experience_years === '' ? 'Not provided' : `${state.data.candidate_experience_years} years`],
         ['Work modes', state.data.work_modes.join(', ') || 'None selected'],
         ...state.data.work_modes.map((mode) => [`${mode} locations`, state.data.work_mode_locations[mode].join(', ') || 'None selected']),
-        ['Certifications', state.data.certifications.join(', ') || 'None detected'],
       ];
       root.querySelector('[data-role="review"]').innerHTML = rows.map(([label, value]) => `<div><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value)}</dd></div>`).join('');
       const evidenceList = root.querySelector('[data-role="career-evidence-review"]');
