@@ -293,6 +293,7 @@ const { createClient, resolveApiBase } = require('./dashboard/auth.js');
         )
         self.assertIn('id="feedPagination"', (ROOT / "dashboard" / "index.html").read_text(encoding="utf-8"))
         html = (ROOT / "dashboard" / "index.html").read_text(encoding="utf-8")
+        self.assertRegex(html, r'app\.js\?v=[^\"]+')
         self.assertIn('id="locationFilterMount"', html)
         self.assertNotIn('id="workModeFilter"', html)
         self.assertIn('Locations', source)
