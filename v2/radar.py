@@ -5,6 +5,7 @@ from collections import OrderedDict, deque
 from contextlib import contextmanager
 import datetime as dt
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
 import hashlib
 import hmac
 import html as html_lib
@@ -10483,6 +10484,10 @@ async def startup() -> None:
     _place_index()
     app.state.job_search_index_task = asyncio.create_task(_build_job_search_fts_index_background())
     profile_taxonomy.init_schema(DB_PATH, _JOB_ROLE_CATEGORIES, resume_parser.SKILLS)
+    try:
+        profile_taxonomy.list_location_catalog(DB_PATH)
+    except Exception:
+        log.warning("Location catalog warmup failed; the first feed request will build it", exc_info=True)
     restore_linkedin_rate_limit_state()
     restore_workday_rate_limit_state()
     restore_source_rate_limit_state("smartrecruiters")
@@ -15225,6 +15230,56 @@ def _role_classification_evidence(source_details: Any, description: str = "") ->
     return " ".join((*structured, str(description or "")))
 
 
+@lru_cache(maxsize=32)
+def _feed_role_category_patterns(
+    category_labels: tuple[str, ...],
+    title_mapping_pairs: tuple[tuple[str, str], ...],
+):
+    enabled_categories = {label.casefold(): label for label in category_labels}
+
+    def enabled(label: str) -> str:
+        return enabled_categories.get(label.casefold(), "")
+
+    def phrase_pattern(phrase: str):
+        normalized = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9+#./ -]+", " ", phrase.casefold())).strip()
+        if not normalized:
+            return None
+        return re.compile(r"(?<![\w])" + re.escape(normalized).replace(r"\ ", r"\s+") + r"(?![\w])")
+
+    mappings = tuple(
+        (enabled(category), pattern)
+        for title, category in title_mapping_pairs
+        if (pattern := phrase_pattern(title)) and enabled(category)
+    )
+    specific = tuple(
+        (label, pattern)
+        for label in sorted(
+            (label for label in category_labels
+             if label.casefold() != "other" and label.casefold() not in _LEGACY_JOB_ROLE_CATEGORIES),
+            key=len,
+            reverse=True,
+        )
+        if (pattern := phrase_pattern(label))
+    )
+    title_rules = tuple(
+        (enabled(category), re.compile(pattern))
+        for category, pattern in _ROLE_TITLE_RULES
+        if enabled(category)
+    )
+    description_rules = tuple(
+        (enabled(category), tuple((weight, re.compile(pattern)) for weight, pattern in signals))
+        for category, signals in _ROLE_DESCRIPTION_EVIDENCE.items()
+        if enabled(category)
+    )
+    vague_title = re.compile(
+        r"\b(engineer|engineering|analyst|manager|specialist|associate|coordinator|consultant|"
+        r"scientist|architect|technician|developer|programmer|officer|executive|administrator|"
+        r"admin|lead|director|professional|representative|agent|assistant|operator|worker|"
+        r"advisor|adviser|clerk|support)\b"
+    )
+    return enabled_categories, mappings, specific, title_rules, description_rules, vague_title
+
+
 def _feed_role_category(
     title: str,
     categories: list[str] | None = None,
@@ -15233,48 +15288,25 @@ def _feed_role_category(
 ) -> str:
     value = re.sub(r"[^a-z0-9+#./ -]+", " ", str(title or "").casefold())
     value = re.sub(r"\s+", " ", value).strip()
-    category_labels = categories or list(_JOB_ROLE_CATEGORIES)
-    enabled_categories = {label.casefold(): label for label in category_labels}
-
-    def enabled(label: str) -> str:
-        return enabled_categories.get(label.casefold(), "")
-
-    for mapping in title_mappings or ():
-        category = enabled(str(mapping.get("category") or ""))
-        phrase = re.sub(r"[^a-z0-9+#./ -]+", " ", str(mapping.get("title") or "").casefold())
-        phrase = re.sub(r"\s+", " ", phrase).strip()
-        if category and phrase:
-            pattern = r"(?<![\w])" + re.escape(phrase).replace(r"\ ", r"\s+") + r"(?![\w])"
-            if re.search(pattern, value):
-                return category
-
-    specific_labels = sorted(
-        (label for label in category_labels
-         if label.casefold() != "other" and label.casefold() not in _LEGACY_JOB_ROLE_CATEGORIES),
-        key=lambda label: len(label), reverse=True,
+    category_labels = tuple(categories or _JOB_ROLE_CATEGORIES)
+    mapping_pairs = tuple(
+        (str(mapping.get("title") or ""), str(mapping.get("category") or ""))
+        for mapping in (title_mappings or ())
     )
-    for label in specific_labels:
-        phrase = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9+#./ -]+", " ", label.casefold())).strip()
-        if not phrase:
-            continue
-        pattern = r"(?<![\w])" + re.escape(phrase).replace(r"\ ", r"\s+") + r"(?![\w])"
-        if re.search(pattern, value):
-            return label
-
-    for category, pattern in _ROLE_TITLE_RULES:
-        label = enabled(category)
-        if label and re.search(pattern, value):
-            return label
-
-    vague_title = re.search(
-        r"\b(engineer|engineering|analyst|manager|specialist|associate|coordinator|consultant|"
-        r"scientist|architect|technician|developer|programmer|officer|executive|administrator|"
-        r"admin|lead|director|professional|representative|agent|assistant|operator|worker|"
-        r"advisor|adviser|clerk|support)\b",
-        value,
+    enabled_categories, mappings, specific, title_rules, description_rules, vague_title = (
+        _feed_role_category_patterns(category_labels, mapping_pairs)
     )
-    if not vague_title:
-        return enabled("Other") or "Other"
+    for category, pattern in mappings:
+        if category and pattern.search(value):
+            return category
+    for label, pattern in specific:
+        if pattern.search(value):
+            return label
+    for label, pattern in title_rules:
+        if pattern.search(value):
+            return label
+    if not vague_title.search(value):
+        return enabled_categories.get("other", "Other")
 
     # Description-based inference is used only after specific title evidence
     # and requires a clear score lead to avoid turning incidental JD terms
@@ -15282,11 +15314,8 @@ def _feed_role_category(
     evidence = re.sub(r"[^a-z0-9+#./ -]+", " ", str(description or "")[:12000].casefold())
     evidence = re.sub(r"\s+", " ", evidence).strip()
     ranked = []
-    for category, signals in _ROLE_DESCRIPTION_EVIDENCE.items():
-        label = enabled(category)
-        if not label:
-            continue
-        score = sum(weight for weight, pattern in signals if re.search(pattern, evidence))
+    for label, signals in description_rules:
+        score = sum(weight for weight, pattern in signals if pattern.search(evidence))
         if score:
             ranked.append((score, label))
     ranked.sort(key=lambda item: (-item[0], item[1].casefold()))
@@ -15296,9 +15325,10 @@ def _feed_role_category(
     # Generic labels such as "Engineer", "Analyst", and "Manager" do not
     # identify an occupation family by themselves. Keep them discoverable as
     # unclassified unless the title at least establishes engineering work.
-    if enabled("Engineering (Unspecified)") and re.search(r"\b(engineer|engineering)\b", value):
-        return enabled("Engineering (Unspecified)")
-    return enabled("Other") or "Other"
+    engineering_unspecified = enabled_categories.get("engineering (unspecified)", "")
+    if engineering_unspecified and re.search(r"\b(engineer|engineering)\b", value):
+        return engineering_unspecified
+    return enabled_categories.get("other", "Other")
 
 
 def _feed_job_role_category(

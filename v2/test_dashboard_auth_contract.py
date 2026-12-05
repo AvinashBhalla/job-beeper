@@ -269,11 +269,13 @@ const { createClient, resolveApiBase } = require('./dashboard/auth.js');
             "location-workmode-search",
             "this.locationQuery",
             "LOCATION_FILTER_CACHE_KEY",
+            "LOCATION_FILTER_CACHE_DB",
             "LOCATION_FILTER_CACHE_TTL_MS",
             "locationFilterCacheKey",
+            "window.indexedDB.open(LOCATION_FILTER_CACHE_DB, 1)",
+            "objectStore(LOCATION_FILTER_CACHE_STORE).put(record)",
             "Loading locations",
-            "localStorage.setItem(locationFilterCacheKey()",
-            "cached?.scope === scope",
+            "LOCATION_FILTER_CACHE_INVALIDATION_KEY",
             "'/job-locations?all=true'",
             "setLocationCatalog",
             "normalize('NFD')",
@@ -286,6 +288,11 @@ const { createClient, resolveApiBase } = require('./dashboard/auth.js');
             "nextJobsPageBtn",
         ):
             self.assertIn(required, source, f"dashboard feed must implement {required}")
+        self.assertNotIn(
+            "localStorage.setItem(locationFilterCacheKey()",
+            source,
+            "the full catalog exceeds localStorage quota; persist it in IndexedDB",
+        )
         feed_params = source.split("function jobsFeedParams()", 1)[1].split("function cancelJobsFeed()", 1)[0]
         self.assertIn(
             "status: state.filters.status", feed_params,

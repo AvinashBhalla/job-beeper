@@ -16,6 +16,8 @@ from v2.sqlite_store import DB_LOCK, connect as connect_sqlite
 _CATALOG_VERSION = "geonames-cities5000-v1"
 _GEO_DATA_PATH = Path(__file__).resolve().parent / "data" / "geonames_cities5000.json.gz"
 _INIT_LOCK = threading.RLock()
+_LOCATION_CATALOG_CACHE_LOCK = threading.RLock()
+_LOCATION_CATALOG_CACHE: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
 _BUILTIN_LABELS: dict[str, tuple[str, ...]] = {"role": (), "skill": ()}
 _FTS_AVAILABLE = True
 _SEARCH_TOKEN = re.compile(r"[\w+#]+", re.UNICODE)
@@ -63,6 +65,13 @@ def _canonical_search_query(kind: str, query: str) -> str:
     if kind == "skill":
         return _SKILL_CANONICAL.get(_normalize(query), query)
     return query
+
+
+def invalidate_location_catalog_cache(db_path: str | Path) -> None:
+    """Drop the process snapshot after an admin changes the shared location catalog."""
+    key = str(Path(db_path).resolve())
+    with _LOCATION_CATALOG_CACHE_LOCK:
+        _LOCATION_CATALOG_CACHE.pop(key, None)
 
 
 def _try_create_fts(conn) -> None:
@@ -258,6 +267,7 @@ def init_schema(db_path: str | Path, role_categories: Iterable[str], resume_skil
             _rebuild_fts_index(conn)
         except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError, sqlite3.Error):
             conn.rollback()
+    invalidate_location_catalog_cache(db_path)
 
 
 def _fts_query(query: str) -> str:
@@ -391,17 +401,21 @@ def list_options(
 
 def list_location_catalog(db_path: str | Path) -> tuple[list[str], list[str]]:
     """Return enabled location paths and country-level defaults from the shared catalog."""
-    with connect_sqlite(db_path) as conn:
-        rows = conn.execute("""
-            SELECT DISTINCT path, level, normalized_label
-            FROM profile_taxonomy_items
-            WHERE kind='location' AND enabled=1 AND path<>''
-            ORDER BY CASE level WHEN 'country' THEN 0 WHEN 'state' THEN 1 WHEN 'city' THEN 2 ELSE 3 END,
-                     normalized_label, path
-        """).fetchall()
-    locations = [str(row[0]) for row in rows]
-    countries = [str(row[0]) for row in rows if row[1] == "country"]
-    return locations, countries
+    key = str(Path(db_path).resolve())
+    with _LOCATION_CATALOG_CACHE_LOCK:
+        cached = _LOCATION_CATALOG_CACHE.get(key)
+        if cached:
+            return list(cached[0]), list(cached[1])
+        with connect_sqlite(db_path) as conn:
+            rows = conn.execute("""
+                SELECT path, level
+                FROM profile_taxonomy_items
+                WHERE kind='location' AND enabled=1 AND path<>''
+            """).fetchall()
+        locations = tuple(str(row[0]) for row in rows)
+        countries = tuple(str(row[0]) for row in rows if row[1] == "country")
+        _LOCATION_CATALOG_CACHE[key] = (locations, countries)
+        return list(locations), list(countries)
 
 
 def list_enabled_labels(db_path: str | Path, kind: str, limit: int = 2000) -> list[str]:
@@ -668,7 +682,10 @@ def add_item(db_path: str | Path, kind: str, label: object, parent_id: str | Non
         raise ValueError("kind must be role, skill, or location")
     clean = _canonical_label(kind, label)
     with DB_LOCK, connect_sqlite(db_path) as conn:
-        return _add_item(conn, kind, clean, parent_id)
+        item = _add_item(conn, kind, clean, parent_id)
+    if kind == "location":
+        invalidate_location_catalog_cache(db_path)
+    return item
 
 
 def _add_item(conn, kind: str, clean: str, parent_id: str | None) -> dict[str, Any]:
@@ -797,7 +814,10 @@ def review_request(
             UPDATE profile_taxonomy_requests SET status=?,catalog_item_id=?,reviewed_at=CURRENT_TIMESTAMP,reviewed_by=?
             WHERE id=?
         """, (status, item["id"] if item else None, int(reviewer_id), request_id))
-        return {"id": request_id, "status": status, "item": item}
+        result = {"id": request_id, "status": status, "item": item}
+    if approve and row[0] == "location":
+        invalidate_location_catalog_cache(db_path)
+    return result
 
 
 def _refresh_subtree_paths(conn, item_id: str) -> None:
@@ -831,6 +851,7 @@ def update_item(db_path: str | Path, item_id: str, *, label: object | None = Non
         row = conn.execute("SELECT id,kind,label,parent_id,level,path,enabled,builtin FROM profile_taxonomy_items WHERE id=?", (item_id,)).fetchone()
         if not row:
             return None
+        kind = str(row[1])
         next_label = _canonical_label(str(row[1]), label) if label is not None else str(row[2])
         if enabled is not None and not isinstance(enabled, bool):
             raise ValueError("enabled must be true or false")
@@ -861,4 +882,7 @@ def update_item(db_path: str | Path, item_id: str, *, label: object | None = Non
             else:
                 conn.execute("UPDATE profile_taxonomy_items SET enabled=1,updated_at=CURRENT_TIMESTAMP WHERE id=?", (item_id,))
         current = conn.execute("SELECT id,label,parent_id,level,path,enabled,builtin FROM profile_taxonomy_items WHERE id=?", (item_id,)).fetchone()
-        return {"id": current[0], "label": current[1], "parent_id": current[2], "level": current[3], "path": current[4], "enabled": bool(current[5]), "builtin": bool(current[6])}
+        item = {"id": current[0], "label": current[1], "parent_id": current[2], "level": current[3], "path": current[4], "enabled": bool(current[5]), "builtin": bool(current[6])}
+    if kind == "location":
+        invalidate_location_catalog_cache(db_path)
+    return item

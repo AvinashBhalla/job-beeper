@@ -193,6 +193,7 @@ class JobsFeedQueryTests(TestCase):
         self.assertEqual(exact, ["India"])
 
     def test_full_feed_location_catalog_uses_the_shared_enabled_admin_taxonomy(self):
+        profile_taxonomy.list_location_catalog(radar.DB_PATH)
         country = profile_taxonomy.add_item(radar.DB_PATH, "location", "Cache Testland")
         city = profile_taxonomy.add_item(
             radar.DB_PATH, "location", "Cache City", country["id"],

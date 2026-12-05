@@ -27,11 +27,15 @@
   const LEGACY_APPLIED_STORAGE_KEY = 'job_beeper_applied_jobs_v1';
   const legacyAppliedStorageKey = () => state.currentUser && state.currentUser.id ? `${LEGACY_APPLIED_STORAGE_KEY}_user_${state.currentUser.id}` : LEGACY_APPLIED_STORAGE_KEY;
   const LOCATION_FILTER_CACHE_KEY = 'job_beeper_location_filter_catalog_v2';
-  const LOCATION_FILTER_CACHE_TTL_MS = 60_000;
+  const LOCATION_FILTER_CACHE_DB = 'job_beeper_filter_catalogs_v1';
+  const LOCATION_FILTER_CACHE_STORE = 'catalogs';
+  const LOCATION_FILTER_CACHE_INVALIDATION_KEY = `${LOCATION_FILTER_CACHE_KEY}_changed`;
+  const LOCATION_FILTER_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
   let locationOptionsRequestId = 0;
   let locationOptionsRequestController = null;
   let locationOptionsLoadedAt = 0;
   let locationOptionsLoadPending = false;
+  let locationFilterCacheDbPromise = null;
   const THEME_STORAGE_KEY = 'job_beeper_theme';
   const SIDEBAR_COLLAPSED_STORAGE_KEY = 'job_beeper_sidebar_collapsed';
 
@@ -4956,8 +4960,84 @@
     return `${LOCATION_FILTER_CACHE_KEY}_${new URL(API, window.location.origin).origin}`;
   }
 
+  function openLocationFilterCache() {
+    if (!window.indexedDB) return Promise.resolve(null);
+    if (!locationFilterCacheDbPromise) {
+      locationFilterCacheDbPromise = new Promise(resolve => {
+        try {
+          const request = window.indexedDB.open(LOCATION_FILTER_CACHE_DB, 1);
+          request.onupgradeneeded = () => {
+            const db = request.result;
+            if (!db.objectStoreNames.contains(LOCATION_FILTER_CACHE_STORE)) {
+              db.createObjectStore(LOCATION_FILTER_CACHE_STORE, { keyPath: 'scope' });
+            }
+          };
+          request.onsuccess = () => {
+            request.result.onversionchange = () => request.result.close();
+            resolve(request.result);
+          };
+          request.onerror = () => resolve(null);
+          request.onblocked = () => resolve(null);
+        } catch {
+          resolve(null);
+        }
+      });
+    }
+    return locationFilterCacheDbPromise;
+  }
+
+  function locationFilterCacheRequest(request) {
+    return new Promise((resolve, reject) => {
+      request.onsuccess = () => resolve(request.result || null);
+      request.onerror = () => reject(request.error || new Error('Location cache request failed'));
+    });
+  }
+
+  async function readLocationFilterCache() {
+    try {
+      const db = await openLocationFilterCache();
+      if (!db) return null;
+      const record = await locationFilterCacheRequest(
+        db.transaction(LOCATION_FILTER_CACHE_STORE, 'readonly')
+          .objectStore(LOCATION_FILTER_CACHE_STORE)
+          .get(locationFilterCacheKey()),
+      );
+      return record && Array.isArray(record.locations) && Array.isArray(record.countries) ? record : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function writeLocationFilterCache(record) {
+    try {
+      const db = await openLocationFilterCache();
+      if (!db) return;
+      const transaction = db.transaction(LOCATION_FILTER_CACHE_STORE, 'readwrite');
+      transaction.objectStore(LOCATION_FILTER_CACHE_STORE).put(record);
+      await new Promise((resolve, reject) => {
+        transaction.oncomplete = resolve;
+        transaction.onerror = () => reject(transaction.error || new Error('Location cache write failed'));
+        transaction.onabort = () => reject(transaction.error || new Error('Location cache write aborted'));
+      });
+    } catch {
+      // The in-memory catalog still works for this page when persistent storage is unavailable.
+    }
+  }
+
+  async function deleteLocationFilterCache() {
+    try {
+      const db = await openLocationFilterCache();
+      if (!db) return;
+      const transaction = db.transaction(LOCATION_FILTER_CACHE_STORE, 'readwrite');
+      transaction.objectStore(LOCATION_FILTER_CACHE_STORE).delete(locationFilterCacheKey());
+    } catch {
+      // The next catalog request refreshes the in-memory copy even if storage cannot be cleared.
+    }
+  }
+
   function invalidateLocationFilterCache() {
-    try { window.localStorage.removeItem(locationFilterCacheKey()); } catch { /* Storage can be disabled. */ }
+    void deleteLocationFilterCache();
+    try { window.localStorage.setItem(LOCATION_FILTER_CACHE_INVALIDATION_KEY, String(Date.now())); } catch { /* Storage can be disabled. */ }
     locationOptionsRequestController?.abort();
     locationOptionsRequestId += 1;
     locationOptionsLoadedAt = 0;
@@ -4965,86 +5045,58 @@
     if (dropdowns.location) void populateLocationFilterOptions({ force: true });
   }
 
-  function cachedLocationCatalog() {
-    try {
-      const scope = new URL(API, window.location.origin).origin;
-      const cached = JSON.parse(window.localStorage.getItem(locationFilterCacheKey()) || 'null');
-      return cached?.scope === scope && Array.isArray(cached.locations) && Array.isArray(cached.countries)
-        ? cached
-        : null;
-    } catch {
-      return null;
-    }
-  }
-
   function handleLocationCatalogStorage(event) {
-    if (event.key !== locationFilterCacheKey()) return;
-    if (!event.newValue) {
-      locationOptionsRequestController?.abort();
-      locationOptionsRequestId += 1;
-      locationOptionsLoadedAt = 0;
-      locationOptionsLoadPending = false;
-      void populateLocationFilterOptions({ force: true });
-      return;
-    }
-    try {
-      const scope = new URL(API, window.location.origin).origin;
-      const cached = JSON.parse(event.newValue);
-      if (cached?.scope !== scope || !Array.isArray(cached.locations) || !Array.isArray(cached.countries)) return;
-      locationOptionsRequestController?.abort();
-      locationOptionsRequestId += 1;
-      locationOptionsRequestController = null;
-      locationOptionsLoadPending = false;
-      locationOptionsLoadedAt = Number(cached.savedAt) || Date.now();
-      dropdowns.location?.setLocationCatalog(cached.locations, cached.countries);
-      dropdowns.location?.setValues(state.filters.locations, state.filters.workModes);
-    } catch {
-      // Ignore invalid storage data; the next startup fetch will repair it.
-    }
+    if (event.key !== LOCATION_FILTER_CACHE_INVALIDATION_KEY) return;
+    locationOptionsRequestController?.abort();
+    locationOptionsRequestId += 1;
+    locationOptionsRequestController = null;
+    locationOptionsLoadPending = false;
+    locationOptionsLoadedAt = 0;
+    void populateLocationFilterOptions({ force: true });
   }
 
   async function populateLocationFilterOptions({ force = false } = {}) {
-    if (!dropdowns.location) return;
-    const cached = cachedLocationCatalog();
-    if (cached && !locationOptionsLoadedAt) {
-      dropdowns.location.setLocationCatalog(cached.locations, cached.countries);
-      dropdowns.location.setValues(state.filters.locations, state.filters.workModes);
-      locationOptionsLoadedAt = Number(cached.savedAt) || Date.now();
-    }
-    const cacheIsFresh = locationOptionsLoadedAt > 0
-      && Date.now() - locationOptionsLoadedAt < LOCATION_FILTER_CACHE_TTL_MS;
-    if (locationOptionsLoadPending || (cacheIsFresh && !force)) return;
-    locationOptionsRequestController?.abort();
+    if (!dropdowns.location || locationOptionsLoadPending) return;
     const requestId = ++locationOptionsRequestId;
     locationOptionsLoadPending = true;
-    if (!locationOptionsLoadedAt) dropdowns.location.setLoading(true);
-    const controller = new AbortController();
-    locationOptionsRequestController = controller;
-    const timeout = window.setTimeout(() => controller.abort(), 12_000);
     try {
-      const response = await authClient.request('/job-locations?all=true', {
-        cache: "no-store",
-        signal: controller.signal,
-      });
-      if (!response.ok) throw new Error("Location options unavailable");
-      const data = await response.json();
-      if (requestId !== locationOptionsRequestId) return;
-      const locations = [...new Set((data.locations || []).filter(Boolean))];
-      const countries = [...new Set((data.countries || []).filter(Boolean))];
-      const savedAt = Date.now();
-      locationOptionsLoadedAt = savedAt;
-      dropdowns.location.setLocationCatalog(locations, countries);
-      dropdowns.location.setValues(state.filters.locations, state.filters.workModes);
+      if (!force && !locationOptionsLoadedAt) {
+        const cached = await readLocationFilterCache();
+        if (requestId !== locationOptionsRequestId) return;
+        if (cached) {
+          dropdowns.location.setLocationCatalog(cached.locations, cached.countries);
+          dropdowns.location.setValues(state.filters.locations, state.filters.workModes);
+          locationOptionsLoadedAt = Number(cached.savedAt) || Date.now();
+        }
+      }
+      const cacheIsFresh = locationOptionsLoadedAt > 0
+        && Date.now() - locationOptionsLoadedAt < LOCATION_FILTER_CACHE_TTL_MS;
+      if (cacheIsFresh && !force) return;
+      if (!locationOptionsLoadedAt) dropdowns.location.setLoading(true);
+      const controller = new AbortController();
+      locationOptionsRequestController = controller;
+      const timeout = window.setTimeout(() => controller.abort(), 20_000);
       try {
-        const scope = new URL(API, window.location.origin).origin;
-        window.localStorage.setItem(locationFilterCacheKey(), JSON.stringify({ scope, locations, countries, savedAt }));
-      } catch {
-        // The in-memory catalog remains available when persistent storage is full or disabled.
+        const response = await authClient.request('/job-locations?all=true', {
+          cache: "no-store",
+          signal: controller.signal,
+        });
+        if (!response.ok) throw new Error("Location options unavailable");
+        const data = await response.json();
+        if (requestId !== locationOptionsRequestId) return;
+        const locations = [...new Set((data.locations || []).filter(Boolean))];
+        const countries = [...new Set((data.countries || []).filter(Boolean))];
+        const savedAt = Date.now();
+        locationOptionsLoadedAt = savedAt;
+        dropdowns.location.setLocationCatalog(locations, countries);
+        dropdowns.location.setValues(state.filters.locations, state.filters.workModes);
+        await writeLocationFilterCache({ scope: locationFilterCacheKey(), locations, countries, savedAt });
+      } finally {
+        window.clearTimeout(timeout);
       }
     } catch {
       if (requestId === locationOptionsRequestId && !locationOptionsLoadedAt) dropdowns.location.setLoadError();
     } finally {
-      window.clearTimeout(timeout);
       if (requestId === locationOptionsRequestId) {
         locationOptionsLoadPending = false;
         locationOptionsRequestController = null;
