@@ -26,11 +26,11 @@
 
   const LEGACY_APPLIED_STORAGE_KEY = 'job_beeper_applied_jobs_v1';
   const legacyAppliedStorageKey = () => state.currentUser && state.currentUser.id ? `${LEGACY_APPLIED_STORAGE_KEY}_user_${state.currentUser.id}` : LEGACY_APPLIED_STORAGE_KEY;
-  let locationOptionsPendingQuery = null;
+  const LOCATION_FILTER_CACHE_KEY = 'job_beeper_location_filter_catalog_v2';
   let locationOptionsRequestId = 0;
   let locationOptionsRequestController = null;
   let locationOptionsLoadedAt = 0;
-  const locationOptionsCache = new Map();
+  let locationOptionsLoadPending = false;
   const THEME_STORAGE_KEY = 'job_beeper_theme';
   const SIDEBAR_COLLAPSED_STORAGE_KEY = 'job_beeper_sidebar_collapsed';
 
@@ -544,12 +544,12 @@
   }
 
   class LocationWorkModeDropdown {
-    constructor({ container, id, ariaLabel, onChange, onOpen, onSearch }) {
+    constructor({ container, id, ariaLabel, onChange, onOpen }) {
       this.container = typeof container === 'string' ? document.getElementById(container) : container;
       this.id = id;
       this.ariaLabel = ariaLabel;
       this.locations = [];
-      this.searchLocations = [];
+      this.defaultLocations = [];
       this.selectedLocations = [];
       this.selectedModes = [];
       this.locationQuery = '';
@@ -562,8 +562,6 @@
       ];
       this.onChange = onChange;
       this.onOpen = onOpen;
-      this.onSearch = onSearch;
-      this.searchTimer = null;
       this.isOpen = false;
       this.viewportScrollHandler = event => {
         if (!(event.target instanceof Node) || !this.menuEl?.contains(event.target)) this.positionMenu();
@@ -642,8 +640,8 @@
     }
 
     matchingLocations(query) {
-      const values = query ? [...this.locations, ...this.searchLocations] : this.locations;
-      return [...new Set(values)].filter(value => !query || value.toLocaleLowerCase().includes(query));
+      const values = query ? this.locations : this.defaultLocations;
+      return query ? values.filter(value => value.toLocaleLowerCase().includes(query)) : values;
     }
 
     updateTriggerLabel() {
@@ -678,10 +676,7 @@
       });
       this.searchEl?.addEventListener('input', event => {
         this.locationQuery = event.target.value;
-        this.searchLocations = [];
         this.renderOptionColumns();
-        window.clearTimeout(this.searchTimer);
-        this.searchTimer = window.setTimeout(() => this.onSearch?.(this.locationQuery), 250);
       });
     }
 
@@ -767,14 +762,15 @@
       this.isLoading = false;
       this.loadError = false;
       this.locations = [...new Set(values || [])].sort((a, b) => a.localeCompare(b));
+      this.defaultLocations = this.locations.filter(value => !value.includes(','));
       this.renderOptionColumns();
     }
 
-    setSearchLocations(values, query) {
-      if (String(query || '').trim().toLocaleLowerCase() !== this.locationQuery.trim().toLocaleLowerCase()) return;
+    setLocationCatalog(values, countries) {
       this.isLoading = false;
       this.loadError = false;
-      this.searchLocations = [...new Set(values || [])].sort((a, b) => a.localeCompare(b));
+      this.locations = [...new Set(values || [])].sort((a, b) => a.localeCompare(b));
+      this.defaultLocations = [...new Set(countries || [])].sort((a, b) => a.localeCompare(b));
       this.renderOptionColumns();
     }
 
@@ -1694,6 +1690,7 @@
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.detail || `Suggestion review failed (HTTP ${response.status}).`);
       taxonomyRequestParents.delete(requestId);
+      if (kind === 'location' && action.startsWith('approve')) invalidateLocationFilterCache();
       showToast(action === 'reject' ? 'Member suggestion rejected.' : 'Suggestion added to the shared catalog.', 'success');
       await Promise.all([loadTaxonomyRequests(), loadTaxonomyAdminItems()]);
       if (kind === 'role' && action.startsWith('approve')) void populateRoleCategoryFilterOptions();
@@ -1768,6 +1765,7 @@
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.detail || `Item could not be added (HTTP ${response.status}).`);
+    if (kind === 'location') invalidateLocationFilterCache();
     return data.item;
   }
 
@@ -1777,6 +1775,7 @@
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.detail || `Item could not be updated (HTTP ${response.status}).`);
+    if ($('taxonomyAdminKind')?.value === 'location') invalidateLocationFilterCache();
     return data.item;
   }
 
@@ -4195,15 +4194,29 @@
 
   function requestJobsPage(path) {
     const controller = new AbortController();
-    const timeout = window.setTimeout(() => controller.abort(), 20_000);
-    const promise = authClient.request(path, { cache: 'no-store', signal: controller.signal })
+    const request = { path, controller, startedAt: performance.now(), timedOut: false };
+    const timeout = window.setTimeout(() => {
+      request.timedOut = true;
+      controller.abort();
+    }, 20_000);
+    request.promise = authClient.request(path, { cache: 'no-store', signal: controller.signal })
       .then(response => {
         if (response.status === 401) return null;
-        if (!response.ok) throw new Error('Jobs endpoint unavailable');
+        if (!response.ok) {
+          const error = new Error(`Jobs endpoint unavailable (HTTP ${response.status})`);
+          error.status = response.status;
+          throw error;
+        }
         return response.json();
       })
+      .catch(error => {
+        if (!request.timedOut) throw error;
+        const timeoutError = new Error('Jobs request timed out');
+        timeoutError.name = 'TimeoutError';
+        throw timeoutError;
+      })
       .finally(() => window.clearTimeout(timeout));
-    return { path, controller, promise };
+    return request;
   }
 
   async function loadDailySummary(refresh) {
@@ -4263,6 +4276,15 @@
       if (refreshSummary || !state.summary) void loadDailySummary(refreshSummary);
     } catch (err) {
       if (jobsFeedRequest !== request) return;
+      if (err?.name === 'AbortError') return;
+      console.warn('Jobs feed update failed', {
+        status: err?.status || null,
+        timedOut: err?.name === 'TimeoutError',
+        durationMs: Math.round(performance.now() - request.startedAt),
+        roleCount: state.filters.roleCategory.length,
+        locationCount: state.filters.locations.length,
+        hasSearch: Boolean(state.filters.search.trim()),
+      });
       state.feedPage = state.pagination?.page || 1;
       if (!state.pagination) {
         updateTelemetry(0, 0, 0, 'Feed Offline');
@@ -4272,7 +4294,11 @@
         showToast(state.pagination
           ? (preferencesSaved
             ? 'Preferences were saved, but jobs could not be refreshed. Showing the last loaded jobs.'
-            : 'Could not update jobs. Showing the last loaded results.')
+            : err?.name === 'TimeoutError'
+              ? 'Job filtering timed out. Showing the last loaded results.'
+              : err?.status
+                ? `Jobs service error (HTTP ${err.status}). Showing the last loaded results.`
+                : 'Could not update jobs. Showing the last loaded results.')
           : (preferencesSaved
             ? 'Preferences were saved, but live jobs are unavailable. Try Sync again.'
             : 'Live jobs are unavailable. Try Sync again.'), 'error', 6000);
@@ -4923,33 +4949,75 @@
     }
   }
 
-  async function populateLocationFilterOptions({ query = "", force = false } = {}) {
-    if (!dropdowns.location) return;
-    const search = String(query || "").trim();
-    const cacheKey = search.toLocaleLowerCase();
-    const cached = locationOptionsCache.get(cacheKey);
-    if (cached && Date.now() - cached.loadedAt < 300_000) {
+  function locationFilterCacheKey() {
+    return `${LOCATION_FILTER_CACHE_KEY}_${new URL(API, window.location.origin).origin}`;
+  }
+
+  function invalidateLocationFilterCache() {
+    try { window.localStorage.removeItem(locationFilterCacheKey()); } catch { /* Storage can be disabled. */ }
+    locationOptionsRequestController?.abort();
+    locationOptionsRequestId += 1;
+    locationOptionsLoadedAt = 0;
+    locationOptionsLoadPending = false;
+    if (dropdowns.location) void populateLocationFilterOptions({ force: true });
+  }
+
+  function cachedLocationCatalog() {
+    try {
+      const scope = new URL(API, window.location.origin).origin;
+      const cached = JSON.parse(window.localStorage.getItem(locationFilterCacheKey()) || 'null');
+      return cached?.scope === scope && Array.isArray(cached.locations) && Array.isArray(cached.countries)
+        ? cached
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function handleLocationCatalogStorage(event) {
+    if (event.key !== locationFilterCacheKey()) return;
+    if (!event.newValue) {
       locationOptionsRequestController?.abort();
       locationOptionsRequestId += 1;
-      locationOptionsPendingQuery = null;
-      locationOptionsRequestController = null;
-      if (search) dropdowns.location.setSearchLocations(cached.locations, search);
-      else dropdowns.location.setLocations(cached.locations);
-      dropdowns.location.setValues(state.filters.locations, state.filters.workModes);
+      locationOptionsLoadedAt = 0;
+      locationOptionsLoadPending = false;
+      void populateLocationFilterOptions({ force: true });
       return;
     }
-    if (locationOptionsPendingQuery === cacheKey) return;
-    if (!search && !force && Date.now() - locationOptionsLoadedAt < 300_000) return;
+    try {
+      const scope = new URL(API, window.location.origin).origin;
+      const cached = JSON.parse(event.newValue);
+      if (cached?.scope !== scope || !Array.isArray(cached.locations) || !Array.isArray(cached.countries)) return;
+      locationOptionsRequestController?.abort();
+      locationOptionsRequestId += 1;
+      locationOptionsRequestController = null;
+      locationOptionsLoadPending = false;
+      locationOptionsLoadedAt = Number(cached.savedAt) || Date.now();
+      dropdowns.location?.setLocationCatalog(cached.locations, cached.countries);
+      dropdowns.location?.setValues(state.filters.locations, state.filters.workModes);
+    } catch {
+      // Ignore invalid storage data; the next startup fetch will repair it.
+    }
+  }
+
+  async function populateLocationFilterOptions({ force = false } = {}) {
+    if (!dropdowns.location) return;
+    const cached = cachedLocationCatalog();
+    if (cached && !locationOptionsLoadedAt) {
+      dropdowns.location.setLocationCatalog(cached.locations, cached.countries);
+      dropdowns.location.setValues(state.filters.locations, state.filters.workModes);
+      locationOptionsLoadedAt = Number(cached.savedAt) || Date.now();
+    }
+    if (locationOptionsLoadPending || (locationOptionsLoadedAt && !force)) return;
     locationOptionsRequestController?.abort();
     const requestId = ++locationOptionsRequestId;
-    locationOptionsPendingQuery = cacheKey;
-    dropdowns.location.setLoading(true);
+    locationOptionsLoadPending = true;
+    if (!locationOptionsLoadedAt) dropdowns.location.setLoading(true);
     const controller = new AbortController();
     locationOptionsRequestController = controller;
     const timeout = window.setTimeout(() => controller.abort(), 12_000);
     try {
-      const params = new URLSearchParams({ q: search, limit: search ? "24" : "300" });
-      const response = await authClient.request(`/job-locations?${params}`, {
+      const response = await authClient.request('/job-locations?all=true', {
         cache: "no-store",
         signal: controller.signal,
       });
@@ -4957,20 +5025,23 @@
       const data = await response.json();
       if (requestId !== locationOptionsRequestId) return;
       const locations = [...new Set((data.locations || []).filter(Boolean))];
-      if (!search) locationOptionsLoadedAt = Date.now();
-      locationOptionsCache.set(cacheKey, { locations, loadedAt: Date.now() });
-      if (locationOptionsCache.size > 64) {
-        locationOptionsCache.delete(locationOptionsCache.keys().next().value);
-      }
-      if (search) dropdowns.location.setSearchLocations(locations, search);
-      else dropdowns.location.setLocations(locations);
+      const countries = [...new Set((data.countries || []).filter(Boolean))];
+      const savedAt = Date.now();
+      locationOptionsLoadedAt = savedAt;
+      dropdowns.location.setLocationCatalog(locations, countries);
       dropdowns.location.setValues(state.filters.locations, state.filters.workModes);
+      try {
+        const scope = new URL(API, window.location.origin).origin;
+        window.localStorage.setItem(locationFilterCacheKey(), JSON.stringify({ scope, locations, countries, savedAt }));
+      } catch {
+        // The in-memory catalog remains available when persistent storage is full or disabled.
+      }
     } catch {
-      if (requestId === locationOptionsRequestId) dropdowns.location.setLoadError();
+      if (requestId === locationOptionsRequestId && !locationOptionsLoadedAt) dropdowns.location.setLoadError();
     } finally {
       window.clearTimeout(timeout);
       if (requestId === locationOptionsRequestId) {
-        locationOptionsPendingQuery = null;
+        locationOptionsLoadPending = false;
         locationOptionsRequestController = null;
       }
     }
@@ -5448,12 +5519,10 @@
         scheduleJobsFeed();
       },
       onOpen: () => {
-        if (!locationOptionsLoadedAt || Date.now() - locationOptionsLoadedAt >= 300_000) {
-          void populateLocationFilterOptions({ query: dropdowns.location.locationQuery, force: true });
-        }
+        if (!locationOptionsLoadedAt && !locationOptionsLoadPending) void populateLocationFilterOptions({ force: true });
       },
-      onSearch: query => void populateLocationFilterOptions({ query, force: true }),
     });
+    window.addEventListener('storage', handleLocationCatalogStorage);
 
     dropdowns.score = new CustomDropdown({
       container: 'scoreFilterMount',
@@ -5769,6 +5838,7 @@
 
     setupNavigation();
     initFilterDropdowns();
+    void populateLocationFilterOptions({ force: true });
     populateSourceFilterOptions();
     void populateRoleCategoryFilterOptions();
 

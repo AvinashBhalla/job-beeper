@@ -272,11 +272,12 @@ const { createClient, resolveApiBase } = require('./dashboard/auth.js');
             "locationFilterCacheKey",
             "Loading locations",
             "localStorage.setItem(locationFilterCacheKey()",
-            "if (cached?.scope === scope",
-            "'/job-locations?' + scope",
+            "cached?.scope === scope",
+            "'/job-locations?all=true'",
+            "setLocationCatalog",
             "setFeedRefreshing",
-            "feed-refresh-indicator",
-            "Updating opportunities",
+            "is-loading-results",
+            "container.setAttribute('aria-busy', String(isRefreshing))",
             "staleJobNotice",
             "job-stale-banner",
             "previousJobsPageBtn",
@@ -294,6 +295,8 @@ const { createClient, resolveApiBase } = require('./dashboard/auth.js');
         self.assertNotIn('id="workModeFilter"', html)
         self.assertIn('Locations', source)
         self.assertIn('Work mode', source)
+        location_dropdown = source.split("class LocationWorkModeDropdown", 1)[1].split("class CustomDropdown", 1)[0]
+        self.assertNotIn("onSearch", location_dropdown, "location typing must use the cached catalog")
         render_feed = source.split("function renderFeed()", 1)[1].split("function updateFeedPagination", 1)[0]
         self.assertIn("rows.innerHTML = jobs.map", render_feed)
         self.assertIn("current.isEqualNode(row)", render_feed)

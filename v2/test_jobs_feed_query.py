@@ -192,6 +192,39 @@ class JobsFeedQueryTests(TestCase):
         exact = radar.job_locations(q="India", limit=1, user=self.admin)["locations"]
         self.assertEqual(exact, ["India"])
 
+    def test_full_feed_location_catalog_uses_the_shared_enabled_admin_taxonomy(self):
+        country = profile_taxonomy.add_item(radar.DB_PATH, "location", "Cache Testland")
+        city = profile_taxonomy.add_item(
+            radar.DB_PATH, "location", "Cache City", country["id"],
+        )
+        catalog = radar.job_locations(all=True, user=self.member)
+        self.assertIn(country["path"], catalog["countries"])
+        self.assertIn(city["path"], catalog["locations"])
+
+    def test_combined_feed_filters_apply_together(self):
+        with radar.connect_sqlite(radar.DB_PATH) as conn:
+            conn.execute(
+                "UPDATE jobs SET title=?,location=?,description=? WHERE id=1",
+                (
+                    "Backend Engineer",
+                    "Gurugram, Haryana, India",
+                    "Backend Python engineering role\nWork arrangement: Hybrid",
+                ),
+            )
+        category = radar._feed_role_category("Backend Engineer")
+        result = radar.jobs(
+            user=self.admin,
+            minutes=4320,
+            max_age_hours=24,
+            search="Backend Python",
+            experience_band="unknown",
+            role_category=f"{category}||Software Development",
+            location="India||Gurugram, Haryana, India",
+            work_mode="hybrid",
+        )
+        self.assertEqual(result["pagination"]["total"], 1)
+        self.assertEqual(result["jobs"][0]["id"], 1)
+
     def test_country_location_filter_includes_city_only_indian_jobs(self):
         with radar.connect_sqlite(radar.DB_PATH) as conn:
             conn.execute("UPDATE jobs SET location='Ahmedabad' WHERE id=3")

@@ -15482,11 +15482,14 @@ def jobs(
         conditions.append("julianday(COALESCE(j.source_posted_at, j.discovered_at)) >= julianday(:age_cutoff)")
     if alertable_only:
         conditions.append(f"{alertable_sql}=1")
-    if location_filters:
+    # When role categories are selected, apply location/work-mode in the same
+    # candidate pass below. Keeping these Python-backed predicates out of the
+    # page SQL avoids parsing job descriptions twice for the same request.
+    if location_filters and not selected_role_categories:
         conditions.append(
             "feed_location_matches_any(j.description, j.location, j.title)=1"
         )
-    if work_modes:
+    if work_modes and not selected_role_categories:
         mode_params = []
         for index, mode in enumerate(work_modes):
             param_name = f"work_mode_{index}"
@@ -15529,19 +15532,34 @@ def jobs(
         # Keep the count, page IDs and details on the same snapshot while ingestion writes.
         conn.execute("BEGIN")
         if selected_role_categories:
-            # Classify titles in Python once per candidate rather than crossing
-            # SQLite's Python-UDF boundary for every scanned row.
+            # Apply Python-backed role, location, and work-mode matching in one
+            # pass; the latter two would otherwise parse descriptions again in
+            # the final page query after filtering the candidate inventory.
+            candidate_columns = "j.id, j.title"
+            if location_filters or work_modes:
+                candidate_columns += ", j.description, j.location"
+            if work_modes:
+                candidate_columns += ", j.source_details_json"
             candidates = conn.execute(
-                "SELECT j.id, j.title" + count_from + where_sql, params,
-            ).fetchall()
-            matched_ids = [
-                int(candidate["id"])
-                for candidate in candidates
-                if _role_category_matches(
+                "SELECT " + candidate_columns + count_from + where_sql, params,
+            )
+            location_matches = _feed_location_matcher(location_filters) if location_filters else None
+            matched_ids = []
+            for candidate in candidates:
+                if not _role_category_matches(
                     _feed_role_category(candidate["title"], role_categories),
                     selected_role_categories,
-                )
-            ]
+                ):
+                    continue
+                if location_matches and not location_matches(
+                    candidate["description"], candidate["location"], candidate["title"],
+                ):
+                    continue
+                if work_modes and _feed_work_mode(
+                    candidate["description"], candidate["source_details_json"], candidate["location"],
+                ) not in work_modes:
+                    continue
+                matched_ids.append(int(candidate["id"]))
             conn.execute(
                 "CREATE TEMP TABLE feed_role_matches (job_id INTEGER PRIMARY KEY)"
             )
@@ -15692,10 +15710,14 @@ def jobs(
 def job_locations(
     q: str = "",
     limit: int = 300,
+    all: bool = False,
     user: dict[str, Any] = Depends(require_authenticated),
 ):
     """Return the shared admin-managed location catalog for the feed filter."""
     del user
+    if all:
+        locations, countries = profile_taxonomy.list_location_catalog(DB_PATH)
+        return {"locations": locations, "countries": countries}
     try:
         items = profile_taxonomy.list_options(DB_PATH, "location", q, limit=limit)
     except ValueError as exc:

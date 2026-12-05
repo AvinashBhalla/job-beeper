@@ -389,6 +389,21 @@ def list_options(
         return _options_query(conn, kind, query, parent_id, bounded_limit, include_disabled)
 
 
+def list_location_catalog(db_path: str | Path) -> tuple[list[str], list[str]]:
+    """Return enabled location paths and country-level defaults from the shared catalog."""
+    with connect_sqlite(db_path) as conn:
+        rows = conn.execute("""
+            SELECT DISTINCT path, level, normalized_label
+            FROM profile_taxonomy_items
+            WHERE kind='location' AND enabled=1 AND path<>''
+            ORDER BY CASE level WHEN 'country' THEN 0 WHEN 'state' THEN 1 WHEN 'city' THEN 2 ELSE 3 END,
+                     normalized_label, path
+        """).fetchall()
+    locations = [str(row[0]) for row in rows]
+    countries = [str(row[0]) for row in rows if row[1] == "country"]
+    return locations, countries
+
+
 def list_enabled_labels(db_path: str | Path, kind: str, limit: int = 2000) -> list[str]:
     """Return a bounded enabled label list; fall back to startup built-ins on DB errors."""
     if kind not in {"role", "skill"}:
