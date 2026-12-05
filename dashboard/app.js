@@ -645,10 +645,17 @@
     }
 
     matchingLocations(query) {
-      const values = query ? this.locations : this.defaultLocations;
+      if (!query) return this.defaultLocations;
       const normalize = value => String(value).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase();
       const normalizedQuery = normalize(query);
-      return query ? values.filter(value => normalize(value).includes(normalizedQuery)) : values;
+      const countryMatches = this.defaultLocations
+        .filter(value => normalize(value).includes(normalizedQuery))
+        .sort((a, b) => {
+          const rank = value => normalize(value) === normalizedQuery ? 0 : normalize(value).startsWith(normalizedQuery) ? 1 : 2;
+          return rank(a) - rank(b) || a.localeCompare(b);
+        });
+      const placeMatches = this.locations.filter(value => normalize(value).includes(normalizedQuery));
+      return [...new Set([...countryMatches, ...placeMatches])];
     }
 
     updateTriggerLabel() {
