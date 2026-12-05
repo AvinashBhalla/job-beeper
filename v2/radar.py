@@ -32,7 +32,7 @@ from bs4 import BeautifulSoup, MarkupResemblesLocatorWarning
 from fastapi import BackgroundTasks, Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from posthog.integrations.asgi import PosthogASGIMiddleware
 from pydantic import BaseModel, Field
@@ -10485,7 +10485,7 @@ async def startup() -> None:
     app.state.job_search_index_task = asyncio.create_task(_build_job_search_fts_index_background())
     profile_taxonomy.init_schema(DB_PATH, _JOB_ROLE_CATEGORIES, resume_parser.SKILLS)
     try:
-        profile_taxonomy.list_location_catalog(DB_PATH)
+        profile_taxonomy.location_catalog_json(DB_PATH)
     except Exception:
         log.warning("Location catalog warmup failed; the first feed request will build it", exc_info=True)
     restore_linkedin_rate_limit_state()
@@ -15761,8 +15761,10 @@ def job_locations(
     """Return the shared admin-managed location catalog for the feed filter."""
     del user
     if all:
-        locations, countries = profile_taxonomy.list_location_catalog(DB_PATH)
-        return {"locations": locations, "countries": countries}
+        return Response(
+            content=profile_taxonomy.location_catalog_json(DB_PATH),
+            media_type="application/json",
+        )
     try:
         items = profile_taxonomy.list_options(DB_PATH, "location", q, limit=limit)
     except ValueError as exc:

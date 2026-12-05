@@ -18,6 +18,7 @@ _GEO_DATA_PATH = Path(__file__).resolve().parent / "data" / "geonames_cities5000
 _INIT_LOCK = threading.RLock()
 _LOCATION_CATALOG_CACHE_LOCK = threading.RLock()
 _LOCATION_CATALOG_CACHE: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {}
+_LOCATION_CATALOG_JSON_CACHE: dict[str, bytes] = {}
 _BUILTIN_LABELS: dict[str, tuple[str, ...]] = {"role": (), "skill": ()}
 _FTS_AVAILABLE = True
 _SEARCH_TOKEN = re.compile(r"[\w+#]+", re.UNICODE)
@@ -72,6 +73,7 @@ def invalidate_location_catalog_cache(db_path: str | Path) -> None:
     key = str(Path(db_path).resolve())
     with _LOCATION_CATALOG_CACHE_LOCK:
         _LOCATION_CATALOG_CACHE.pop(key, None)
+        _LOCATION_CATALOG_JSON_CACHE.pop(key, None)
 
 
 def _try_create_fts(conn) -> None:
@@ -416,6 +418,23 @@ def list_location_catalog(db_path: str | Path) -> tuple[list[str], list[str]]:
         countries = tuple(str(row[0]) for row in rows if row[1] == "country")
         _LOCATION_CATALOG_CACHE[key] = (locations, countries)
         return list(locations), list(countries)
+
+
+def location_catalog_json(db_path: str | Path) -> bytes:
+    """Return a cached JSON representation for the large feed location catalog."""
+    key = str(Path(db_path).resolve())
+    with _LOCATION_CATALOG_CACHE_LOCK:
+        cached = _LOCATION_CATALOG_JSON_CACHE.get(key)
+        if cached is not None:
+            return cached
+        locations, countries = list_location_catalog(db_path)
+        payload = json.dumps(
+            {"locations": locations, "countries": countries},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        _LOCATION_CATALOG_JSON_CACHE[key] = payload
+        return payload
 
 
 def list_enabled_labels(db_path: str | Path, kind: str, limit: int = 2000) -> list[str]:

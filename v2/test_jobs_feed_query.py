@@ -1,5 +1,6 @@
 """Regression tests for filtering and paging before loading job details."""
 import gc
+import json
 from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -193,12 +194,13 @@ class JobsFeedQueryTests(TestCase):
         self.assertEqual(exact, ["India"])
 
     def test_full_feed_location_catalog_uses_the_shared_enabled_admin_taxonomy(self):
-        profile_taxonomy.list_location_catalog(radar.DB_PATH)
+        profile_taxonomy.location_catalog_json(radar.DB_PATH)
         country = profile_taxonomy.add_item(radar.DB_PATH, "location", "Cache Testland")
         city = profile_taxonomy.add_item(
             radar.DB_PATH, "location", "Cache City", country["id"],
         )
-        catalog = radar.job_locations(all=True, user=self.member)
+        catalog_response = radar.job_locations(all=True, user=self.member)
+        catalog = json.loads(catalog_response.body)
         self.assertIn(country["path"], catalog["countries"])
         self.assertIn(city["path"], catalog["locations"])
 
