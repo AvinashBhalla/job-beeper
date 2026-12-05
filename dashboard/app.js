@@ -261,12 +261,14 @@
   });
 
   class CustomDropdown {
-    constructor({ container, id, ariaLabel, options, value, onChange, align = 'left', minWidth, multiple = false }) {
+    constructor({ container, id, ariaLabel, options, value, onChange, align = 'left', minWidth, multiple = false, searchable = false }) {
       this.container = typeof container === 'string' ? document.getElementById(container) : container;
       this.id = id;
       this.ariaLabel = ariaLabel;
       this.options = options || [];
       this.multiple = multiple;
+      this.searchable = searchable;
+      this.searchQuery = '';
       this.values = multiple && Array.isArray(value) ? [...value] : [];
       this.value = value !== undefined ? String(value) : (this.options[0]?.value ?? '');
       this.onChange = onChange;
@@ -285,24 +287,26 @@
       const selectedOpt = this.options.find(o => String(o.value) === String(this.value)) || this.options[0] || { label: '', value: '' };
 
       const displayLabel = this.multiple ? (this.values.length ? this.values.join(', ') : 'All role categories') : (selectedOpt.label || selectedOpt.value);
+      const optionsMarkup = this.options.map((opt, idx) => {
+        const isSelected = this.multiple ? this.values.includes(String(opt.value)) : String(opt.value) === String(this.value);
+        return `
+          <div class="custom-dropdown-option ${isSelected ? 'selected' : ''}" data-value="${esc(opt.value)}" data-index="${idx}" role="option" aria-selected="${isSelected}" tabindex="-1">
+            <span class="option-label">${esc(opt.label || opt.value)}</span>
+            <span class="option-check" aria-hidden="true">
+              <svg class="icon icon-sm" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>
+            </span>
+          </div>
+        `;
+      }).join('');
       this.container.innerHTML = `
         <div class="custom-dropdown-wrap" id="wrap_${this.id}">
           <button type="button" class="custom-dropdown-trigger" id="trigger_${this.id}" aria-haspopup="listbox" aria-expanded="false" aria-label="${esc(this.ariaLabel)}">
             <span class="custom-dropdown-label">${esc(displayLabel)}</span>
             <svg class="icon icon-sm chevron-icon" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"></polyline></svg>
           </button>
-          <div class="custom-dropdown-menu ${this.align === 'right' ? 'align-right' : ''}" id="menu_${this.id}" role="listbox" ${this.multiple ? 'aria-multiselectable="true"' : ''} aria-label="${esc(this.ariaLabel)}" tabindex="-1">
-            ${this.options.map((opt, idx) => {
-              const isSelected = this.multiple ? this.values.includes(String(opt.value)) : String(opt.value) === String(this.value);
-              return `
-                <div class="custom-dropdown-option ${isSelected ? 'selected' : ''}" data-value="${esc(opt.value)}" data-index="${idx}" role="option" aria-selected="${isSelected}" tabindex="-1">
-                  <span class="option-label">${esc(opt.label || opt.value)}</span>
-                  <span class="option-check" aria-hidden="true">
-                    <svg class="icon icon-sm" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>
-                  </span>
-                </div>
-              `;
-            }).join('')}
+          <div class="custom-dropdown-menu ${this.align === 'right' ? 'align-right' : ''} ${this.searchable ? 'is-searchable' : ''}" id="menu_${this.id}" role="${this.searchable ? 'group' : 'listbox'}" ${this.multiple && !this.searchable ? 'aria-multiselectable="true"' : ''} aria-label="${esc(this.ariaLabel)}" tabindex="-1">
+            ${this.searchable ? `<input type="search" class="custom-dropdown-search" id="search_${this.id}" value="${esc(this.searchQuery)}" placeholder="Search role categories" aria-label="Search role categories" autocomplete="off" dir="ltr" spellcheck="false">` : ''}
+            ${this.searchable ? `<div class="custom-dropdown-options" id="options_${this.id}" role="listbox" aria-label="${esc(this.ariaLabel)}" ${this.multiple ? 'aria-multiselectable="true"' : ''}>${optionsMarkup}</div><div class="custom-dropdown-empty" id="empty_${this.id}" role="status" hidden>No role categories found.</div>` : optionsMarkup}
           </div>
         </div>
       `;
@@ -311,6 +315,11 @@
       this.triggerEl = this.container.querySelector('.custom-dropdown-trigger');
       this.menuEl = this.container.querySelector('.custom-dropdown-menu');
       this.optionEls = Array.from(this.container.querySelectorAll('.custom-dropdown-option'));
+      this.visibleOptionEls = this.optionEls;
+      this.searchInput = this.container.querySelector('.custom-dropdown-search');
+      this.emptyMessageEl = this.container.querySelector('.custom-dropdown-empty');
+
+      if (this.searchable) this.filterOptions();
 
       if (this.minWidth) {
         this.menuEl.style.minWidth = this.minWidth;
@@ -345,18 +354,27 @@
         }
       });
 
+      this.searchInput?.addEventListener('input', () => {
+        this.searchQuery = this.searchInput.value;
+        this.filterOptions();
+        this.focusedIndex = -1;
+      });
+
       this.menuEl.addEventListener('keydown', (e) => {
+        if (e.target === this.searchInput && e.key === ' ') return;
         if (e.key === 'ArrowDown') {
           e.preventDefault();
-          this.focusNext();
+          if (e.target === this.searchInput && this.focusedIndex < 0) this.focusFirstOrSelected();
+          else this.focusNext();
         } else if (e.key === 'ArrowUp') {
           e.preventDefault();
-          this.focusPrev();
+          if (e.target === this.searchInput && this.focusedIndex < 0) this.focusLastOrSelected();
+          else this.focusPrev();
         } else if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
-          if (this.focusedIndex >= 0 && this.optionEls[this.focusedIndex]) {
-            this.selectValue(this.optionEls[this.focusedIndex].dataset.value);
-          }
+          if (e.target === this.searchInput && this.focusedIndex < 0) this.focusFirstOrSelected();
+          const focusedOption = this.visibleOptionEls[this.focusedIndex];
+          if (focusedOption) this.selectValue(focusedOption.dataset.value);
         } else if (e.key === 'Escape' || e.key === 'Tab') {
           this.close();
           this.triggerEl.focus();
@@ -380,6 +398,7 @@
       if (rect.right > window.innerWidth - 10) {
         this.menuEl.classList.add('align-right');
       }
+      if (this.searchInput) this.searchInput.focus();
     }
 
     close() {
@@ -388,6 +407,11 @@
       this.triggerEl.setAttribute('aria-expanded', 'false');
       this.menuEl.classList.remove('is-open');
       this.focusedIndex = -1;
+      if (this.searchInput && this.searchQuery) {
+        this.searchQuery = '';
+        this.searchInput.value = '';
+        this.filterOptions();
+      }
     }
 
     toggle() {
@@ -429,6 +453,18 @@
 
     getValue() {
       return this.value;
+    }
+
+    filterOptions() {
+      if (!this.searchable) return;
+      const query = this.searchQuery.trim().toLocaleLowerCase();
+      this.visibleOptionEls = this.optionEls.filter(option => {
+        const matches = option.querySelector('.option-label').textContent.toLocaleLowerCase().includes(query);
+        option.style.display = matches ? '' : 'none';
+        return matches;
+      });
+      if (this.emptyMessageEl) this.emptyMessageEl.hidden = this.visibleOptionEls.length > 0;
+      if (this.focusedIndex >= this.visibleOptionEls.length) this.focusedIndex = -1;
     }
 
     setOptions(options, selectedValue) {
@@ -478,33 +514,31 @@
     }
 
     focusFirstOrSelected() {
-      const selIdx = this.options.findIndex(o => this.multiple ? this.values.includes(String(o.value)) : String(o.value) === String(this.value));
-      this.focusedIndex = selIdx >= 0 ? selIdx : 0;
+      const selIdx = this.visibleOptionEls.findIndex(el => this.multiple ? this.values.includes(String(el.dataset.value)) : String(el.dataset.value) === String(this.value));
+      this.focusedIndex = selIdx >= 0 ? selIdx : (this.visibleOptionEls.length ? 0 : -1);
       this.focusIndex(this.focusedIndex);
     }
 
     focusLastOrSelected() {
-      const selIdx = this.options.findIndex(o => this.multiple ? this.values.includes(String(o.value)) : String(o.value) === String(this.value));
-      this.focusedIndex = selIdx >= 0 ? selIdx : this.options.length - 1;
+      const selIdx = this.visibleOptionEls.findIndex(el => this.multiple ? this.values.includes(String(el.dataset.value)) : String(el.dataset.value) === String(this.value));
+      this.focusedIndex = selIdx >= 0 ? selIdx : this.visibleOptionEls.length - 1;
       this.focusIndex(this.focusedIndex);
     }
 
     focusNext() {
-      if (this.options.length === 0) return;
-      this.focusedIndex = (this.focusedIndex + 1) % this.options.length;
+      if (this.visibleOptionEls.length === 0) return;
+      this.focusedIndex = (this.focusedIndex + 1) % this.visibleOptionEls.length;
       this.focusIndex(this.focusedIndex);
     }
 
     focusPrev() {
-      if (this.options.length === 0) return;
-      this.focusedIndex = (this.focusedIndex - 1 + this.options.length) % this.options.length;
+      if (this.visibleOptionEls.length === 0) return;
+      this.focusedIndex = (this.focusedIndex - 1 + this.visibleOptionEls.length) % this.visibleOptionEls.length;
       this.focusIndex(this.focusedIndex);
     }
 
     focusIndex(idx) {
-      if (this.optionEls[idx]) {
-        this.optionEls[idx].focus();
-      }
+      this.visibleOptionEls[idx]?.focus();
     }
   }
 
@@ -5351,6 +5385,7 @@
       id: 'roleCategoryFilter',
       ariaLabel: 'Filter by role category',
       multiple: true,
+      searchable: true,
       options: [
         ...['Backend', 'Frontend', 'Full Stack', 'Mobile', 'Engineering', 'Data & AI', 'DevOps & SRE', 'QA & Testing', 'Security', 'Product', 'Design', 'Sales', 'Marketing', 'Customer Success', 'Business & Finance', 'Operations', 'HR & Recruiting', 'Support', 'Research', 'Other'].map(value => ({ value, label: value })),
       ],
