@@ -333,6 +333,23 @@ class JobsFeedQueryTests(TestCase):
             radar.jobs(user=self.member, all_time=True, role_category="Backend||invalid")
         self.assertEqual(error.exception.status_code, 422)
 
+    def test_role_filter_uses_the_same_title_category_shown_on_job_cards(self):
+        with radar.connect_sqlite(radar.DB_PATH) as conn:
+            conn.execute(
+                "UPDATE jobs SET title='Survey Programmer', description=?, source_owner_user_id=? WHERE id=2",
+                (
+                    "Build backend services with Python, APIs, databases, and cloud systems.",
+                    self.member["id"],
+                ),
+            )
+
+        backend_jobs = radar.jobs(user=self.member, all_time=True, role_category="Backend")
+        software_jobs = radar.jobs(user=self.member, all_time=True, role_category="Software Development")
+
+        self.assertNotIn(2, {job["id"] for job in backend_jobs["jobs"]})
+        survey_job = next(job for job in software_jobs["jobs"] if job["id"] == 2)
+        self.assertEqual(survey_job["role_category"], "Software Development")
+
     def test_admin_added_category_is_available_and_filters_matching_job_titles(self):
         profile_taxonomy.init_schema(
             radar.DB_PATH, radar._JOB_ROLE_CATEGORIES, radar.resume_parser.SKILLS,

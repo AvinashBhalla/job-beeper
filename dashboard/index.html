@@ -8,7 +8,7 @@
   <link rel="icon" type="image/svg+xml" href="/dashboard/favicon.svg?v=20261202">
   <script defer src="/dashboard/posthog.js?v=posthog-async-20261202"></script>
   <title>Break-up — Opportunity Radar</title>
-  <link rel="stylesheet" href="/dashboard/styles.css?v=location-menu-overflow-20261205">
+  <link rel="stylesheet" href="/dashboard/styles.css?v=feed-role-filter-loading-20261205">
   <link id="onboardingStylesheet" rel="stylesheet" href="/dashboard/onboarding.css?v=onboarding-recovery-20261202-perf" media="print">
 </head>
 
@@ -314,6 +314,9 @@
               </div>
               <nav class="feed-pagination" id="feedPagination" aria-label="Job feed pages" hidden>
                 <span id="feedCountText">Showing <b>0</b> jobs</span>
+                <span id="feedLoadingState" class="feed-loading-state" role="status" aria-live="polite" hidden>
+                  <span class="feed-loading-indicator" aria-hidden="true"></span>Updating results…
+                </span>
                 <div class="feed-pagination-controls">
                   <button type="button" class="btn-action-secondary" id="previousJobsPageBtn" disabled>Previous</button>
                   <span id="feedPageLabel" aria-live="polite">Page 1 of 1</span>
@@ -1097,7 +1100,7 @@
 
   <script defer src="/dashboard/auth.js?v=clerk-prefetch-20261202-perf"></script>
   <script defer src="/dashboard/onboarding.js?v=career-evidence-20261203"></script>
-  <script defer src="/dashboard/app.js?v=location-menu-overflow-20261205"></script>
+  <script defer src="/dashboard/app.js?v=feed-role-filter-loading-20261205"></script>
 </body>
 
 </html>

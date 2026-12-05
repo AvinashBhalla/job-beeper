@@ -75,6 +75,7 @@
   const linkedinDetailRequests = new Set();
   let jobsFeedRequest;
   let jobsSearchTimer;
+  let jobsFeedFilterTimer;
   let dailySummaryRequest;
   let signingOut = false;
   let appliedJobsReady;
@@ -4169,8 +4170,18 @@
   function cancelJobsFeed() {
     clearTimeout(jobsSearchTimer);
     jobsSearchTimer = null;
+    clearTimeout(jobsFeedFilterTimer);
+    jobsFeedFilterTimer = null;
     jobsFeedRequest?.controller.abort();
     jobsFeedRequest = null;
+  }
+
+  function scheduleJobsFeed(options) {
+    clearTimeout(jobsFeedFilterTimer);
+    jobsFeedFilterTimer = window.setTimeout(() => {
+      jobsFeedFilterTimer = null;
+      void loadJobsFeed(options);
+    }, 250);
   }
 
   function syncFeedViewButtons() {
@@ -4226,6 +4237,7 @@
     refreshBtn?.classList.add('is-loading');
     if (!state.pagination) renderFeedLoading();
     else setFeedRefreshing(true);
+    renderActiveFiltersBar();
 
     try {
       const jobsData = await request.promise;
@@ -4261,7 +4273,7 @@
         showToast(state.pagination
           ? (preferencesSaved
             ? 'Preferences were saved, but jobs could not be refreshed. Showing the last loaded jobs.'
-            : 'Sync failed. Showing the last loaded jobs.')
+            : 'Could not update jobs. Showing the last loaded results.')
           : (preferencesSaved
             ? 'Preferences were saved, but live jobs are unavailable. Try Sync again.'
             : 'Live jobs are unavailable. Try Sync again.'), 'error', 6000);
@@ -4277,9 +4289,13 @@
 
   function setFeedRefreshing(isRefreshing) {
     const container = $('jobsListContainer');
-    if (!container) return;
-    container.classList.toggle('is-loading-results', isRefreshing);
-    container.setAttribute('aria-busy', String(isRefreshing));
+    if (container) {
+      container.classList.toggle('is-loading-results', isRefreshing);
+      container.setAttribute('aria-busy', String(isRefreshing));
+    }
+    const status = $('feedLoadingState');
+    if (status) status.hidden = !isRefreshing;
+    $('feedPagination')?.setAttribute('aria-busy', String(isRefreshing));
   }
 
   function renderFeedLoading() {
@@ -5397,7 +5413,8 @@
       onChange: value => {
         state.filters.roleCategory = value;
         state.feedPage = 1;
-        loadJobsFeed();
+        renderActiveFiltersBar();
+        scheduleJobsFeed();
       },
     });
 
@@ -5429,7 +5446,8 @@
         state.filters.locations = locations;
         state.filters.workModes = workModes;
         state.feedPage = 1;
-        loadJobsFeed();
+        renderActiveFiltersBar();
+        scheduleJobsFeed();
       },
       onOpen: () => {
         if (!locationOptionsLoadedAt || Date.now() - locationOptionsLoadedAt >= 300_000) {

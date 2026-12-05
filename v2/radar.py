@@ -15205,7 +15205,7 @@ def _add_feed_role_category_filter(conditions: list[str], params: dict, selected
             key = f"role_category_{index}"
             params[key] = category
             placeholders.append(f":{key}")
-        conditions.append(f"feed_role_category(j.title, j.description, j.source_details_json) IN ({', '.join(placeholders)})")
+        conditions.append(f"feed_role_category(j.title) IN ({', '.join(placeholders)})")
 
 
 def _role_category_matches(category: str, selected: list[str]) -> bool:
@@ -15540,11 +15540,8 @@ def jobs(
         if work_modes:
             conn.create_function("feed_work_mode", 3, _feed_work_mode, deterministic=True)
         conn.create_function(
-            "feed_role_category", 3,
-            lambda title, description, source_details: _feed_role_category(
-                title, role_categories,
-                description=_role_classification_evidence(source_details, description),
-            ),
+            "feed_role_category", 1,
+            lambda title: _feed_role_category(title, role_categories),
             deterministic=True,
         )
         # Keep the count, page IDs and details on the same snapshot while ingestion writes.
