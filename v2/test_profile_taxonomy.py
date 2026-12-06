@@ -39,6 +39,41 @@ class ProfileTaxonomyRequestTests(unittest.TestCase):
             profile_taxonomy._BUILTIN_LABELS = builtin_labels
         return db_path
 
+    def test_builtin_role_signals_cover_every_canonical_category(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = Path(directory) / "role-signals.db"
+            with patch.object(profile_taxonomy, "_import_gazetteer"):
+                profile_taxonomy.init_schema(db_path, radar._JOB_ROLE_CATEGORIES, [])
+
+            builtin_signals = profile_taxonomy.list_role_category_signals(db_path)["builtin_signals"]
+            self.assertEqual(
+                {item["category"] for item in builtin_signals},
+                set(profile_taxonomy._DEFAULT_ROLE_CATEGORY_SIGNALS),
+            )
+            for category, kinds in profile_taxonomy._DEFAULT_ROLE_CATEGORY_SIGNALS.items():
+                with self.subTest(category=category):
+                    category_signals = [item for item in builtin_signals if item["category"] == category]
+                    self.assertTrue(all(item["active"] for item in category_signals))
+                    self.assertEqual(
+                        {item["kind"] for item in category_signals},
+                        {kind for kind, values in kinds.items() if values},
+                    )
+
+    def test_generic_engineering_fallback_stops_after_category_customization(self):
+        categories = ["Engineering (Unspecified)", "Other"]
+
+        self.assertEqual(
+            radar._feed_role_categories("Staff Engineer", categories=categories),
+            ["Engineering (Unspecified)"],
+        )
+        self.assertEqual(
+            radar._feed_role_categories(
+                "Staff Engineer", categories=categories,
+                overridden_categories=["Engineering (Unspecified)"],
+            ),
+            ["Other"],
+        )
+
     def test_location_search_ranks_exact_country_and_descendants_before_substring_matches(self):
         db_path = self._empty_location_catalog()
         india = profile_taxonomy.add_item(db_path, "location", "India")

@@ -565,9 +565,12 @@ def _merge_config(defaults: dict[str, Any], current: dict[str, Any]) -> dict[str
         merged.setdefault("poll_seconds", {})["theirstack_api"] = int(
             defaults.get("poll_seconds", {}).get("theirstack_api", 900) or 900
         )
-    # Version 28 balances search queries across professions without changing
-    # provider cadence, caps, or source enablement.
+    # Version 28 balanced the existing searches. Version 29 broadens the
+    # repository-owned title families while preserving provider cadence/caps.
     if current_version < 28 <= default_version:
+        for key in ("linkedin_queries", "naukri_queries", "discovery_job_titles"):
+            merged[key] = json.loads(json.dumps(defaults.get(key, [])))
+    if current_version < 29 <= default_version:
         for key in ("linkedin_queries", "naukri_queries", "discovery_job_titles"):
             merged[key] = json.loads(json.dumps(defaults.get(key, [])))
     return merged
@@ -12007,7 +12010,39 @@ def delete_admin_role_title_mapping(mapping_id: str, background_tasks: Backgroun
 
 @app.get("/api/admin/profile-taxonomy/role-signals", dependencies=[Depends(require_admin)])
 def read_admin_role_category_signals():
-    return profile_taxonomy.list_role_category_signals(DB_PATH)
+    data = profile_taxonomy.list_role_category_signals(DB_PATH)
+    overridden = {
+        item["label"].casefold() for item in data["categories"] if item["configured"]
+    }
+    data["legacy_category_children"] = {
+        label: [
+            category for category in _JOB_ROLE_CATEGORIES
+            if category.casefold() in {child.casefold() for child in children}
+        ]
+        for label, children in _LEGACY_ROLE_CATEGORY_CHILDREN.items()
+    }
+    data["classifier_fallbacks"] = {
+        "title_patterns": [
+            {"category": category, "pattern": pattern, "active": category.casefold() not in overridden}
+            for category, pattern in _ROLE_TITLE_RULES
+        ],
+        "description_evidence": [
+            {"category": category, "weight": weight, "pattern": pattern,
+             "active": category.casefold() not in overridden}
+            for category, evidence in _ROLE_DESCRIPTION_EVIDENCE.items()
+            for weight, pattern in evidence
+        ],
+        "category_name_matching": [
+            {"category": category, "active": category.casefold() not in overridden}
+            for category in _JOB_ROLE_CATEGORIES
+            if category.casefold() != "other" and category.casefold() not in _LEGACY_JOB_ROLE_CATEGORIES
+        ],
+        "generic_engineering_fallback": {
+            "pattern": r"\b(engineer|engineering)\b",
+            "active": "engineering (unspecified)" not in overridden,
+        },
+    }
+    return data
 
 
 @app.post("/api/admin/profile-taxonomy/role-signals", dependencies=[Depends(require_admin)])
@@ -15524,7 +15559,11 @@ def _feed_role_category_patterns(
         r"admin|lead|director|professional|representative|agent|assistant|operator|worker|"
         r"advisor|adviser|clerk|support)\b"
     )
-    return enabled_categories, mappings, signals, specific, title_rules, description_rules, vague_title
+    generic_engineering_fallback = "engineering (unspecified)" not in overrides
+    return (
+        enabled_categories, mappings, signals, specific, title_rules,
+        description_rules, vague_title, generic_engineering_fallback,
+    )
 
 
 def _feed_role_category(
@@ -15584,7 +15623,8 @@ def _feed_role_category_context_for_filter(
     selected_categories: list[str],
 ) -> tuple[Any, set[str]]:
     """Preselect category rules once instead of rescanning the full taxonomy per job."""
-    enabled_categories, mappings, signals, specific, title_rules, description_rules, vague_title = compiled_patterns
+    (enabled_categories, mappings, signals, specific, title_rules,
+     description_rules, vague_title, generic_engineering_fallback) = compiled_patterns
     relevant_categories = {
         label for label in enabled_categories.values()
         if any(_role_category_matches(label, [selected]) for selected in selected_categories)
@@ -15598,6 +15638,7 @@ def _feed_role_category_context_for_filter(
             tuple(rule for rule in title_rules if rule[0] in relevant_categories),
             tuple(rule for rule in description_rules if rule[0] in relevant_categories),
             vague_title,
+            generic_engineering_fallback,
         ),
         relevant_categories,
     )
@@ -15632,7 +15673,8 @@ def _feed_role_categories_for_context(
         r"[^a-z0-9+#./ -]+", " ", structured_evidence.casefold(),
     )
     structured_evidence = re.sub(r"\s+", " ", structured_evidence).strip()
-    enabled_categories, mappings, signals, specific, title_rules, description_rules, vague_title = compiled_patterns
+    (enabled_categories, mappings, signals, specific, title_rules,
+     description_rules, vague_title, generic_engineering_fallback) = compiled_patterns
     relevant_categories = None
     if category_filter:
         relevant_categories = category_filter if isinstance(category_filter, set) else {
@@ -15692,7 +15734,8 @@ def _feed_role_categories_for_context(
     # identify an occupation family by themselves. Keep them discoverable as
     # unclassified unless the title at least establishes engineering work.
     engineering_unspecified = enabled_categories.get("engineering (unspecified)", "")
-    if not matches and engineering_unspecified and relevant(engineering_unspecified) and re.search(r"\b(engineer|engineering)\b", value):
+    if (generic_engineering_fallback and not matches and engineering_unspecified
+            and relevant(engineering_unspecified) and re.search(r"\b(engineer|engineering)\b", value)):
         add(engineering_unspecified)
     return matches or [enabled_categories.get("other", "Other")]
 

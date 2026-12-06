@@ -1835,22 +1835,78 @@
       ).join('');
       if (categories.some(item => item.id === currentId && item.enabled)) categorySelect.value = currentId;
       const categoryId = categorySelect.value;
-      const signals = (Array.isArray(data.signals) ? data.signals : [])
-        .filter(item => item.category_id === categoryId)
-        .map(item => ({ ...item, legacy: false }));
-      const legacy = (Array.isArray(data.legacy_title_mappings) ? data.legacy_title_mappings : [])
-        .filter(item => item.category_id === categoryId)
-        .map(item => ({ ...item, kind: 'title', legacy: true }));
-      const rows = [...signals, ...legacy];
-      mount.innerHTML = rows.length ? rows.map(item => `
-        <article class="taxonomy-admin-row" data-role-signal-id="${esc(item.id)}" data-legacy="${item.legacy ? 'true' : 'false'}">
-          <div class="taxonomy-admin-item-meta"><strong>${esc(item.kind === 'title' ? 'Title' : item.kind === 'skill' ? 'Skill' : 'Keyword')}</strong><small>${esc(item.value || item.title)}</small></div>
-          <div class="taxonomy-admin-item-actions"><button class="btn-pill btn-pill-secondary" type="button" data-role-signal-delete="${esc(item.id)}">Remove</button></div>
-        </article>`).join('') : '<div class="taxonomy-admin-empty">No criteria configured. Add a signal to use it for this category.</div>';
       const selectedCategory = categories.find(item => item.id === categoryId);
+      const inheritedLabels = data.legacy_category_children?.[selectedCategory?.label?.toLowerCase()] || [];
+      const inherited = new Set(inheritedLabels.map(label => label.toLowerCase()));
+      const appliesToCategory = item => item.category_id === categoryId
+        || inherited.has(String(item.category || '').toLowerCase());
+      const builtinSignals = (Array.isArray(data.builtin_signals) ? data.builtin_signals : []).filter(appliesToCategory);
+      const builtinKeys = new Set(builtinSignals.map(item => `${item.category_id}|${item.kind}|${item.value.toLowerCase()}`));
+      const activeSignals = (Array.isArray(data.signals) ? data.signals : []).filter(appliesToCategory);
+      const activeBuiltins = activeSignals.filter(item => builtinKeys.has(`${item.category_id}|${item.kind}|${item.value.toLowerCase()}`));
+      const customSignals = activeSignals.filter(item => !builtinKeys.has(`${item.category_id}|${item.kind}|${item.value.toLowerCase()}`));
+      const legacy = (Array.isArray(data.legacy_title_mappings) ? data.legacy_title_mappings : [])
+        .filter(item => item.category_id === categoryId || inherited.has(String(item.category || '').toLowerCase()))
+        .map(item => ({ ...item, kind: 'title', legacy: true }));
+      const customRows = [...customSignals, ...legacy];
+      const editable = !inheritedLabels.length;
+      const addForm = $('roleSignalAddForm');
+      if (addForm) addForm.hidden = !editable;
+      const inheritedNotice = $('roleSignalInheritedNotice');
+      if (inheritedNotice) {
+        inheritedNotice.hidden = !inheritedLabels.length;
+        inheritedNotice.textContent = inheritedLabels.length
+          ? `This compatibility category inherits rules from ${inheritedLabels.join(' and ')}. Choose one of those categories above to edit its criteria.`
+          : '';
+      }
+      const explicitBuiltinRows = builtinSignals.length ? builtinSignals.map(item => `
+        <article class="taxonomy-admin-row ${item.active ? '' : 'is-inactive'}">
+          <div class="taxonomy-admin-item-meta"><strong>${esc(item.kind === 'title' ? 'Built-in title' : item.kind === 'skill' ? 'Built-in skill' : 'Built-in keyword')}${inheritedLabels.length ? ` · ${esc(item.category)}` : ''}</strong><small>${esc(item.value)}</small></div>
+          <div class="taxonomy-admin-item-actions"><small>${item.active ? 'Active' : 'Reference only'}</small>${item.id && editable ? `<button class="btn-pill btn-pill-secondary" type="button" data-role-signal-delete="${esc(item.id)}">Remove</button>` : ''}</div>
+        </article>`).join('') : '<div class="taxonomy-admin-empty">No explicit built-in signals for this category.</div>';
+      const fallbacks = data.classifier_fallbacks || {};
+      const appliesToSelected = item => inherited.has(item.category.toLowerCase())
+        || item.category.toLowerCase() === selectedCategory?.label?.toLowerCase();
+      const fallbackRows = [
+        ...(fallbacks.title_patterns || []).filter(appliesToSelected)
+          .map(item => ({ label: 'Title pattern', item, detail: item.pattern })),
+        ...(fallbacks.description_evidence || []).filter(appliesToSelected)
+          .map(item => ({ label: `Description evidence · weight ${item.weight}`, item, detail: item.pattern })),
+        ...(fallbacks.category_name_matching || []).filter(appliesToSelected)
+          .map(item => ({ label: 'Category-name fallback', item, detail: `Posting title contains “${item.category}”` })),
+      ];
+      if (selectedCategory?.label === 'Engineering (Unspecified)') {
+        fallbackRows.push({
+          label: 'Generic engineering fallback',
+          item: fallbacks.generic_engineering_fallback || { active: true },
+          detail: 'If no category matched and the title contains “engineer” or “engineering”, assign Engineering (Unspecified).',
+        });
+      }
+      const fallbackMarkup = fallbackRows.length ? fallbackRows.map(row => `
+        <article class="taxonomy-admin-row ${row.item.active ? '' : 'is-inactive'}">
+          <div class="taxonomy-admin-item-meta"><strong>${esc(row.label)}${inheritedLabels.length ? ` · ${esc(row.item.category || '')}` : ''}</strong><small>${esc(row.detail)}</small></div>
+          <div class="taxonomy-admin-item-actions"><small>${row.item.active ? 'Active' : 'Disabled by custom criteria'}</small></div>
+        </article>`).join('') : '<div class="taxonomy-admin-empty">No code-based fallback rules for this category.</div>';
+      const customMarkup = customRows.length ? customRows.map(item => `
+        <article class="taxonomy-admin-row" data-role-signal-id="${esc(item.id)}" data-legacy="${item.legacy ? 'true' : 'false'}">
+          <div class="taxonomy-admin-item-meta"><strong>${esc(item.kind === 'title' ? 'Custom title' : item.kind === 'skill' ? 'Custom skill' : 'Custom keyword')}${inheritedLabels.length ? ` · ${esc(item.category)}` : ''}</strong><small>${esc(item.value || item.title)}</small></div>
+          <div class="taxonomy-admin-item-actions">${editable ? `<button class="btn-pill btn-pill-secondary" type="button" data-role-signal-delete="${esc(item.id)}">Remove</button>` : '<small>Inherited</small>'}</div>
+        </article>`).join('') : '<div class="taxonomy-admin-empty">No custom criteria configured.</div>';
+      mount.innerHTML = `
+        <section class="taxonomy-role-signal-group">
+          <h4>Built-in rules</h4>
+          <p class="form-help-text">Explicit built-in signals and code-based classifier rules. Inactive items are shown for reference.</p>
+          ${explicitBuiltinRows}${fallbackMarkup}
+        </section>
+        <section class="taxonomy-role-signal-group">
+          <h4>Custom criteria</h4>
+          ${customMarkup}
+        </section>`;
       const restore = $('roleSignalRestore');
-      if (restore) restore.hidden = !selectedCategory?.configured;
-      if (status) status.textContent = `${rows.length} criteria for ${selectedCategory?.label || 'this category'}${selectedCategory?.configured ? ' · custom criteria active' : ' · built-in rules active until you edit criteria'}.`;
+      if (restore) restore.hidden = !selectedCategory?.configured || !editable;
+      if (status) status.textContent = inheritedLabels.length
+        ? `${builtinSignals.length + fallbackRows.length} built-in rules inherited for ${selectedCategory?.label || 'this category'}.`
+        : `${activeBuiltins.length} built-in signals active · ${customRows.length} custom criteria for ${selectedCategory?.label || 'this category'}${selectedCategory?.configured ? ' · code-based fallbacks disabled' : ''}.`;
     } catch (error) {
       if (status) status.textContent = error.message || 'Category criteria could not be loaded.';
       mount.replaceChildren();
@@ -2208,7 +2264,7 @@
     renderActiveFiltersBar();
 
     if (jobs.length === 0) {
-      if (state.personalizationPending) {
+      if (state.personalizationPending && !hiringPostsView) {
         container.innerHTML = `
           <div class="feed-personalization-wait" role="status" aria-live="polite">
             <span class="feed-personalization-spinner" aria-hidden="true"></span>
@@ -4389,7 +4445,7 @@
       if (!jobsData) { window.location.reload(); return; }
 
       state.personalizationPending = jobsData.personalization_pending === true;
-      if (state.personalizationPending && personalizationPollCount < 60) {
+      if (state.personalizationPending && state.activeSection !== 'hiringPostsSection' && personalizationPollCount < 60) {
         const pollDelay = Math.min(5000 * (personalizationPollCount + 1), 30000);
         personalizationPollCount += 1;
         personalizationPollTimer = window.setTimeout(() => {
@@ -5509,7 +5565,7 @@
         if ($('roleSignalStatus')) $('roleSignalStatus').textContent = error.message || 'Criterion could not be saved.';
       }
     });
-    $('roleSignalItems')?.addEventListener('click', async event => {
+    document.querySelector('.taxonomy-role-signal-editor')?.addEventListener('click', async event => {
       const button = event.target.closest('[data-role-signal-delete]');
       if (!button) return;
       button.disabled = true;

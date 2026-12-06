@@ -8,7 +8,7 @@
   <link rel="icon" type="image/svg+xml" href="/dashboard/favicon.svg?v=20261202">
   <script defer src="/dashboard/posthog.js?v=posthog-async-20261202"></script>
   <title>Break-up — Opportunity Radar</title>
-  <link rel="stylesheet" href="/dashboard/styles.css?v=hiring-posts-20261207">
+  <link rel="stylesheet" href="/dashboard/styles.css?v=builtin-role-signals-20261207">
   <link id="onboardingStylesheet" rel="stylesheet" href="/dashboard/onboarding.css?v=role-suggestions-20261206" media="print">
 </head>
 
@@ -829,7 +829,7 @@
                 <div id="taxonomyAdminItems" class="taxonomy-admin-items" aria-live="polite"></div>
                 <section class="taxonomy-role-signal-editor" aria-labelledby="roleSignalHeading">
                   <h3 id="roleSignalHeading">Job category matching criteria</h3>
-                  <p class="form-help-text">Titles match the posting title, skills match extracted job skills, and keywords match the title or job description. Any one signal assigns the category, and one job can belong to multiple categories. Editing a category here makes its listed criteria authoritative for existing and newly discovered jobs.</p>
+                  <p class="form-help-text">Titles match posting titles, skills match extracted job skills or descriptions, and keywords match titles or job descriptions. Any one signal can assign a category, and jobs may match multiple categories. Built-in criteria and classifier fallbacks are listed below. Adding or removing a criterion customizes that category and disables its legacy fallback rules.</p>
                   <label class="form-field-group" for="roleSignalCategory"><span class="form-field-label">Category</span>
                     <select id="roleSignalCategory" class="number-field-input"></select>
                   </label>
@@ -839,6 +839,7 @@
                     <button class="btn-pill btn-pill-primary" type="submit">Add criterion</button>
                   </form>
                   <p id="roleSignalStatus" class="form-help-text" role="status" aria-live="polite">Loading criteria…</p>
+                  <p id="roleSignalInheritedNotice" class="form-help-text" hidden></p>
                   <button id="roleSignalRestore" class="btn-pill btn-pill-secondary" type="button" hidden>Restore built-in rules</button>
                   <div id="roleSignalItems" class="taxonomy-admin-items" aria-live="polite"></div>
                 </section>
@@ -1113,7 +1114,7 @@
   <script defer src="/dashboard/auth.js?v=clerk-prefetch-20261202-perf"></script>
   <script defer src="/dashboard/location-catalog.js?v=onboarding-location-cache-20261206"></script>
   <script defer src="/dashboard/onboarding.js?v=role-suggestions-20261206"></script>
-  <script defer src="/dashboard/app.js?v=feed-status-isolation-20261207"></script>
+  <script defer src="/dashboard/app.js?v=role-rules-post-empty-state-20261207"></script>
 </body>
 
 </html>

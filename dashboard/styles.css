@@ -3321,6 +3321,10 @@ body.user-ready #userWorkspace {
 .taxonomy-role-signal-editor h3,
 .taxonomy-role-signal-editor p { margin: 0; }
 .taxonomy-role-signal-editor > .form-field-group { max-width: 460px; }
+.taxonomy-role-signal-group { display: grid; gap: var(--space-8); }
+.taxonomy-role-signal-group h4 { margin: 0; color: var(--text-primary); }
+.taxonomy-role-signal-group .form-help-text { margin: 0; }
+.taxonomy-admin-row.is-inactive { opacity: .62; }
 #roleSignalAddForm { grid-template-columns: minmax(120px, .35fr) minmax(0, 1fr) auto; }
 @media (max-width: 700px) {
   #roleSignalAddForm { grid-template-columns: minmax(0, 1fr); }

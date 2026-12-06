@@ -193,7 +193,363 @@ _DEFAULT_ROLE_CATEGORY_SIGNALS = {
         "skill": ["retail operations", "hospitality", "food service", "merchandising", "point of sale", "guest services"],
         "keyword": ["hotel operations", "restaurant operations", "front of house", "retail store"],
     },
+    "Full Stack": {
+        "title": ["full stack developer", "full-stack developer", "full stack engineer", "full-stack engineer", "full stack software engineer", "full stack web developer", "full stack application developer", "fullstack developer"],
+        "skill": ["full-stack development", "end-to-end web development", "frontend and backend development", "client-server application development", "full-stack web applications", "REST API and UI integration", "database-backed application development", "web application architecture"],
+        "keyword": ["own the frontend and backend", "end-to-end application development", "full stack product development", "full-stack web application", "frontend-to-backend integration", "complete web application lifecycle"],
+    },
+    "IT Support & Systems Administration": {
+        "title": ["IT support specialist", "IT support analyst", "help desk technician", "helpdesk analyst", "service desk analyst", "desktop support technician", "systems administrator", "system administrator", "IT systems administrator", "endpoint administrator", "IT operations specialist"],
+        "skill": ["IT service management", "ITIL", "ServiceNow", "Active Directory", "Microsoft 365 administration", "Microsoft Intune", "SCCM", "endpoint management", "desktop troubleshooting", "Windows Server administration", "user provisioning", "ticketing systems"],
+        "keyword": ["service desk support", "incident and request management", "end-user computing support", "hardware and software troubleshooting", "endpoint deployment", "account provisioning and access support", "IT asset management"],
+    },
+    "Network Engineering": {
+        "title": ["network engineer", "network administrator", "network operations engineer", "network security engineer", "wireless network engineer", "NOC engineer", "telecommunications engineer", "network infrastructure engineer", "network architect"],
+        "skill": ["TCP/IP", "routing and switching", "BGP", "OSPF", "VLAN", "DNS and DHCP", "Cisco networking", "Juniper networking", "SD-WAN", "firewall administration", "wireless networking", "network monitoring"],
+        "keyword": ["network infrastructure operations", "network capacity planning", "LAN and WAN design", "network outage troubleshooting", "data center networking", "network traffic analysis", "telecommunications network operations"],
+    },
+    "Database Administration": {
+        "title": ["database administrator", "database engineer", "database operations engineer", "SQL Server DBA", "Oracle DBA", "PostgreSQL DBA", "MySQL DBA", "database reliability engineer", "database platform engineer", "database developer"],
+        "skill": ["database administration", "SQL performance tuning", "query optimization", "database backup and recovery", "database replication", "database high availability", "PostgreSQL administration", "Oracle Database administration", "Microsoft SQL Server administration", "MySQL administration", "database migration", "database security"],
+        "keyword": ["database performance monitoring", "database backup strategy", "disaster recovery for databases", "database replication and failover", "database schema management", "SQL query tuning", "production database operations"],
+    },
+    "Civil Engineering": {
+        "title": ["civil engineer", "structural engineer", "geotechnical engineer", "transportation engineer", "highway engineer", "water resources engineer", "drainage engineer", "site civil engineer", "bridge engineer", "civil design engineer", "land development engineer"],
+        "skill": ["structural analysis", "geotechnical engineering", "roadway design", "highway design", "stormwater management", "water resources engineering", "AutoCAD Civil 3D", "site grading", "building codes"],
+        "keyword": ["civil infrastructure design", "land development projects", "structural design calculations", "transportation infrastructure", "stormwater drainage design", "construction document preparation", "public works engineering"],
+    },
+    "Mechanical Engineering": {
+        "title": ["mechanical engineer", "HVAC engineer", "thermal engineer", "mechanical design engineer", "product design engineer", "manufacturing design engineer", "rotating equipment engineer", "piping engineer", "maintenance engineer", "tooling engineer"],
+        "skill": ["mechanical design", "thermodynamics", "heat transfer", "fluid mechanics", "HVAC design", "finite element analysis", "SolidWorks", "CATIA", "Creo Parametric", "GD&T", "piping design"],
+        "keyword": ["mechanical system design", "thermal systems analysis", "design for manufacturability", "mechanical component development", "equipment reliability engineering", "HVAC system design", "product validation testing"],
+    },
+    "Electrical & Electronics Engineering": {
+        "title": ["electrical engineer", "electronics engineer", "electrical design engineer", "power systems engineer", "hardware engineer", "embedded hardware engineer", "electrical controls engineer", "power electronics engineer", "PCB design engineer", "instrumentation engineer"],
+        "skill": ["circuit design", "PCB layout", "power electronics", "electrical power systems", "electrical schematics", "analog circuit design", "digital electronics", "signal processing", "Verilog", "VHDL", "PLC programming", "electrical testing"],
+        "keyword": ["electrical system design", "printed circuit board design", "power distribution design", "embedded hardware development", "electrical protection systems", "control panel design", "hardware verification and validation"],
+    },
+    "Chemical & Process Engineering": {
+        "title": ["chemical engineer", "process engineer", "chemical process engineer", "process safety engineer", "process design engineer", "refinery process engineer", "petrochemical engineer", "bioprocess engineer", "process development engineer"],
+        "skill": ["chemical process design", "process simulation", "Aspen Plus", "Aspen HYSYS", "process engineering", "process safety management", "HAZOP", "chemical reaction engineering", "mass and energy balances", "process control", "P&ID"],
+        "keyword": ["chemical plant operations", "process design calculations", "process hazard analysis", "process optimization", "chemical production scale-up", "refinery process operations", "process safety reviews"],
+    },
+    "Industrial & Manufacturing Engineering": {
+        "title": ["industrial engineer", "manufacturing engineer", "production engineer", "process improvement engineer", "manufacturing process engineer", "lean manufacturing engineer", "quality engineer manufacturing", "manufacturing systems engineer", "production planning engineer"],
+        "skill": ["lean manufacturing", "six sigma", "continuous improvement", "manufacturing process design", "production planning", "statistical process control", "root cause analysis", "value stream mapping", "operations research", "factory layout design", "Kaizen", "APQP"],
+        "keyword": ["manufacturing process optimization", "production line efficiency", "factory operations improvement", "design for manufacturability", "capacity and throughput planning", "scrap reduction", "lean production systems"],
+    },
+    "Environmental Engineering": {
+        "title": ["environmental engineer", "environmental compliance engineer", "water resources engineer", "wastewater engineer", "air quality engineer", "remediation engineer", "environmental consultant", "sustainability engineer", "environmental health and safety engineer"],
+        "skill": ["environmental impact assessment", "environmental permitting", "wastewater treatment", "water quality analysis", "air emissions monitoring", "contaminated site remediation", "environmental compliance", "EPA regulations", "environmental sampling", "sustainability reporting"],
+        "keyword": ["environmental remediation projects", "wastewater treatment design", "air quality compliance", "environmental site assessment", "environmental permitting and reporting", "water resource protection", "pollution prevention"],
+    },
+    "Biomedical Engineering": {
+        "title": ["biomedical engineer", "medical device engineer", "clinical engineer", "biomedical equipment technician", "medical device design engineer", "biomechanical engineer", "biomedical systems engineer", "regulatory biomedical engineer", "rehabilitation engineer"],
+        "skill": ["medical device design", "biomedical instrumentation", "biomechanics", "medical imaging systems", "FDA design controls", "ISO 13485", "IEC 60601", "design verification and validation", "biocompatibility", "clinical engineering", "risk management ISO 14971", "medical device quality systems"],
+        "keyword": ["medical device development", "biomedical product design", "medical equipment management", "clinical technology support", "medical device regulatory compliance", "design history file", "medical device verification testing"],
+    },
+    "Aerospace Engineering": {
+        "title": ["aerospace engineer", "aeronautical engineer", "aircraft design engineer", "propulsion engineer", "flight test engineer", "avionics engineer", "aerospace systems engineer", "spacecraft engineer", "aerodynamics engineer"],
+        "skill": ["aerodynamics", "flight dynamics", "aircraft structures", "propulsion systems", "avionics systems", "flight control systems", "Computational Fluid Dynamics", "ANSYS Fluent", "aircraft performance analysis", "spacecraft systems engineering", "DO-178C", "AS9100"],
+        "keyword": ["aircraft design and development", "aerospace systems integration", "flight test planning", "airworthiness compliance", "spacecraft mission design", "aircraft performance modeling", "aerospace propulsion development"],
+    },
+    "Automotive Engineering": {
+        "title": ["automotive engineer", "vehicle systems engineer", "automotive design engineer", "automotive test engineer", "powertrain engineer", "EV powertrain engineer", "automotive software engineer", "vehicle dynamics engineer", "automotive manufacturing engineer"],
+        "skill": ["vehicle dynamics", "automotive powertrain", "electric vehicle systems", "automotive embedded systems", "ADAS", "automotive functional safety", "AUTOSAR", "CAN bus", "automotive diagnostics", "battery management systems", "automotive validation testing", "ISO 26262"],
+        "keyword": ["vehicle development programs", "electric vehicle powertrain", "automotive systems integration", "vehicle performance testing", "automotive functional safety compliance", "advanced driver assistance systems", "automotive product validation"],
+    },
+    "Robotics & Mechatronics": {
+        "title": ["robotics engineer", "roboticist", "mechatronics engineer", "robotics software engineer", "robotics controls engineer", "automation robotics engineer", "robotics research engineer", "robotics systems engineer", "robotics technician"],
+        "skill": ["robotics engineering", "robot operating system ROS", "robot motion planning", "robot control systems", "industrial robotics", "robotics perception", "computer vision for robotics", "PLC and robotics integration", "mechatronics design", "servo motion control", "robot simulation", "robotics sensor integration"],
+        "keyword": ["robotic system integration", "autonomous mobile robots", "robot arm programming", "industrial automation systems", "robotics research and development", "robot motion control", "robotics commissioning"],
+    },
+    "Architecture & Building Design": {
+        "title": ["architectural designer", "building architect", "registered architect", "architectural technologist", "architectural project designer", "interior architect", "landscape architect", "BIM architect", "architectural associate", "building design consultant"],
+        "skill": ["architectural design", "building information modeling", "Revit", "AutoCAD Architecture", "construction documentation", "building codes and zoning", "architectural visualization", "building envelope design", "space planning", "SketchUp", "Rhino 3D"],
+        "keyword": ["building design development", "architectural construction documents", "schematic design and design development", "building permit drawings", "architectural project delivery", "building code compliance", "BIM coordination"],
+    },
+    "Construction & Skilled Trades": {
+        "title": ["electrician", "plumber", "carpenter", "welder", "HVAC technician", "pipefitter", "millwright", "mason", "heavy equipment operator", "construction superintendent", "construction estimator", "quantity surveyor", "site supervisor", "roofer", "machinist"],
+        "skill": ["electrical wiring", "plumbing installation", "structural welding", "carpentry", "HVAC installation and repair", "pipefitting", "blueprint reading", "construction estimating", "quantity takeoff", "heavy equipment operation", "Revit construction", "AutoCAD construction", "construction site safety", "OSHA safety", "concrete formwork"],
+        "keyword": ["commercial construction projects", "residential construction work", "construction site supervision", "building trades installation", "construction cost estimation", "jobsite safety compliance", "construction project scheduling"],
+    },
+    "Engineering (Unspecified)": {
+        "title": ["engineer", "engineering technician", "engineering associate", "graduate engineer trainee", "field engineer", "project engineer", "engineering specialist"],
+        "skill": ["engineering design", "engineering change management", "technical drawing interpretation", "engineering root cause analysis", "engineering testing", "design for manufacturability", "failure analysis", "engineering project delivery"],
+        "keyword": ["engineering design and development", "engineering test and validation", "multidisciplinary engineering projects", "engineering change orders", "technical engineering support", "engineering requirements management"],
+    },
 }
+
+# Add high-frequency non-engineering titles that are commonly named differently
+# across job boards while keeping the existing category boundaries intact.
+_DEFAULT_ROLE_CATEGORY_SIGNALS["Marketing & Communications"]["title"].extend([
+    "content writer", "copywriter", "technical writer", "social media manager", "public relations specialist", "communications specialist", "content editor", "content marketing manager",
+])
+_DEFAULT_ROLE_CATEGORY_SIGNALS["Marketing & Communications"]["skill"].extend([
+    "copywriting", "content writing", "technical writing", "social media marketing", "email marketing", "public relations", "editorial planning", "content management systems",
+])
+_DEFAULT_ROLE_CATEGORY_SIGNALS["Marketing & Communications"]["keyword"].extend([
+    "content calendar management", "marketing copy development", "editorial content production", "media relations", "social media campaign management",
+])
+_DEFAULT_ROLE_CATEGORY_SIGNALS["Finance & Accounting"]["title"].extend([
+    "accounts payable analyst", "accounts receivable analyst", "treasury analyst", "cost accountant", "tax preparer", "financial planning analyst", "credit analyst", "investment analyst", "risk analyst",
+])
+_DEFAULT_ROLE_CATEGORY_SIGNALS["Finance & Accounting"]["skill"].extend([
+    "treasury management", "corporate finance", "credit analysis", "accounts reconciliation", "internal controls", "statutory audit", "cash flow forecasting", "financial variance analysis",
+])
+_DEFAULT_ROLE_CATEGORY_SIGNALS["Finance & Accounting"]["keyword"].extend([
+    "quarterly financial close", "cash flow forecasting", "financial control testing", "tax return preparation", "treasury operations",
+])
+_DEFAULT_ROLE_CATEGORY_SIGNALS["Sales & Business Development"]["title"].extend([
+    "sales development representative", "business development representative", "inside sales representative", "sales operations analyst", "territory sales manager", "channel sales manager", "key account manager",
+])
+_DEFAULT_ROLE_CATEGORY_SIGNALS["Sales & Business Development"]["skill"].extend([
+    "sales pipeline management", "prospecting", "solution selling", "sales forecasting", "channel partner management", "customer relationship management CRM", "sales enablement",
+])
+_DEFAULT_ROLE_CATEGORY_SIGNALS["Sales & Business Development"]["keyword"].extend([
+    "sales development pipeline", "business-to-business sales", "new business acquisition", "territory account growth",
+])
+
+# Additional occupation labels and domain-specific evidence broaden coverage
+# without using generic transferable skills as category triggers.
+_ROLE_CATEGORY_SIGNAL_EXPANSIONS = {
+    "Finance & Accounting": {
+        "title": ["treasury analyst", "credit analyst"],
+        "skill": ["cash flow forecasting", "financial controls testing"],
+        "keyword": ["working capital analysis", "treasury operations"],
+    },
+    "Business Analysis": {
+        "title": ["business intelligence analyst", "process improvement analyst"],
+        "skill": ["BPMN process modeling", "requirements traceability"],
+        "keyword": ["business case development", "functional requirements documentation"],
+    },
+    "Software Development": {
+        "title": ["application developer", "web application developer"],
+        "skill": ["object-oriented programming", "code review"],
+        "keyword": ["software feature development", "application release engineering"],
+    },
+    "Backend": {
+        "title": ["API developer", "server-side developer"],
+        "skill": ["RESTful API design", "API authentication"],
+        "keyword": ["scalable backend services", "distributed service architecture"],
+    },
+    "Frontend": {
+        "title": ["UI developer", "web interface developer"],
+        "skill": ["responsive web design", "web accessibility"],
+        "keyword": ["frontend performance optimization", "design system implementation"],
+    },
+    "Data Science & Analytics": {
+        "title": ["business intelligence developer", "quantitative analyst"],
+        "skill": ["A/B testing", "SQL data analysis"],
+        "keyword": ["dashboard development and reporting", "decision support analytics"],
+    },
+    "Data Engineering": {
+        "title": ["ETL engineer", "data warehouse engineer"],
+        "skill": ["Snowflake data platform", "data modeling"],
+        "keyword": ["batch and streaming data pipelines", "data ingestion and transformation"],
+    },
+    "AI & Machine Learning": {
+        "title": ["computer vision engineer", "MLOps engineer"],
+        "skill": ["feature engineering", "machine learning model evaluation"],
+        "keyword": ["machine learning model deployment", "generative AI application development"],
+    },
+    "DevOps & SRE": {
+        "title": ["infrastructure engineer", "cloud operations engineer"],
+        "skill": ["CI/CD pipeline management", "Kubernetes operations"],
+        "keyword": ["production infrastructure automation", "site reliability operations"],
+    },
+    "Cybersecurity": {
+        "title": ["security operations analyst", "information security specialist"],
+        "skill": ["security information and event management", "digital forensics"],
+        "keyword": ["security incident investigation", "identity threat detection"],
+    },
+    "QA & Test Engineering": {
+        "title": ["software development engineer in test", "quality assurance analyst"],
+        "skill": ["test case design", "API test automation"],
+        "keyword": ["software release quality validation", "automated regression testing"],
+    },
+    "Product Management": {
+        "title": ["product owner", "product analyst"],
+        "skill": ["product backlog management", "product analytics"],
+        "keyword": ["product discovery and prioritization", "product launch planning"],
+    },
+    "Operations & Supply Chain": {
+        "title": ["logistics analyst", "demand planner"],
+        "skill": ["inventory planning", "warehouse management systems"],
+        "keyword": ["distribution network operations", "supply and demand planning"],
+    },
+    "Mobile": {
+        "title": ["Android developer", "iOS developer"],
+        "skill": ["Swift app development", "Kotlin app development"],
+        "keyword": ["mobile application release", "native mobile app development"],
+    },
+    "Cloud & Platform Engineering": {
+        "title": ["cloud infrastructure engineer", "Kubernetes platform engineer"],
+        "skill": ["cloud infrastructure as code", "container orchestration"],
+        "keyword": ["cloud platform reliability", "multi-cloud infrastructure operations"],
+    },
+    "Solutions Architecture": {
+        "title": ["integration architect", "enterprise solutions architect"],
+        "skill": ["enterprise integration patterns", "solution design documentation"],
+        "keyword": ["enterprise system integration", "technical solution design"],
+    },
+    "Project & Program Management": {
+        "title": ["delivery manager", "project control manager"],
+        "skill": ["project portfolio management", "program risk management"],
+        "keyword": ["cross-functional program delivery", "project governance and controls"],
+    },
+    "UX/UI Design": {
+        "title": ["user researcher", "interaction designer"],
+        "skill": ["usability evaluation", "information architecture"],
+        "keyword": ["user-centered product design", "accessibility-focused interface design"],
+    },
+    "Graphic & Visual Design": {
+        "title": ["brand designer", "motion graphics designer"],
+        "skill": ["brand identity design", "Adobe Illustrator"],
+        "keyword": ["visual brand system development", "digital campaign creative production"],
+    },
+    "Sales & Business Development": {
+        "title": ["channel sales manager", "sales operations analyst"],
+        "skill": ["sales pipeline forecasting", "channel partner enablement"],
+        "keyword": ["enterprise account growth", "new customer acquisition"],
+    },
+    "Marketing & Communications": {
+        "title": ["digital marketing specialist", "communications specialist"],
+        "skill": ["search engine marketing", "editorial content planning"],
+        "keyword": ["integrated marketing campaign management", "brand communications strategy"],
+    },
+    "Customer Success": {
+        "title": ["client success manager", "customer implementation manager"],
+        "skill": ["customer adoption planning", "renewal forecasting"],
+        "keyword": ["customer retention programs", "post-sale account management"],
+    },
+    "Customer Support": {
+        "title": ["technical support representative", "service desk analyst"],
+        "skill": ["support ticket triage", "ITIL incident management"],
+        "keyword": ["technical issue resolution", "customer case management"],
+    },
+    "Human Resources & Recruiting": {
+        "title": ["people operations specialist", "HR recruiter"],
+        "skill": ["applicant tracking system administration", "employee relations casework"],
+        "keyword": ["employee lifecycle administration", "recruitment pipeline management"],
+    },
+    "Research & Laboratory Science": {
+        "title": ["laboratory technologist", "scientific research assistant"],
+        "skill": ["laboratory quality control", "research data analysis"],
+        "keyword": ["laboratory sample processing", "experimental data collection"],
+    },
+    "Healthcare & Clinical": {
+        "title": ["physical therapist", "medical assistant"],
+        "skill": ["clinical documentation", "patient assessment"],
+        "keyword": ["direct patient care", "clinical treatment planning"],
+    },
+    "Education & Teaching": {
+        "title": ["curriculum designer", "instructional facilitator"],
+        "skill": ["learning experience design", "student learning assessment"],
+        "keyword": ["instructional material development", "classroom curriculum delivery"],
+    },
+    "Legal": {
+        "title": ["contracts manager", "compliance counsel"],
+        "skill": ["contract review and negotiation", "legal case management"],
+        "keyword": ["commercial contract administration", "regulatory legal advice"],
+    },
+    "Retail & Hospitality": {
+        "title": ["hotel operations manager", "restaurant supervisor"],
+        "skill": ["hotel property management systems", "food service operations"],
+        "keyword": ["front desk and guest services", "retail store operations"],
+    },
+    "Full Stack": {
+        "title": ["full-stack software engineer", "web application engineer"],
+        "skill": ["end-to-end web development", "frontend and backend integration"],
+        "keyword": ["full-stack application development", "end-to-end product implementation"],
+    },
+    "IT Support & Systems Administration": {
+        "title": ["desktop support technician", "systems administrator"],
+        "skill": ["Microsoft Active Directory", "endpoint device management"],
+        "keyword": ["enterprise desktop support", "IT service desk operations"],
+    },
+    "Network Engineering": {
+        "title": ["network administrator", "network operations engineer"],
+        "skill": ["routing and switching", "network traffic analysis"],
+        "keyword": ["enterprise network operations", "network infrastructure troubleshooting"],
+    },
+    "Database Administration": {
+        "title": ["database reliability engineer", "database developer"],
+        "skill": ["database performance tuning", "database backup and recovery"],
+        "keyword": ["production database administration", "high availability database systems"],
+    },
+    "Civil Engineering": {
+        "title": ["transportation engineer", "water resources engineer"],
+        "skill": ["stormwater drainage design", "structural design calculations"],
+        "keyword": ["transportation infrastructure design", "civil site development"],
+    },
+    "Mechanical Engineering": {
+        "title": ["product design engineer", "thermal systems engineer"],
+        "skill": ["finite element analysis", "mechanical tolerance analysis"],
+        "keyword": ["mechanical product development", "thermal system validation"],
+    },
+    "Electrical & Electronics Engineering": {
+        "title": ["controls engineer", "power systems engineer"],
+        "skill": ["programmable logic controller programming", "power system protection"],
+        "keyword": ["electrical control system design", "power distribution engineering"],
+    },
+    "Chemical & Process Engineering": {
+        "title": ["process safety engineer", "bioprocess engineer"],
+        "skill": ["process hazard analysis", "process simulation"],
+        "keyword": ["chemical plant process design", "process safety engineering"],
+    },
+    "Industrial & Manufacturing Engineering": {
+        "title": ["quality engineer", "production planner"],
+        "skill": ["statistical process control", "value stream mapping"],
+        "keyword": ["manufacturing process optimization", "production capacity planning"],
+    },
+    "Environmental Engineering": {
+        "title": ["water treatment engineer", "environmental compliance specialist"],
+        "skill": ["environmental permitting", "wastewater treatment design"],
+        "keyword": ["environmental impact mitigation", "water quality compliance"],
+    },
+    "Biomedical Engineering": {
+        "title": ["medical device engineer", "clinical engineer"],
+        "skill": ["medical device design controls", "medical equipment validation"],
+        "keyword": ["medical device product development", "clinical technology management"],
+    },
+    "Aerospace Engineering": {
+        "title": ["aeronautical engineer", "flight test engineer"],
+        "skill": ["flight dynamics analysis", "aircraft systems integration"],
+        "keyword": ["aircraft flight test programs", "aerospace systems development"],
+    },
+    "Automotive Engineering": {
+        "title": ["vehicle test engineer", "electric vehicle systems engineer"],
+        "skill": ["automotive functional safety", "vehicle dynamics simulation"],
+        "keyword": ["electric vehicle systems development", "automotive product validation"],
+    },
+    "Robotics & Mechatronics": {
+        "title": ["automation engineer", "robotics technician"],
+        "skill": ["robot motion planning", "robotic system integration"],
+        "keyword": ["industrial robot commissioning", "autonomous robotic systems"],
+    },
+    "Architecture & Building Design": {
+        "title": ["interior architect", "BIM designer"],
+        "skill": ["building code compliance", "architectural construction documentation"],
+        "keyword": ["building information modeling coordination", "architectural design development"],
+    },
+    "Construction & Skilled Trades": {
+        "title": ["quantity surveyor", "HVAC installer"],
+        "skill": ["construction quantity takeoff", "commercial HVAC installation"],
+        "keyword": ["construction cost estimation", "building trades project delivery"],
+    },
+    "Engineering (Unspecified)": {
+        "title": ["engineering project coordinator", "engineering field specialist"],
+        "skill": ["engineering test planning", "engineering requirements traceability"],
+        "keyword": ["multidisciplinary engineering delivery", "engineering verification and validation"],
+    },
+}
+for _category, _signal_kinds in _ROLE_CATEGORY_SIGNAL_EXPANSIONS.items():
+    for _kind, _values in _signal_kinds.items():
+        existing = {_value.casefold() for _value in _DEFAULT_ROLE_CATEGORY_SIGNALS[_category][_kind]}
+        _DEFAULT_ROLE_CATEGORY_SIGNALS[_category][_kind].extend(
+            _value for _value in _values if _value.casefold() not in existing
+        )
 
 
 def _normalize(value: str) -> str:
@@ -438,7 +794,7 @@ def init_schema(db_path: str | Path, role_categories: Iterable[str], resume_skil
                 "SELECT id FROM profile_taxonomy_items WHERE kind='role' AND normalized_label=? LIMIT 1",
                 (normalized_category,),
             ).fetchone()
-            seed_key = f"role_signals_seeded:v2:{normalized_category}"
+            seed_key = f"role_signals_seeded:v3:{normalized_category}"
             if category_row and not conn.execute(
                 "SELECT 1 FROM profile_taxonomy_meta WHERE key=?", (seed_key,),
             ).fetchone():
@@ -737,6 +1093,28 @@ def list_role_category_signals(db_path: str | Path) -> dict[str, Any]:
             JOIN profile_taxonomy_items t ON t.id=m.category_id AND t.kind='role'
             ORDER BY t.normalized_label,m.normalized_title
         """).fetchall()
+    category_ids = {_normalize(row[1]): row[0] for row in categories}
+    active_signal_ids = {
+        (row[1], row[3], _normalize(row[4])): row[0]
+        for row in signals
+    }
+    builtin_signals = []
+    for label, signal_kinds in _DEFAULT_ROLE_CATEGORY_SIGNALS.items():
+        category_id = category_ids.get(_normalize(label))
+        if not category_id:
+            continue
+        for kind, values in signal_kinds.items():
+            for value in values:
+                normalized_value = _normalize(value)
+                signal_id = active_signal_ids.get((category_id, kind, normalized_value))
+                builtin_signals.append({
+                    "id": signal_id,
+                    "category_id": category_id,
+                    "category": label,
+                    "kind": kind,
+                    "value": value,
+                    "active": signal_id is not None,
+                })
     return {
         "categories": [
             {"id": row[0], "label": row[1], "enabled": bool(row[2]), "configured": row[0] in overrides}
@@ -746,6 +1124,7 @@ def list_role_category_signals(db_path: str | Path) -> dict[str, Any]:
             {"id": row[0], "category_id": row[1], "category": row[2], "kind": row[3], "value": row[4]}
             for row in signals
         ],
+        "builtin_signals": builtin_signals,
         "legacy_title_mappings": [
             {"id": row[0], "category_id": row[1], "category": row[2], "value": row[3]}
             for row in legacy_titles
