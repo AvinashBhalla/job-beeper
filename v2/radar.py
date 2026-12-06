@@ -565,6 +565,11 @@ def _merge_config(defaults: dict[str, Any], current: dict[str, Any]) -> dict[str
         merged.setdefault("poll_seconds", {})["theirstack_api"] = int(
             defaults.get("poll_seconds", {}).get("theirstack_api", 900) or 900
         )
+    # Version 28 balances search queries across professions without changing
+    # provider cadence, caps, or source enablement.
+    if current_version < 28 <= default_version:
+        for key in ("linkedin_queries", "naukri_queries", "discovery_job_titles"):
+            merged[key] = json.loads(json.dumps(defaults.get(key, [])))
     return merged
 
 
@@ -2704,7 +2709,7 @@ async def google_alerts_gmail_worker() -> None:
 
 # Increment whenever deterministic matching/alertability rules change so
 # persisted evaluations are invalidated and recomputed under the new rules.
-MATCHER_RULES_VERSION = 4
+MATCHER_RULES_VERSION = 8
 
 
 def _config_fingerprint(config: dict[str, Any]) -> str:
@@ -2731,7 +2736,6 @@ def _config_fingerprint(config: dict[str, Any]) -> str:
             "max_experience_years",
             "match_threshold",
             "notifications_enabled",
-            "require_explicit_experience_for_alerts",
         )
     }
     payload = {
@@ -2876,8 +2880,8 @@ def _persist_user_job_evaluation(
         """INSERT INTO user_job_evaluations (
                user_id, job_id, preference_fingerprint, evaluated_at, match, score,
                reasons_json, experience_min_years, experience_max_years,
-               alertable, alertability_reasons_json
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               alertable, alertability_reasons_json, relevant, relevance_reasons_json
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(user_id, job_id) DO UPDATE SET
                preference_fingerprint=excluded.preference_fingerprint,
                evaluated_at=excluded.evaluated_at,
@@ -2887,13 +2891,17 @@ def _persist_user_job_evaluation(
                experience_min_years=excluded.experience_min_years,
                experience_max_years=excluded.experience_max_years,
                alertable=excluded.alertable,
-               alertability_reasons_json=excluded.alertability_reasons_json""",
+               alertability_reasons_json=excluded.alertability_reasons_json,
+               relevant=excluded.relevant,
+               relevance_reasons_json=excluded.relevance_reasons_json""",
         (
             user_id, job_id, fingerprint, evaluated_at, int(details["match"]),
             int(details["score"]), json.dumps(details["reasons"], ensure_ascii=False),
             details["experience_min_years"], details["experience_max_years"],
             int(notification_quality["alertable"]),
             json.dumps(alertability_reasons),
+            int(details["relevant"]),
+            json.dumps(details["relevance_reasons"], ensure_ascii=False),
         ),
     )
     return {
@@ -2905,21 +2913,34 @@ def _persist_user_job_evaluation(
     }
 
 
-def _with_user_role_title_context(user_id: int, preferences: dict[str, Any]) -> dict[str, Any]:
+def _with_user_role_title_context(
+    user_id: int,
+    preferences: dict[str, Any],
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
     if "_personal_role_title_aliases" in preferences:
         return preferences
+    database_path = db_path or DB_PATH
     try:
         categories = _supported_feed_role_categories()
-        mappings = profile_taxonomy.list_enabled_role_title_mappings(DB_PATH)
-        personal_aliases = profile_taxonomy.list_user_role_title_suggestions(DB_PATH, user_id)
+        mappings = profile_taxonomy.list_enabled_role_title_mappings(database_path)
+        role_signal_context = profile_taxonomy.list_enabled_role_category_signal_context(database_path)
+        personal_aliases = profile_taxonomy.list_user_role_title_suggestions(database_path, user_id)
     except sqlite3.Error:
         categories = list(_JOB_ROLE_CATEGORIES)
         mappings = []
+        role_signal_context = {"signals": [], "overrides": []}
         personal_aliases = []
+    compiled_role_patterns = _feed_role_category_context(
+        categories, mappings, role_signal_context["signals"], role_signal_context["overrides"],
+    )
     return {
         **preferences,
         "_role_categories": categories,
         "_role_title_mappings": mappings,
+        "_role_category_signals": role_signal_context["signals"],
+        "_role_category_overrides": role_signal_context["overrides"],
+        "_role_category_patterns": compiled_role_patterns,
         "_personal_role_title_aliases": personal_aliases,
     }
 
@@ -2928,16 +2949,20 @@ def refresh_user_job_evaluations(
     user_id: int,
     preferences: dict[str, Any],
     job_ids: list[int] | None = None,
+    db_path: str | Path | None = None,
 ) -> int:
-    preferences = _with_user_role_title_context(user_id, preferences)
+    database_path = db_path or DB_PATH
+    preferences = _with_user_role_title_context(user_id, preferences, database_path)
     if not user_preferences.preferences_complete(preferences):
         return 0
     if job_ids and len(job_ids) > 500:
         return sum(
-            refresh_user_job_evaluations(user_id, preferences, job_ids[start:start + 500])
+            refresh_user_job_evaluations(
+                user_id, preferences, job_ids[start:start + 500], database_path
+            )
             for start in range(0, len(job_ids), 500)
         )
-    with connect_sqlite(DB_PATH) as conn:
+    with connect_sqlite(database_path) as conn:
         tables = {row[0] for row in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table'"
         )}
@@ -2947,7 +2972,7 @@ def refresh_user_job_evaluations(
         preferences, MATCHER_RULES_VERSION
     )
     if job_ids is None:
-        with connect_sqlite(DB_PATH) as conn:
+        with connect_sqlite(database_path) as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
                 """SELECT j.id
@@ -2963,9 +2988,9 @@ def refresh_user_job_evaluations(
         changed = 0
         for start in range(0, len(pending_job_ids), 250):
             changed += refresh_user_job_evaluations(
-                user_id, preferences, pending_job_ids[start:start + 250]
+                user_id, preferences, pending_job_ids[start:start + 250], database_path
             )
-        with db_lock, connect_sqlite(DB_PATH) as conn:
+        with db_lock, connect_sqlite(database_path) as conn:
             marker_table_exists = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
                 ("user_job_evaluation_initializations",),
@@ -2984,7 +3009,7 @@ def refresh_user_job_evaluations(
         return changed
 
     changed = 0
-    with db_lock, connect_sqlite(DB_PATH) as conn:
+    with db_lock, connect_sqlite(database_path) as conn:
         conn.row_factory = sqlite3.Row
         sql = """SELECT j.id
                  FROM jobs j
@@ -3010,8 +3035,10 @@ def refresh_user_job_evaluations(
     return changed
 
 
-def _user_job_evaluation_initialization_fingerprint(user_id: int) -> str | None:
-    with connect_sqlite(DB_PATH) as conn:
+def _user_job_evaluation_initialization_fingerprint(
+    user_id: int, db_path: str | Path | None = None
+) -> str | None:
+    with connect_sqlite(db_path or DB_PATH) as conn:
         marker_table_exists = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
             ("user_job_evaluation_initializations",),
@@ -3026,35 +3053,42 @@ def _user_job_evaluation_initialization_fingerprint(user_id: int) -> str | None:
 
 
 def ensure_user_job_evaluations_initialized(
-    user_id: int, preferences: dict[str, Any]
+    user_id: int,
+    preferences: dict[str, Any],
+    db_path: str | Path | None = None,
 ) -> int:
+    database_path = db_path or DB_PATH
     if not user_preferences.preferences_complete(preferences):
         return 0
-    preferences = _with_user_role_title_context(user_id, preferences)
+    preferences = _with_user_role_title_context(user_id, preferences, database_path)
     fingerprint = user_preferences.preferences_fingerprint(
         preferences, MATCHER_RULES_VERSION
     )
-    if _user_job_evaluation_initialization_fingerprint(user_id) == fingerprint:
+    if _user_job_evaluation_initialization_fingerprint(user_id, database_path) == fingerprint:
         return 0
-    return refresh_user_job_evaluations(user_id, preferences)
+    return refresh_user_job_evaluations(user_id, preferences, db_path=database_path)
 
 
 _USER_EVALUATION_INIT_LOCK = threading.Lock()
-_USER_EVALUATION_INIT_PENDING: set[int] = set()
-_USER_EVALUATION_INIT_QUEUE: deque[tuple[int, dict[str, Any]]] = deque()
+_USER_EVALUATION_INIT_PENDING: set[tuple[str, int]] = set()
+_USER_EVALUATION_INIT_QUEUE: deque[tuple[int, dict[str, Any], str | Path]] = deque()
 _USER_EVALUATION_INIT_WORKER: threading.Thread | None = None
 
 
+def _user_evaluation_init_key(user_id: int, db_path: str | Path | None = None) -> tuple[str, int]:
+    return (str(Path(db_path or DB_PATH).resolve()), int(user_id))
+
+
 def _run_user_job_evaluation_initialization(
-    user_id: int, preferences: dict[str, Any]
+    user_id: int, preferences: dict[str, Any], db_path: str | Path
 ) -> None:
     try:
-        ensure_user_job_evaluations_initialized(user_id, preferences)
+        ensure_user_job_evaluations_initialized(user_id, preferences, db_path)
     except Exception:
         log.exception("User job evaluation initialization failed user_id=%s", user_id)
     finally:
         with _USER_EVALUATION_INIT_LOCK:
-            _USER_EVALUATION_INIT_PENDING.discard(int(user_id))
+            _USER_EVALUATION_INIT_PENDING.discard(_user_evaluation_init_key(user_id, db_path))
 
 
 def _drain_user_job_evaluation_initialization_queue() -> None:
@@ -3064,18 +3098,19 @@ def _drain_user_job_evaluation_initialization_queue() -> None:
             if not _USER_EVALUATION_INIT_QUEUE:
                 _USER_EVALUATION_INIT_WORKER = None
                 return
-            user_id, preferences = _USER_EVALUATION_INIT_QUEUE.popleft()
-        _run_user_job_evaluation_initialization(user_id, preferences)
+            user_id, preferences, db_path = _USER_EVALUATION_INIT_QUEUE.popleft()
+        _run_user_job_evaluation_initialization(user_id, preferences, db_path)
 
 
 def _enqueue_user_job_evaluation_initialization(
-    user_id: int, preferences: dict[str, Any]
+    user_id: int, preferences: dict[str, Any], db_path: str | Path
 ) -> None:
     global _USER_EVALUATION_INIT_WORKER
+    init_key = _user_evaluation_init_key(user_id, db_path)
     with _USER_EVALUATION_INIT_LOCK:
-        if int(user_id) not in _USER_EVALUATION_INIT_PENDING:
+        if init_key not in _USER_EVALUATION_INIT_PENDING:
             return
-        _USER_EVALUATION_INIT_QUEUE.append((int(user_id), preferences))
+        _USER_EVALUATION_INIT_QUEUE.append((int(user_id), preferences, db_path))
         if _USER_EVALUATION_INIT_WORKER and _USER_EVALUATION_INIT_WORKER.is_alive():
             return
         worker = threading.Thread(
@@ -3088,7 +3123,7 @@ def _enqueue_user_job_evaluation_initialization(
             worker.start()
         except RuntimeError:
             _USER_EVALUATION_INIT_WORKER = None
-            _USER_EVALUATION_INIT_PENDING.discard(int(user_id))
+            _USER_EVALUATION_INIT_PENDING.discard(init_key)
             log.exception("Could not start user job evaluation worker")
 
 
@@ -3100,31 +3135,34 @@ def schedule_user_job_evaluation_initialization(
     """Queue the first full match pass without delaying a feed or filter response."""
     if not user_preferences.preferences_complete(preferences):
         return
+    database_path = DB_PATH
+    init_key = _user_evaluation_init_key(user_id, database_path)
     if background_tasks is not None:
         with _USER_EVALUATION_INIT_LOCK:
-            if int(user_id) in _USER_EVALUATION_INIT_PENDING:
+            if init_key in _USER_EVALUATION_INIT_PENDING:
                 return
-    preferences = _with_user_role_title_context(user_id, preferences)
+    preferences = _with_user_role_title_context(user_id, preferences, database_path)
     fingerprint = user_preferences.preferences_fingerprint(
         preferences, MATCHER_RULES_VERSION
     )
-    if _user_job_evaluation_initialization_fingerprint(user_id) == fingerprint:
+    if _user_job_evaluation_initialization_fingerprint(user_id, database_path) == fingerprint:
         return
     if background_tasks is None:
         # Keep direct calls used by scripts and unit tests behavior-compatible.
-        ensure_user_job_evaluations_initialized(user_id, preferences)
+        ensure_user_job_evaluations_initialized(user_id, preferences, database_path)
         return
     with _USER_EVALUATION_INIT_LOCK:
-        if int(user_id) in _USER_EVALUATION_INIT_PENDING:
+        if init_key in _USER_EVALUATION_INIT_PENDING:
             return
-        _USER_EVALUATION_INIT_PENDING.add(int(user_id))
+        _USER_EVALUATION_INIT_PENDING.add(init_key)
     try:
         background_tasks.add_task(
-            _enqueue_user_job_evaluation_initialization, int(user_id), preferences
+            _enqueue_user_job_evaluation_initialization,
+            int(user_id), preferences, database_path,
         )
     except Exception:
         with _USER_EVALUATION_INIT_LOCK:
-            _USER_EVALUATION_INIT_PENDING.discard(int(user_id))
+            _USER_EVALUATION_INIT_PENDING.discard(init_key)
         raise
 
 
@@ -4584,6 +4622,7 @@ def _experience_provenance_details(job: dict[str, Any]) -> dict[str, Any]:
     low, high = extract_jd_experience(experience_text)
     explicit_context = bool(re.search(
         r"\b(?:overall|total|professional)\b[^.!?]{0,120}\bexperience\b"
+        r"|\bfull[- ]time\b[^.!?\n]{0,120}\bexperience\b"
         r"|\bwork\s+experience\b"
         r"|\bexperience\b[^.!?]{0,80}\b(?:required|minimum|at\s+least)\b"
         r"|\b(?:minimum|at\s+least|required|requires?)\b[^.!?]{0,100}\bexperience\b"
@@ -4769,6 +4808,21 @@ def _linkedin_job_description(url: str, *, title: str = "", company: str = "") -
                     candidates.append(text)
                     if selector in detail_body_selectors:
                         detail_body_candidates.append(text)
+
+        # Some LinkedIn responses put the complete posting directly in <main>
+        # without the description classes above. Use that fallback only when
+        # it contains an unmistakable job-content heading; generic page chrome
+        # inside <main> must not be treated as a posting description.
+        if not detail_body_candidates:
+            for node in soup.select("main"):
+                text = _clean_detail_text(str(node))
+                if len(text) >= 80 and re.search(
+                    r"\b(?:job\s+qualifications?|requirements?|responsibilities|what\s+you(?:'|’)ll\s+do)\b",
+                    text,
+                    re.I,
+                ):
+                    candidates.append(text)
+                    detail_body_candidates.append(text)
 
         # Meta fallbacks help when LinkedIn changes its rendered description
         # markup but still publishes a description summary.
@@ -5120,6 +5174,113 @@ def _linkedin_pending_detail_jobs(limit: int = 100) -> list[dict[str, Any]]:
     return pending
 
 
+def _job_profile_relevance_details(
+    job: dict[str, Any], config: dict[str, Any], combined: str,
+) -> dict[str, Any]:
+    """Find background relevance independently of location and match thresholds."""
+    title = str(job.get("title") or "")
+    selected_roles = config.get("target_roles", [])
+    role_hits: list[str] = []
+    role_source = "category mapping"
+
+    personal_aliases = config.get("_personal_role_title_aliases", [])
+    for alias in personal_aliases if isinstance(personal_aliases, list) else []:
+        if not isinstance(alias, dict):
+            continue
+        category = str(alias.get("category") or "")
+        phrase = str(alias.get("title") or "")
+        if _role_category_matches(category, selected_roles) and phrase_hits([phrase], title):
+            role_hits = [category]
+            role_source = "your title suggestion"
+            break
+
+    if config.get("_role_categories"):
+        patterns = config.get("_role_category_patterns")
+        title_categories = (
+            _feed_role_categories_for_context(
+                title, "", None, patterns,
+            ) if patterns else _feed_role_categories(
+                title,
+                config.get("_role_categories"),
+                config.get("_role_title_mappings", []),
+                "",
+                None,
+                config.get("_role_category_signals", []),
+                config.get("_role_category_overrides", []),
+            )
+        )
+        categories = (
+            _feed_role_categories_for_context(
+                title, job.get("description") or "", job.get("source_details_json"), patterns,
+            ) if patterns else _feed_role_categories(
+                title,
+                config.get("_role_categories"),
+                config.get("_role_title_mappings", []),
+                job.get("description") or "",
+                job.get("source_details_json"),
+                config.get("_role_category_signals", []),
+                config.get("_role_category_overrides", []),
+            )
+        )
+        category_hits = [
+            role for role in selected_roles
+            if str(role).casefold() != "other"
+            and any(_role_category_matches(category, [role]) for category in categories)
+        ]
+        if category_hits:
+            role_hits = list(dict.fromkeys([*role_hits, *category_hits]))
+            title_category_hits = [
+                role for role in selected_roles
+                if str(role).casefold() != "other"
+                and any(_role_category_matches(category, [role]) for category in title_categories)
+            ]
+            if role_source == "category mapping":
+                role_source = "title" if title_category_hits else "category mapping"
+            if len(role_hits) > len(category_hits):
+                role_source = "category and skill mapping"
+
+    if not role_hits:
+        role_hits = phrase_hits(selected_roles, title)
+        if role_hits:
+            role_source = "title"
+
+    configured_skills = config.get("skills", [])
+    skill_hits = phrase_hits(configured_skills, combined)
+    listed_skills = _job_source_details(job).get("key_skills")
+    if configured_skills and isinstance(listed_skills, list):
+        source_hits = {
+            hit for skill in listed_skills if isinstance(skill, str)
+            for hit in phrase_hits(configured_skills, skill)
+        }
+        skill_hits = [
+            skill for skill in configured_skills
+            if skill in source_hits or skill in skill_hits
+        ]
+
+    excluded = (
+        not title_allowed(title, config)
+        or bool(config.get("excluded_role_terms")
+                and phrase_hits(config["excluded_role_terms"], title))
+    )
+    # A single common skill (for example SQL) should not make an unrelated
+    # role look relevant in a user's background feed. Role/category matches
+    # remain sufficient on their own; skill-only relevance needs corroboration
+    # from at least two distinct selected skills.
+    skill_only_relevant = len(skill_hits) >= 2
+    reasons = []
+    if not excluded and role_hits:
+        reasons.append(f"role: {', '.join(role_hits[:3])}")
+    if not excluded and skill_hits and (role_hits or skill_only_relevant):
+        reasons.append(f"skills: {', '.join(skill_hits[:5])}")
+    return {
+        "relevant": bool(not excluded and (role_hits or skill_only_relevant)),
+        "relevance_reasons": reasons,
+        "role_hits": role_hits,
+        "role_source": role_source,
+        "skill_hits": skill_hits,
+    }
+
+
 def match_details(job: dict[str, Any], config: dict[str, Any] | None = None) -> dict[str, Any]:
     config = config or get_config()
     title = job.get("title") or ""
@@ -5146,24 +5307,27 @@ def match_details(job: dict[str, Any], config: dict[str, Any] | None = None) -> 
             )
     combined = f"{title} {description} {structured_skill_text}"
     reasons: list[str] = []
+    profile_relevance = _job_profile_relevance_details(job, config, combined)
+
+    def result(
+        match: bool, score: int, match_reasons: list[str],
+        exp_min: float | None = None, exp_max: float | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "match": match,
+            "score": score,
+            "reasons": match_reasons,
+            "experience_min_years": exp_min,
+            "experience_max_years": exp_max,
+            "relevant": profile_relevance["relevant"],
+            "relevance_reasons": profile_relevance["relevance_reasons"],
+        }
 
     if not title_allowed(title, config):
-        return {
-            "match": False,
-            "score": 0,
-            "reasons": ["excluded title"],
-            "experience_min_years": None,
-            "experience_max_years": None,
-        }
+        return result(False, 0, ["excluded title"])
 
     if config.get("excluded_role_terms") and phrase_hits(config["excluded_role_terms"], title):
-        return {
-            "match": False,
-            "score": 0,
-            "reasons": ["excluded role/category"],
-            "experience_min_years": None,
-            "experience_max_years": None,
-        }
+        return result(False, 0, ["excluded role/category"])
 
     job_mode = _feed_work_mode(description, _job_source_details(job), job.get("location", ""))
     if not location_allowed(
@@ -5171,13 +5335,7 @@ def match_details(job: dict[str, Any], config: dict[str, Any] | None = None) -> 
         config,
         job_mode=job_mode,
     ):
-        return {
-            "match": False,
-            "score": 0,
-            "reasons": ["location outside configured targets"],
-            "experience_min_years": None,
-            "experience_max_years": None,
-        }
+        return result(False, 0, ["location outside configured targets"])
 
     preferred_modes = {
         {"on-site": "onsite"}.get(str(value).strip().casefold(), str(value).strip().casefold())
@@ -5185,13 +5343,7 @@ def match_details(job: dict[str, Any], config: dict[str, Any] | None = None) -> 
     }
     if preferred_modes:
         if job_mode and job_mode not in preferred_modes:
-            return {
-                "match": False,
-                "score": 0,
-                "reasons": [f"work mode outside preferences: {job_mode}"],
-                "experience_min_years": None,
-                "experience_max_years": None,
-            }
+            return result(False, 0, [f"work mode outside preferences: {job_mode}"])
 
     effective_location_targets = _locations_for_job_mode(config, job_mode)
     has_location_target = bool(effective_location_targets) and not any(
@@ -5201,20 +5353,9 @@ def match_details(job: dict[str, Any], config: dict[str, Any] | None = None) -> 
     score = 20 if has_location_target else 0
     reasons.append("target location" if has_location_target else "location not configured (neutral)")
 
-    normalized_title = normalize_phrase(title)
-    configured_roles = {
-        normalize_phrase(role): role
-        for role in config.get("target_roles", [])
-    }
     if preferred_modes:
         if job_mode and job_mode not in preferred_modes:
-            return {
-                "match": False,
-                "score": 0,
-                "reasons": [f"work mode outside preferences: {job_mode}"],
-                "experience_min_years": None,
-                "experience_max_years": None,
-            }
+            return result(False, 0, [f"work mode outside preferences: {job_mode}"])
 
     effective_location_targets = _locations_for_job_mode(config, job_mode)
     has_location_target = bool(effective_location_targets) and not any(
@@ -5224,73 +5365,22 @@ def match_details(job: dict[str, Any], config: dict[str, Any] | None = None) -> 
     score = 20 if has_location_target else 0
     reasons.append("target location" if has_location_target else "location not configured (neutral)")
 
-    selected_roles = config.get("target_roles", [])
-    role_hits: list[str] = []
-    role_source = "category mapping"
-
-    # A member's title suggestion is immediate for that member, but still
-    # constrained to one of their selected categories.
-    personal_aliases = config.get("_personal_role_title_aliases", [])
-    for alias in personal_aliases if isinstance(personal_aliases, list) else []:
-        if not isinstance(alias, dict):
-            continue
-        category = str(alias.get("category") or "")
-        phrase = str(alias.get("title") or "")
-        if _role_category_matches(category, selected_roles) and phrase_hits([phrase], title):
-            role_hits = [category]
-            role_source = "your title suggestion"
-            break
-
-    if not role_hits and config.get("_role_categories"):
-        category = _feed_role_category(
-            title,
-            config.get("_role_categories"),
-            config.get("_role_title_mappings", []),
-            _role_classification_evidence(_job_source_details(job), description),
-        )
-        if category.casefold() != "other" and _role_category_matches(category, selected_roles):
-            role_hits = [next(
-                (role for role in selected_roles if _role_category_matches(category, [role])),
-                category,
-            )]
-
-    # Preserve free-form role titles saved by existing profiles. Exact phrase
-    # matching against the job title avoids promoting skill mentions in the JD
-    # into a role match.
-    if not role_hits:
-        direct_title_hits = phrase_hits(selected_roles, title)
-        if direct_title_hits:
-            role_hits = direct_title_hits
-            role_source = "title"
+    role_hits = profile_relevance["role_hits"]
+    role_source = profile_relevance["role_source"]
 
     if role_hits:
         role_bonus = 35 if role_source == "title" else 30
         score += role_bonus
-        reasons.append(f"role ({role_source}): {role_hits[0]}")
+        reasons.append(f"role ({role_source}): {', '.join(role_hits[:3])}")
     else:
         reasons.append("no configured target-role match")
 
-    configured_skills = config.get("skills", [])
-    skill_hits = phrase_hits(configured_skills, combined)
-    if configured_skills:
-        listed_skills = _job_source_details(job).get("key_skills")
-        if isinstance(listed_skills, list):
-            source_hits = {
-                hit for skill in listed_skills if isinstance(skill, str)
-                for hit in phrase_hits(configured_skills, skill)
-            }
-            skill_hits = [skill for skill in configured_skills if skill in source_hits or skill in skill_hits]
+    skill_hits = profile_relevance["skill_hits"]
     if skill_hits:
         score += min(30, 6 * len(skill_hits))
         reasons.append("skills: " + ", ".join(skill_hits[:5]))
     elif config.get("skills_must_match"):
-        return {
-            "match": False,
-            "score": 0,
-            "reasons": ["none of the selected skills were found"],
-            "experience_min_years": None,
-            "experience_max_years": None,
-        }
+        return result(False, 0, ["none of the selected skills were found"])
 
     exp_min = job.get("jd_experience_min_years")
     exp_max = job.get("jd_experience_max_years")
@@ -5311,13 +5401,7 @@ def match_details(job: dict[str, Any], config: dict[str, Any] | None = None) -> 
 
     mismatch = experience_mismatch(exp_min, exp_max, config)
     if mismatch:
-        return {
-            "match": False,
-            "score": 0,
-            "reasons": [mismatch],
-            "experience_min_years": exp_min,
-            "experience_max_years": exp_max,
-        }
+        return result(False, 0, [mismatch], exp_min, exp_max)
 
     candidate_years = config.get("candidate_experience_years")
     if exp_min is not None or exp_max is not None:
@@ -5343,13 +5427,7 @@ def match_details(job: dict[str, Any], config: dict[str, Any] | None = None) -> 
 
     threshold = int(config.get("match_threshold", 55))
 
-    return {
-        "match": score >= threshold and bool(role_hits),
-        "score": min(score, 100),
-        "reasons": reasons,
-        "experience_min_years": exp_min,
-        "experience_max_years": exp_max,
-    }
+    return result(score >= threshold and bool(role_hits), min(score, 100), reasons, exp_min, exp_max)
 
 
 def _notification_evidence_details(
@@ -5382,16 +5460,6 @@ def _notification_evidence_details(
     if preferred_modes and not job_mode and preferred_modes != all_modes:
         return {"alertable": False, "reasons": ["waiting for a source-stated work mode"]}
 
-    if config.get("require_explicit_experience_for_alerts") or config.get("candidate_experience_years") is not None:
-        experience = _experience_provenance_details(job)
-        low = details.get("experience_min_years")
-        high = details.get("experience_max_years")
-        if (
-            low is None and high is None
-            or experience["provenance"] not in {"description", "employer_stated"}
-        ):
-            return {"alertable": False, "reasons": ["waiting for source-stated experience"]}
-
     return {"alertable": True, "reasons": ["source evidence is sufficient for notification"]}
 
 
@@ -5401,6 +5469,11 @@ def alertability_details(job: dict[str, Any], details: dict[str, Any], config: d
 
     if not config.get("notifications_enabled", True):
         return {"alertable": False, "reasons": ["Telegram notifications disabled"]}
+
+    if job.get("source") == "instahyre" and not instahyre_details.has_complete_detail(
+        str(job.get("description") or ""), _job_source_details(job)
+    ):
+        return {"alertable": False, "reasons": ["waiting for the verified Instahyre job description"]}
 
     evidence = _notification_evidence_details(job, details, config)
     if not evidence["alertable"]:
@@ -8916,7 +8989,6 @@ def hirebase_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
         payload = hirebase.provider_query(
             provider, limit=HIREBASE_PROVIDER_LIMIT,
             ingested_after=window_start, page=page_number,
-            job_titles=config.get("target_roles", []),
         )
         try:
             estimated = hirebase.estimate(payload, requester=_tracked_hirebase_request)
@@ -9250,7 +9322,8 @@ def theirstack_api_collect(config: dict[str, Any]) -> list[dict[str, Any]]:
 
     titles: list[str] = []
     seen_titles: set[str] = set()
-    for value in config.get("target_roles", []):
+    discovery_titles = config.get("discovery_job_titles") or config.get("target_roles", [])
+    for value in discovery_titles:
         if not isinstance(value, str):
             continue
         title = re.sub(r"\s+", " ", value).strip()[:100]
@@ -9409,23 +9482,10 @@ def _brightdata_request(method: str, endpoint: str, **kwargs):
 
 
 def _brightdata_query_inputs(config: dict[str, Any], limit: int) -> tuple[list[dict[str, str]], int]:
-    # Use the app's broader LinkedIn search phrases rather than expanding every
-    # individual target role. This keeps the provider's rotating query set small
-    # enough to revisit each configured location promptly while preserving the
-    # same role coverage as the primary LinkedIn search lane.
+    # Keep the existing provider budget spread over the balanced role families.
     roles = config.get("linkedin_queries")
-    target_roles = config.get("target_roles", [])
     if not isinstance(roles, list) or not any(isinstance(role, str) and role.strip() for role in roles):
-        roles = target_roles
-    elif isinstance(target_roles, list):
-        query_text = " ".join(role.casefold() for role in roles if isinstance(role, str))
-        uncovered_roles = [
-            role.strip() for role in target_roles
-            if isinstance(role, str) and role.strip()
-            and role.strip().casefold() not in query_text
-        ]
-        if uncovered_roles:
-            roles = [*roles, " OR ".join(uncovered_roles)]
+        roles = config.get("discovery_job_titles") or config.get("target_roles", [])
     locations = config.get("locations", [])
     country_codes = {
         "india": "IN", "canada": "CA", "united states": "US", "usa": "US",
@@ -10827,6 +10887,7 @@ def require_authenticated(
     onboarding_read_paths = {
         ("GET", "/api/profile-taxonomy/options"),
         ("POST", "/api/profile-taxonomy/requests"),
+        ("POST", "/api/profile-taxonomy/suggested-roles"),
     }
     allowed_during_setup = request.url.path in {"/api/auth/me", "/api/auth/logout"} or (
         request.method, request.url.path
@@ -11544,10 +11605,17 @@ def _parse_resume_with_taxonomy(filename: str, content: bytes) -> dict[str, Any]
     result = resume_parser.parse_resume(
         filename, content, extra_skills=enabled_skills, extra_roles=enabled_roles
     )
-    skill_labels = {label.casefold() for label in enabled_skills}
     role_labels = {label.casefold() for label in enabled_roles}
-    result["skills"] = [label for label in result.get("skills", []) if label.casefold() in skill_labels][:30]
-    result["target_roles"] = [label for label in result.get("target_roles", []) if label.casefold() in role_labels][:10]
+    suggestions = result.get("suggestions", {})
+    suggestions["target_roles"] = [
+        label for label in suggestions.get("target_roles", [])
+        if isinstance(label, str) and label.casefold() in role_labels
+    ][:10]
+    # Skills explicitly listed in a resume may be absent from the admin catalog.
+    # Keep those reviewable suggestions; the save flow accepts bounded free-form skills.
+    suggestions["skills"] = [
+        label for label in suggestions.get("skills", []) if isinstance(label, str)
+    ][:100]
     return result
 
 
@@ -11614,10 +11682,11 @@ async def parse_preferences_linkedin(
     # The Preferences flow only applies matching fields, not identity or profile data.
     suggestions = result.get("suggestions", {})
     allowed_roles = {label.casefold() for label in enabled_roles}
-    allowed_skills = {label.casefold() for label in enabled_skills}
     return {"suggestions": {
         "target_roles": [item for item in suggestions.get("target_roles", []) if item.casefold() in allowed_roles],
-        "skills": [item for item in suggestions.get("skills", []) if item.casefold() in allowed_skills],
+        # Skills.csv entries are explicitly user-provided, even when the shared
+        # catalog has not yet been expanded to include them.
+        "skills": [item for item in suggestions.get("skills", []) if isinstance(item, str)][:100],
     }}
 
 
@@ -11729,6 +11798,19 @@ def submit_profile_taxonomy_request(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+@app.post("/api/profile-taxonomy/suggested-roles")
+def suggest_profile_roles_from_skills(
+    payload: dict[str, Any],
+    user: dict[str, Any] = Depends(require_authenticated),
+):
+    skills = payload.get("skills")
+    if not isinstance(skills, list) or len(skills) > 100 or any(not isinstance(skill, str) for skill in skills):
+        raise HTTPException(status_code=422, detail="Provide up to 100 selected skills.")
+    return {
+        "suggestions": profile_taxonomy.suggest_role_categories_from_skills(DB_PATH, skills),
+    }
+
+
 @app.get("/api/profile-taxonomy/role-title-phrases")
 def read_member_role_title_phrases(
     category: str,
@@ -11747,7 +11829,10 @@ def _recent_role_title_examples(category: str, limit: int = 12) -> list[str]:
     """Show recent public job titles that the same classifier assigns here."""
     try:
         categories = _supported_feed_role_categories()
-        mappings = profile_taxonomy.list_enabled_role_title_mappings(DB_PATH)
+        role_signal_context = profile_taxonomy.list_enabled_role_category_signal_context(DB_PATH)
+        role_category_patterns = _feed_role_category_context(
+            categories, None, role_signal_context["signals"], role_signal_context["overrides"],
+        )
         with connect_sqlite(DB_PATH) as conn:
             rows = conn.execute("""
                 SELECT title,description,source_details_json
@@ -11762,12 +11847,11 @@ def _recent_role_title_examples(category: str, limit: int = 12) -> list[str]:
     examples: list[str] = []
     seen: set[str] = set()
     for title, description, source_details in rows:
-        label = _feed_role_category(
-            str(title or ""), categories, mappings,
-            _role_classification_evidence(source_details, str(description or "")),
+        labels = _feed_role_categories_for_context(
+            str(title or ""), str(description or ""), source_details, role_category_patterns,
         )
         key = str(title or "").strip().casefold()
-        if key and key not in seen and _role_category_matches(label, [category]):
+        if key and key not in seen and any(_role_category_matches(label, [category]) for label in labels):
             seen.add(key)
             examples.append(str(title).strip())
             if len(examples) >= max(1, min(limit, 20)):
@@ -11887,20 +11971,63 @@ def read_admin_role_title_mappings():
 
 
 @app.post("/api/admin/profile-taxonomy/role-title-mappings", dependencies=[Depends(require_admin)])
-def create_admin_role_title_mapping(payload: dict[str, Any]):
+def create_admin_role_title_mapping(payload: dict[str, Any], background_tasks: BackgroundTasks):
     if set(payload) != {"category_id", "title"} or not all(isinstance(payload[key], str) for key in payload):
         raise HTTPException(status_code=422, detail="Provide a category ID and job title phrase.")
     try:
-        return {"mapping": profile_taxonomy.add_role_title_mapping(DB_PATH, payload["category_id"], payload["title"])}
+        mapping = profile_taxonomy.add_role_title_mapping(DB_PATH, payload["category_id"], payload["title"])
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    background_tasks.add_task(refresh_configured_user_evaluations)
+    return {"mapping": mapping}
 
 
 @app.delete("/api/admin/profile-taxonomy/role-title-mappings/{mapping_id}", dependencies=[Depends(require_admin)])
-def delete_admin_role_title_mapping(mapping_id: str):
+def delete_admin_role_title_mapping(mapping_id: str, background_tasks: BackgroundTasks):
     if not profile_taxonomy.delete_role_title_mapping(DB_PATH, mapping_id):
         raise HTTPException(status_code=404, detail="Title mapping not found.")
+    background_tasks.add_task(refresh_configured_user_evaluations)
     return {"deleted": True}
+
+
+@app.get("/api/admin/profile-taxonomy/role-signals", dependencies=[Depends(require_admin)])
+def read_admin_role_category_signals():
+    return profile_taxonomy.list_role_category_signals(DB_PATH)
+
+
+@app.post("/api/admin/profile-taxonomy/role-signals", dependencies=[Depends(require_admin)])
+def create_admin_role_category_signal(
+    payload: dict[str, Any],
+    background_tasks: BackgroundTasks,
+):
+    if set(payload) != {"category_id", "kind", "value"} or any(
+        not isinstance(payload[key], str) for key in payload
+    ):
+        raise HTTPException(status_code=422, detail="Provide a category, criterion type, and value.")
+    try:
+        signal = profile_taxonomy.add_role_category_signal(
+            DB_PATH, payload["category_id"], payload["kind"], payload["value"],
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    background_tasks.add_task(refresh_configured_user_evaluations)
+    return {"signal": signal}
+
+
+@app.delete("/api/admin/profile-taxonomy/role-signals/{signal_id}", dependencies=[Depends(require_admin)])
+def delete_admin_role_category_signal(signal_id: str, background_tasks: BackgroundTasks):
+    if not profile_taxonomy.delete_role_category_signal(DB_PATH, signal_id):
+        raise HTTPException(status_code=404, detail="Role criterion not found.")
+    background_tasks.add_task(refresh_configured_user_evaluations)
+    return {"deleted": True}
+
+
+@app.delete("/api/admin/profile-taxonomy/role-signals/category/{category_id}", dependencies=[Depends(require_admin)])
+def restore_admin_role_category_defaults(category_id: str, background_tasks: BackgroundTasks):
+    if not profile_taxonomy.restore_role_category_defaults(DB_PATH, category_id):
+        raise HTTPException(status_code=404, detail="Job category not found.")
+    background_tasks.add_task(refresh_configured_user_evaluations)
+    return {"restored": True}
 
 
 @app.get("/api/admin/profile-taxonomy/role-title-suggestions", dependencies=[Depends(require_admin)])
@@ -15329,8 +15456,11 @@ def _role_classification_evidence(source_details: Any, description: str = "") ->
 def _feed_role_category_patterns(
     category_labels: tuple[str, ...],
     title_mapping_pairs: tuple[tuple[str, str], ...],
+    signal_pairs: tuple[tuple[str, str, str], ...] = (),
+    overridden_categories: tuple[str, ...] = (),
 ):
     enabled_categories = {label.casefold(): label for label in category_labels}
+    overrides = {str(label).casefold() for label in overridden_categories}
 
     def enabled(label: str) -> str:
         return enabled_categories.get(label.casefold(), "")
@@ -15346,6 +15476,11 @@ def _feed_role_category_patterns(
         for title, category in title_mapping_pairs
         if (pattern := phrase_pattern(title)) and enabled(category)
     )
+    signals = tuple(
+        (enabled(category), kind, pattern)
+        for kind, value, category in signal_pairs
+        if (pattern := phrase_pattern(value)) and enabled(category)
+    )
     specific = tuple(
         (label, pattern)
         for label in sorted(
@@ -15354,17 +15489,17 @@ def _feed_role_category_patterns(
             key=len,
             reverse=True,
         )
-        if (pattern := phrase_pattern(label))
+        if label.casefold() not in overrides and (pattern := phrase_pattern(label))
     )
     title_rules = tuple(
         (enabled(category), re.compile(pattern))
         for category, pattern in _ROLE_TITLE_RULES
-        if enabled(category)
+        if enabled(category) and category.casefold() not in overrides
     )
     description_rules = tuple(
         (enabled(category), tuple((weight, re.compile(pattern)) for weight, pattern in signals))
         for category, signals in _ROLE_DESCRIPTION_EVIDENCE.items()
-        if enabled(category)
+        if enabled(category) and category.casefold() not in overrides
     )
     vague_title = re.compile(
         r"\b(engineer|engineering|analyst|manager|specialist|associate|coordinator|consultant|"
@@ -15372,7 +15507,7 @@ def _feed_role_category_patterns(
         r"admin|lead|director|professional|representative|agent|assistant|operator|worker|"
         r"advisor|adviser|clerk|support)\b"
     )
-    return enabled_categories, mappings, specific, title_rules, description_rules, vague_title
+    return enabled_categories, mappings, signals, specific, title_rules, description_rules, vague_title
 
 
 def _feed_role_category(
@@ -15380,50 +15515,169 @@ def _feed_role_category(
     categories: list[str] | None = None,
     title_mappings: list[dict[str, str]] | None = None,
     description: str = "",
+    source_details: Any = None,
+    role_signals: list[dict[str, str]] | None = None,
+    overridden_categories: list[str] | None = None,
 ) -> str:
-    value = re.sub(r"[^a-z0-9+#./ -]+", " ", str(title or "").casefold())
-    value = re.sub(r"\s+", " ", value).strip()
+    matches = _feed_role_categories(
+        title, categories, title_mappings, description, source_details,
+        role_signals, overridden_categories,
+    )
+    return matches[0] if matches else "Other"
+
+
+def _feed_role_categories(
+    title: str,
+    categories: list[str] | None = None,
+    title_mappings: list[dict[str, str]] | None = None,
+    description: str = "",
+    source_details: Any = None,
+    role_signals: list[dict[str, str]] | None = None,
+    overridden_categories: list[str] | None = None,
+) -> list[str]:
+    compiled_patterns = _feed_role_category_context(
+        categories, title_mappings, role_signals, overridden_categories,
+    )
+    return _feed_role_categories_for_context(title, description, source_details, compiled_patterns)
+
+
+def _feed_role_category_context(
+    categories: list[str] | None = None,
+    title_mappings: list[dict[str, str]] | None = None,
+    role_signals: list[dict[str, str]] | None = None,
+    overridden_categories: list[str] | None = None,
+):
     category_labels = tuple(categories or _JOB_ROLE_CATEGORIES)
     mapping_pairs = tuple(
         (str(mapping.get("title") or ""), str(mapping.get("category") or ""))
         for mapping in (title_mappings or ())
     )
-    enabled_categories, mappings, specific, title_rules, description_rules, vague_title = (
-        _feed_role_category_patterns(category_labels, mapping_pairs)
+    signal_pairs = tuple(
+        (str(signal.get("kind") or ""), str(signal.get("value") or ""), str(signal.get("category") or ""))
+        for signal in (role_signals or ())
     )
+    return _feed_role_category_patterns(
+        category_labels, mapping_pairs, signal_pairs,
+        tuple(str(value) for value in (overridden_categories or ())),
+    )
+
+
+def _feed_role_category_context_for_filter(
+    compiled_patterns: Any,
+    selected_categories: list[str],
+) -> tuple[Any, set[str]]:
+    """Preselect category rules once instead of rescanning the full taxonomy per job."""
+    enabled_categories, mappings, signals, specific, title_rules, description_rules, vague_title = compiled_patterns
+    relevant_categories = {
+        label for label in enabled_categories.values()
+        if any(_role_category_matches(label, [selected]) for selected in selected_categories)
+    }
+    return (
+        (
+            enabled_categories,
+            tuple(rule for rule in mappings if rule[0] in relevant_categories),
+            tuple(rule for rule in signals if rule[0] in relevant_categories),
+            tuple(rule for rule in specific if rule[0] in relevant_categories),
+            tuple(rule for rule in title_rules if rule[0] in relevant_categories),
+            tuple(rule for rule in description_rules if rule[0] in relevant_categories),
+            vague_title,
+        ),
+        relevant_categories,
+    )
+
+
+def _feed_role_categories_for_context(
+    title: str,
+    description: str = "",
+    source_details: Any = None,
+    compiled_patterns: Any = None,
+    category_filter: list[str] | None = None,
+) -> list[str]:
+    value = re.sub(r"[^a-z0-9+#./ -]+", " ", str(title or "").casefold())
+    value = re.sub(r"\s+", " ", value).strip()
+    evidence = re.sub(
+        r"[^a-z0-9+#./ -]+", " ",
+        f"{value} {str(description or '')[:12000]}".casefold(),
+    )
+    evidence = re.sub(r"\s+", " ", evidence).strip()
+    details = source_details if isinstance(source_details, dict) else _job_source_details(
+        {"source_details_json": source_details}
+    )
+    skill_values = details.get("key_skills") or []
+    if isinstance(skill_values, str):
+        skill_values = re.split(r"[,;|\n]+", skill_values)
+    skills = [
+        re.sub(r"\s+", " ", re.sub(r"[^a-z0-9+#./ -]+", " ", str(item).casefold())).strip()
+        for item in skill_values if isinstance(item, (str, int, float))
+    ]
+    structured_evidence = _role_classification_evidence(details, "")
+    structured_evidence = re.sub(
+        r"[^a-z0-9+#./ -]+", " ", structured_evidence.casefold(),
+    )
+    structured_evidence = re.sub(r"\s+", " ", structured_evidence).strip()
+    enabled_categories, mappings, signals, specific, title_rules, description_rules, vague_title = compiled_patterns
+    relevant_categories = None
+    if category_filter:
+        relevant_categories = category_filter if isinstance(category_filter, set) else {
+            label for label in enabled_categories.values()
+            if any(_role_category_matches(label, [selected]) for selected in category_filter)
+        }
+
+    def relevant(category: str) -> bool:
+        return relevant_categories is None or category in relevant_categories
+
+    matches: list[str] = []
+
+    def add(category: str) -> None:
+        if category and category.casefold() != "other" and relevant(category) and category not in matches:
+            matches.append(category)
+
     for category, pattern in mappings:
-        if category and pattern.search(value):
-            return category
+        if category and relevant(category) and pattern.search(value):
+            add(category)
+    for category, kind, pattern in signals:
+        if kind == "title" and relevant(category) and pattern.search(value):
+            add(category)
     for label, pattern in specific:
-        if pattern.search(value):
-            return label
+        if relevant(label) and pattern.search(value):
+            add(label)
     for label, pattern in title_rules:
-        if pattern.search(value):
-            return label
-    if not vague_title.search(value):
-        return enabled_categories.get("other", "Other")
+        if relevant(label) and pattern.search(value):
+            add(label)
+
+    for category, kind, pattern in signals:
+        if not relevant(category):
+            continue
+        if kind == "skill" and (
+            any(pattern.search(skill) for skill in skills)
+            or pattern.search(str(description or "")[:12000].casefold())
+        ):
+            add(category)
+        elif kind == "keyword" and (
+            pattern.search(evidence) or pattern.search(structured_evidence)
+        ):
+            add(category)
 
     # Description-based inference is used only after specific title evidence
     # and requires a clear score lead to avoid turning incidental JD terms
     # into a confident occupation label.
-    evidence = re.sub(r"[^a-z0-9+#./ -]+", " ", str(description or "")[:12000].casefold())
-    evidence = re.sub(r"\s+", " ", evidence).strip()
-    ranked = []
-    for label, signals in description_rules:
-        score = sum(weight for weight, pattern in signals if pattern.search(evidence))
-        if score:
-            ranked.append((score, label))
-    ranked.sort(key=lambda item: (-item[0], item[1].casefold()))
-    if ranked and ranked[0][0] >= 4 and (len(ranked) == 1 or ranked[0][0] - ranked[1][0] >= 2):
-        return ranked[0][1]
+    if not matches:
+        ranked = []
+        for label, signals in description_rules:
+            score = sum(weight for weight, pattern in signals if pattern.search(evidence))
+            if score:
+                ranked.append((score, label))
+        ranked.sort(key=lambda item: (-item[0], item[1].casefold()))
+        if ranked and ranked[0][0] >= 4 and (len(ranked) == 1 or ranked[0][0] - ranked[1][0] >= 2):
+            add(ranked[0][1])
 
     # Generic labels such as "Engineer", "Analyst", and "Manager" do not
     # identify an occupation family by themselves. Keep them discoverable as
     # unclassified unless the title at least establishes engineering work.
     engineering_unspecified = enabled_categories.get("engineering (unspecified)", "")
-    if engineering_unspecified and re.search(r"\b(engineer|engineering)\b", value):
-        return engineering_unspecified
-    return enabled_categories.get("other", "Other")
+    if not matches and engineering_unspecified and relevant(engineering_unspecified) and re.search(r"\b(engineer|engineering)\b", value):
+        add(engineering_unspecified)
+    return matches or [enabled_categories.get("other", "Other")]
 
 
 def _feed_job_role_category(
@@ -15432,9 +15686,13 @@ def _feed_job_role_category(
     source_details_json: str | dict | None,
     categories: list[str],
     title_mappings: list[dict[str, str]],
+    role_signals: list[dict[str, str]] | None = None,
+    overridden_categories: list[str] | None = None,
 ) -> str:
-    evidence = _role_classification_evidence(source_details_json, description)
-    return _feed_role_category(title, categories, title_mappings, evidence)
+    return _feed_role_category(
+        title, categories, title_mappings, description, source_details_json,
+        role_signals, overridden_categories,
+    )
 
 
 _EXPERIENCE_BANDS = {"entry", "junior", "mid", "senior", "unknown"}
@@ -15479,6 +15737,7 @@ def jobs(
     remote_only: bool = False,
     location: str = "",
     work_mode: str = "",
+    hiring_posts_only: bool = False,
     user: dict[str, Any] = Depends(require_authenticated),
     background_tasks: BackgroundTasks = None,
 ):
@@ -15509,6 +15768,18 @@ def jobs(
     role_category = str(role_category or "").strip()
     role_categories = _supported_feed_role_categories()
     selected_role_categories = _validated_feed_role_categories(role_category, role_categories)
+    role_signal_context = profile_taxonomy.list_enabled_role_category_signal_context(DB_PATH)
+    role_signals = role_signal_context["signals"]
+    role_category_overrides = role_signal_context["overrides"]
+    role_category_patterns = _feed_role_category_context(
+        role_categories, None, role_signals, role_category_overrides,
+    )
+    role_category_filter: set[str] | list[str] = selected_role_categories
+    role_category_filter_patterns = role_category_patterns
+    if selected_role_categories:
+        role_category_filter_patterns, role_category_filter = _feed_role_category_context_for_filter(
+            role_category_patterns, selected_role_categories,
+        )
     experience_band = str(experience_band or "").strip().casefold()
     if experience_band and experience_band not in _EXPERIENCE_BANDS:
         raise HTTPException(status_code=422, detail="experience_band must be entry, junior, mid, senior, or unknown.")
@@ -15533,7 +15804,7 @@ def jobs(
     if status not in {"matched", "all", "unmatched"}:
         raise HTTPException(status_code=422, detail="status must be matched, all, or unmatched.")
     if not is_admin and status == "unmatched":
-        raise HTTPException(status_code=403, detail="Users can view all jobs or their matched jobs.")
+        raise HTTPException(status_code=403, detail="Users can view background-relevant jobs or their matched jobs.")
     legacy_sort = sort if sort in {"newest", "match", "company"} else "newest"
     sort_by = sort_by or {
         "newest": "created_at", "match": "match_score", "company": "company"
@@ -15551,6 +15822,21 @@ def jobs(
             background_tasks, int(user["id"]), preferences
         )
 
+    personalized_feed = not is_admin and not browsing_without_preferences
+    personalization_pending = False
+    personalization_fingerprint = ""
+    personalization_ready = True
+    if personalized_feed:
+        evaluation_preferences = _with_user_role_title_context(int(user["id"]), preferences)
+        personalization_fingerprint = user_preferences.preferences_fingerprint(
+            evaluation_preferences, MATCHER_RULES_VERSION
+        )
+        personalization_ready = (
+            _user_job_evaluation_initialization_fingerprint(int(user["id"]))
+            == personalization_fingerprint
+        )
+        personalization_pending = not personalization_ready
+
     score_sql = "COALESCE(e.score, 0)"
     match_sql = "COALESCE(e.match, 0)"
     alertable_sql = "COALESCE(e.alertable, 0)"
@@ -15562,14 +15848,31 @@ def jobs(
         "user_id": user["id"], "cutoff": cutoff,
         "is_admin": int(is_admin), "role": user["role"],
     }
+    if personalized_feed:
+        params["preference_fingerprint"] = personalization_fingerprint
+        params["personalization_ready"] = int(personalization_ready)
     conditions = [
         "j.discovered_at >= :cutoff",
         "(j.source_owner_user_id IS NULL OR j.source_owner_user_id=:user_id)",
     ]
+    if hiring_posts_only:
+        params["hiring_post_cutoff"] = iso(now() - dt.timedelta(days=2))
+        conditions.append("""
+            j.source='hackernews' AND EXISTS (
+                SELECT 1 FROM hiring_posts hp
+                WHERE hp.job_id=j.id AND hp.last_seen_at>=:hiring_post_cutoff
+            )
+        """)
     if status == "matched":
         conditions.append(f"{match_sql}=1")
     elif status == "unmatched":
         conditions.append(f"{match_sql}=0")
+    if personalized_feed:
+        conditions.append(
+            ":personalization_ready=1 AND e.preference_fingerprint=:preference_fingerprint"
+        )
+        if status == "all":
+            conditions.append("e.relevant=1")
     if query:
         escaped_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         params["search_pattern"] = f"%{escaped_query.lower()}%"
@@ -15656,6 +15959,7 @@ def jobs(
     count_from = " FROM jobs j"
     if (
         status != "all"
+        or personalized_feed
         or (query and not use_evaluation_reasons_fts)
         or min_score
         or alertable_only
@@ -15690,14 +15994,19 @@ def jobs(
         conn.execute("BEGIN")
         if selected_role_categories:
             candidates = conn.execute(
-                "SELECT j.id, j.title" + count_from + where_sql, params,
+                "SELECT j.id, j.title, j.description, j.source_details_json" + count_from + where_sql, params,
             )
             location_matches = _feed_location_matcher(location_filters) if location_filters else None
             matched_ids = []
             for candidate in candidates:
-                if _role_category_matches(
-                    _feed_role_category(candidate["title"], role_categories),
-                    selected_role_categories,
+                candidate_categories = _feed_role_categories_for_context(
+                    candidate["title"], candidate["description"],
+                    candidate["source_details_json"], role_category_filter_patterns,
+                    role_category_filter,
+                )
+                if any(
+                    _role_category_matches(category, selected_role_categories)
+                    for category in candidate_categories
                 ):
                     matched_ids.append(int(candidate["id"]))
 
@@ -15748,6 +16057,8 @@ def jobs(
                 e.match AS evaluation_match,
                 e.score AS evaluation_score,
                 e.reasons_json AS evaluation_reasons_json,
+                e.relevant AS evaluation_relevant,
+                e.relevance_reasons_json AS evaluation_relevance_reasons_json,
                 e.experience_min_years AS evaluation_experience_min_years,
                 e.experience_max_years AS evaluation_experience_max_years,
                 e.alertable AS evaluation_alertable,
@@ -15812,7 +16123,11 @@ def jobs(
         )
         if item.get("source") == "hackernews":
             item["url"] = item["source_details"].get("apply_url") or item.get("url", "")
-        item["role_category"] = _feed_role_category(item.get("title"), role_categories)
+        item["role_categories"] = _feed_role_categories_for_context(
+            item.get("title"), item.get("description"), item.get("source_details"),
+            role_category_patterns,
+        )
+        item["role_category"] = item["role_categories"][0] if item["role_categories"] else "Other"
         use_admin_evaluation = (
             user["role"] == "admin" and item.get("source_owner_user_id") is None
         )
@@ -15830,6 +16145,11 @@ def jobs(
         item["match_reasons"] = parse_json_list(
             admin_reasons if use_admin_evaluation else member_reasons
         )
+        member_relevant = item.pop("evaluation_relevant", 0)
+        member_relevance_reasons = item.pop("evaluation_relevance_reasons_json", None)
+        if not is_admin:
+            item["background_relevant"] = bool(member_relevant or 0)
+            item["relevance_reasons"] = parse_json_list(member_relevance_reasons)
         member_exp_min = item.pop("evaluation_experience_min_years", None)
         member_exp_max = item.pop("evaluation_experience_max_years", None)
         admin_exp_min = item.pop("admin_evaluation_experience_min_years", None)
@@ -15875,7 +16195,11 @@ def jobs(
         "has_previous": page_number > 1,
         "has_next": offset + len(result) < total,
     }
-    return {"jobs": result, "pagination": pagination}
+    return {
+        "jobs": result,
+        "pagination": pagination,
+        "personalization_pending": personalization_pending,
+    }
 
 
 @app.get("/api/job-locations")
@@ -16076,7 +16400,9 @@ def job_detail(
             background_tasks, int(user["id"]), preferences
         )
     with _USER_EVALUATION_INIT_LOCK:
-        evaluation_initialization_pending = int(user["id"]) in _USER_EVALUATION_INIT_PENDING
+        evaluation_initialization_pending = _user_evaluation_init_key(
+            int(user["id"]), DB_PATH
+        ) in _USER_EVALUATION_INIT_PENDING
     with connect_sqlite(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
         row = conn.execute(

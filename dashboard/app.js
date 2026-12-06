@@ -59,7 +59,7 @@
     activeSection: 'jobsSection',
     filters: {
       search: '',
-      status: 'all',
+      status: 'matched',
       roleCategory: [],
       experienceBand: '',
       locations: [],
@@ -72,6 +72,7 @@
     },
     isPolling: false,
     isStaticFallback: false,
+    personalizationPending: false,
   };
 
   const tagInputs = {};
@@ -81,6 +82,8 @@
   let jobsFeedRequest;
   let jobsSearchTimer;
   let jobsFeedFilterTimer;
+  let personalizationPollTimer;
+  let personalizationPollCount = 0;
   let dailySummaryRequest;
   let signingOut = false;
   let appliedJobsReady;
@@ -850,6 +853,7 @@
       company: raw.company || 'Unknown Company',
       title: raw.title || 'Untitled Role',
       role_category: raw.role_category || '',
+      role_categories: Array.isArray(raw.role_categories) ? raw.role_categories.filter(Boolean) : (raw.role_category ? [raw.role_category] : []),
       location: (raw.location || raw.jd_location || '').split(',')
         .map(part => part.trim()).filter(Boolean).join(', ') || 'Location not specified',
       url: raw.url || '#',
@@ -864,6 +868,8 @@
       discovery_latency_seconds: raw.discovery_latency_seconds ?? null,
       match_score: score,
       likely_match: Boolean(raw.likely_match),
+      background_relevant: Boolean(raw.background_relevant),
+      relevance_reasons: Array.isArray(raw.relevance_reasons) ? raw.relevance_reasons : [],
       match_reasons: reasons,
       alertable: Boolean(raw.alertable),
       alertability_reasons: Array.isArray(raw.alertability_reasons) ? raw.alertability_reasons : [],
@@ -1721,8 +1727,11 @@
       taxonomyRequestParents.delete(requestId);
       if (kind === 'location' && action.startsWith('approve')) invalidateLocationFilterCache();
       showToast(action === 'reject' ? 'Member suggestion rejected.' : 'Suggestion added to the shared catalog.', 'success');
-      await Promise.all([loadTaxonomyRequests(), loadTaxonomyAdminItems()]);
-      if (kind === 'role' && action.startsWith('approve')) void populateRoleCategoryFilterOptions();
+      await Promise.all([loadTaxonomyRequests(), loadTaxonomyAdminItems(), loadRoleCategorySignals()]);
+      if (kind === 'role' && action.startsWith('approve')) {
+        void populateRoleCategoryFilterOptions();
+        void loadRoleCategorySignals();
+      }
     } catch (error) {
       showToast(error.message || 'Suggestion review failed.', 'error', 7000);
       buttons.forEach(button => { button.disabled = false; });
@@ -1808,6 +1817,69 @@
     return data.item;
   }
 
+  async function loadRoleCategorySignals() {
+    const mount = $('roleSignalItems');
+    const status = $('roleSignalStatus');
+    const categorySelect = $('roleSignalCategory');
+    if (!state.isAdmin || !mount || !categorySelect) return;
+    if (status) status.textContent = 'Loading category criteria…';
+    try {
+      const response = await authClient.request('/admin/profile-taxonomy/role-signals', { cache: 'no-store' });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.detail || `Category criteria could not be loaded (HTTP ${response.status}).`);
+      const categories = Array.isArray(data.categories) ? data.categories : [];
+      const currentId = categorySelect.value;
+      categorySelect.innerHTML = categories.filter(item => item.enabled).map(item =>
+        `<option value="${esc(item.id)}">${esc(item.label)}</option>`
+      ).join('');
+      if (categories.some(item => item.id === currentId && item.enabled)) categorySelect.value = currentId;
+      const categoryId = categorySelect.value;
+      const signals = (Array.isArray(data.signals) ? data.signals : [])
+        .filter(item => item.category_id === categoryId)
+        .map(item => ({ ...item, legacy: false }));
+      const legacy = (Array.isArray(data.legacy_title_mappings) ? data.legacy_title_mappings : [])
+        .filter(item => item.category_id === categoryId)
+        .map(item => ({ ...item, kind: 'title', legacy: true }));
+      const rows = [...signals, ...legacy];
+      mount.innerHTML = rows.length ? rows.map(item => `
+        <article class="taxonomy-admin-row" data-role-signal-id="${esc(item.id)}" data-legacy="${item.legacy ? 'true' : 'false'}">
+          <div class="taxonomy-admin-item-meta"><strong>${esc(item.kind === 'title' ? 'Title' : item.kind === 'skill' ? 'Skill' : 'Keyword')}</strong><small>${esc(item.value || item.title)}</small></div>
+          <div class="taxonomy-admin-item-actions"><button class="btn-pill btn-pill-secondary" type="button" data-role-signal-delete="${esc(item.id)}">Remove</button></div>
+        </article>`).join('') : '<div class="taxonomy-admin-empty">No criteria configured. Add a signal to use it for this category.</div>';
+      const selectedCategory = categories.find(item => item.id === categoryId);
+      const restore = $('roleSignalRestore');
+      if (restore) restore.hidden = !selectedCategory?.configured;
+      if (status) status.textContent = `${rows.length} criteria for ${selectedCategory?.label || 'this category'}${selectedCategory?.configured ? ' · custom criteria active' : ' · built-in rules active until you edit criteria'}.`;
+    } catch (error) {
+      if (status) status.textContent = error.message || 'Category criteria could not be loaded.';
+      mount.replaceChildren();
+    }
+  }
+
+  async function addRoleCategorySignal(payload) {
+    const response = await authClient.request('/admin/profile-taxonomy/role-signals', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || `Criterion could not be saved (HTTP ${response.status}).`);
+    return data.signal;
+  }
+
+  async function deleteRoleCategorySignal(signalId, legacy = false) {
+    const path = legacy
+      ? `/admin/profile-taxonomy/role-title-mappings/${encodeURIComponent(signalId)}`
+      : `/admin/profile-taxonomy/role-signals/${encodeURIComponent(signalId)}`;
+    const response = await authClient.request(path, { method: 'DELETE' });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || `Criterion could not be removed (HTTP ${response.status}).`);
+  }
+
+  async function restoreRoleCategoryDefaults(categoryId) {
+    const response = await authClient.request(`/admin/profile-taxonomy/role-signals/category/${encodeURIComponent(categoryId)}`, { method: 'DELETE' });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.detail || `Built-in criteria could not be restored (HTTP ${response.status}).`);
+  }
+
   // =========================================================================
   // 7. Toast Notifications System
   // =========================================================================
@@ -1837,6 +1909,18 @@
     const navLinks = [...document.querySelectorAll('.sidebar-nav-container .nav-link-item, .mobile-tab-btn')];
     const pageViews = [...document.querySelectorAll('.workspace-page')];
 
+    function moveOpportunityFeed(sectionId) {
+      const layout = document.querySelector('.feed-split-layout');
+      const placeholder = $('jobsFeedLayoutPlaceholder');
+      const postsMount = $('hiringPostsFeedMount');
+      if (!layout || !placeholder || !postsMount) return;
+      if (sectionId === 'hiringPostsSection') {
+        if (layout.parentElement !== postsMount) postsMount.appendChild(layout);
+      } else if (layout.parentElement !== placeholder.parentElement) {
+        placeholder.after(layout);
+      }
+    }
+
     function showSection(sectionId, updateRoute = true) {
       let target = $(sectionId) || $('jobsSection');
       if (!state.isAdmin && target.id === 'sourcesSection') {
@@ -1845,6 +1929,8 @@
       }
       const activeSectionChanged = state.activeSection !== target.id;
       state.activeSection = target.id;
+      moveOpportunityFeed(target.id);
+      syncFeedViewButtons();
 
       pageViews.forEach(view => {
         const active = view === target;
@@ -1872,11 +1958,10 @@
         renderAppliedTable();
       } else if (target.id === 'careerProfileSection') {
         void loadCareerEvidence();
-      } else if (target.id === 'hiringPostsSection') {
-        void loadHiringPosts();
       } else if (target.id === 'preferencesSection' && state.isAdmin) {
         void loadTaxonomyAdminItems();
         void loadTaxonomyRequests();
+        void loadRoleCategorySignals();
       } else if (target.id === 'sourcesSection') {
         renderSourceHealth();
         void loadSourceStatusTelemetry();
@@ -1890,6 +1975,11 @@
         target.scrollTop = 0;
         target.scrollLeft = 0;
         window.scrollTo(0, 0);
+        if (target.id === 'jobsSection' || target.id === 'hiringPostsSection') {
+          closeJobInspector();
+          state.feedPage = 1;
+          void loadJobsFeed({ refreshSummary: target.id === 'jobsSection' });
+        }
       }
 
       if (updateRoute) {
@@ -1935,65 +2025,6 @@
       window.showSection('accessSection', false);
     } else {
       window.showSection('jobsSection', false);
-    }
-  }
-
-  async function loadHiringPosts() {
-    const target = $('hiringPostsList');
-    try {
-      const response = await authClient.request('/hiring-posts', { cache: 'no-store' });
-      if (!response.ok) throw new Error('Could not load hiring posts.');
-      const { posts } = await response.json();
-      if (!posts.length) {
-        target.textContent = 'No recent hiring posts found for India.';
-        return;
-      }
-      target.innerHTML = posts.map(post => {
-        const experience = post.experience_min_years != null && post.experience_max_years != null
-          ? `${post.experience_min_years}–${post.experience_max_years} years`
-          : post.experience_min_years != null ? `${post.experience_min_years}+ years`
-            : post.experience_max_years != null ? `Up to ${post.experience_max_years} years` : '';
-        const facts = [
-          experience && `Experience: ${experience}`,
-          post.work_mode && `Work mode: ${post.work_mode}`,
-          post.employment_type && `Type: ${post.employment_type}`,
-          post.seniority && `Level: ${post.seniority}`,
-          post.salary && `Compensation: ${post.salary}`,
-        ].filter(Boolean);
-        const skills = Array.isArray(post.skills) ? post.skills : [];
-        const hasScore = post.match_score !== null && post.match_score !== undefined;
-        const reasons = Array.isArray(post.match_reasons) ? post.match_reasons : [];
-        const postUrl = `https://news.ycombinator.com/item?id=${encodeURIComponent(post.id)}`;
-        return `
-        <article class="hiring-post-card">
-          <div class="hiring-post-heading">
-            <div>
-              <h2 class="opportunity-title">${esc(post.title)}</h2>
-              <div class="opportunity-company">${esc(post.company)}</div>
-              <div class="auth-description">${esc(post.location)} · Hacker News · ${esc(new Date(post.posted_at).toLocaleString())}</div>
-            </div>
-            ${hasScore ? `<div class="hiring-post-score${post.match ? ' is-match' : ''}"><strong>${Math.round(Number(post.match_score) || 0)}%</strong><span>match</span></div>` : '<span class="hiring-post-score-pending">Match score unavailable</span>'}
-          </div>
-          ${facts.length ? `<div class="hiring-post-facts">${facts.map(fact => `<span>${esc(fact)}</span>`).join('')}</div>` : ''}
-          ${skills.length ? `<div class="hiring-post-skills"><strong>Key skills</strong>${skills.map(skill => `<span>${esc(skill)}</span>`).join('')}</div>` : ''}
-          ${post.alertable ? '<div class="hiring-post-alertable">Matches your alert preferences</div>' : ''}
-          ${reasons.length ? `<ul class="hiring-post-reasons">${reasons.map(reason => `<li>${esc(reason)}</li>`).join('')}</ul>` : ''}
-          ${post.description ? `<details class="hiring-post-details"><summary>Full post details</summary><div class="job-description-content">${renderMarkdownDescription(post.description)}</div></details>` : '<p class="auth-description">Post description was not available.</p>'}
-          <div class="hiring-post-actions">
-            ${post.apply_url ? `<a class="btn-action-primary" href="${esc(post.apply_url)}" target="_blank" rel="noopener noreferrer">Apply Direct ↗</a>` : '<span class="auth-description">No direct application link found in this post.</span>'}
-            <a class="btn-action-secondary" href="${postUrl}" target="_blank" rel="noopener noreferrer">Read post</a>
-            ${post.job_id ? `<button type="button" class="btn-action-secondary" data-post-job-id="${esc(post.job_id)}">View scored job</button>` : ''}
-          </div>
-        </article>`;
-      }).join('');
-      target.querySelectorAll('[data-post-job-id]').forEach(button => {
-        button.addEventListener('click', () => {
-          setPortalRoute(`job/${button.dataset.postJobId}`);
-          handlePortalRoute();
-        });
-      });
-    } catch {
-      target.textContent = 'Could not load hiring posts. Try opening this view again.';
     }
   }
 
@@ -2138,6 +2169,8 @@
   function renderFeed() {
     const container = $('jobsListContainer');
     if (!container) return;
+    const hiringPostsView = state.activeSection === 'hiringPostsSection';
+    const feedNoun = hiringPostsView ? 'hiring posts' : 'opportunities';
 
     // The API applies filters and sorting before cutting the page.
     const jobs = state.jobs;
@@ -2152,15 +2185,27 @@
     if (countText) {
       countText.innerHTML = 'Showing <b>' + firstItem +
         (lastItem > firstItem ? '–' + lastItem : '') +
-        '</b> of <b>' + pagination.total + '</b> opportunities';
+        '</b> of <b>' + pagination.total + '</b> ' + feedNoun;
     }
     const navBadge = $('jobsNavCount');
-    if (navBadge) navBadge.textContent = pagination.total;
+    if (navBadge && !hiringPostsView) navBadge.textContent = pagination.total;
+    const hiringPostsNavBadge = $('hiringPostsNavCount');
+    if (hiringPostsNavBadge) hiringPostsNavBadge.textContent = hiringPostsView ? pagination.total : hiringPostsNavBadge.textContent;
     updateFeedPagination(pagination);
 
     renderActiveFiltersBar();
 
     if (jobs.length === 0) {
+      if (state.personalizationPending) {
+        container.innerHTML = `
+          <div class="feed-personalization-wait" role="status" aria-live="polite">
+            <span class="feed-personalization-spinner" aria-hidden="true"></span>
+            <h3>Preparing your personalized jobs</h3>
+            <p>${personalizationPollCount >= 12 ? 'This is taking longer than usual. Use Sync to check again.' : 'We’re checking recent listings against your roles and skills. This runs in the background.'}</p>
+          </div>`;
+        return;
+      }
+      const relevantView = !state.isAdmin && state.filters.status === 'all';
       const hasActiveFilters = Boolean(
         state.filters.search || state.filters.source || state.filters.minScore > 0 ||
         state.filters.maxAge !== 72 || state.filters.alertableOnly ||
@@ -2170,8 +2215,8 @@
       container.innerHTML = `
         <div style="text-align:center;padding:48px 24px;color:var(--text-muted);display:flex;flex-direction:column;align-items:center;gap:12px;">
           <svg class="icon icon-lg" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"></circle><line x1="21" x2="16.65" y1="21" y2="16.65"></line></svg>
-          <h3 style="font-size:14px;color:var(--text-primary);font-weight:600;">${hasActiveFilters ? 'No matching opportunities found' : 'No opportunities in this time window'}</h3>
-          <p style="font-size:12.5px;color:var(--text-muted);max-width:320px;">${hasActiveFilters ? 'No job postings meet your active search and filter criteria.' : 'Try a wider freshness range or check back after the next source refresh.'}</p>
+          <h3 style="font-size:14px;color:var(--text-primary);font-weight:600;">${relevantView ? `No background-relevant ${feedNoun} found` : hasActiveFilters ? `No matching ${feedNoun} found` : `No ${feedNoun} in this time window`}</h3>
+          <p style="font-size:12.5px;color:var(--text-muted);max-width:320px;">${relevantView ? `No recent ${feedNoun} match your selected roles or skills.` : hasActiveFilters ? `No ${feedNoun} meet your active search and filter criteria.` : 'Try a wider freshness range or check back after the next source refresh.'}</p>
           ${hasActiveFilters ? '<button type="button" class="btn-action-primary" id="resetFiltersEmptyBtn" style="margin-top:4px;">Clear all filters</button>' : ''}
         </div>`;
       const resetBtn = $('resetFiltersEmptyBtn');
@@ -2185,7 +2230,11 @@
       const ts = jobTimestamp(job);
       const isSelected = String(state.selectedJobId) === String(job.id);
       const applied = isJobApplied(job.id);
-      const scoreTier = getScoreTierClass(job.match_score);
+      const showRelevantInsteadOfMatch = !state.isAdmin
+        && state.filters.status === 'all'
+        && job.background_relevant
+        && !job.likely_match;
+      const scoreTier = showRelevantInsteadOfMatch ? 'norm' : getScoreTierClass(job.match_score);
       const experienceProvenanceLabel = ({
         employer_stated: 'Employer-stated',
         description: 'From description',
@@ -2230,14 +2279,19 @@
         ? `<span class="tag-applied-compact">APPLIED</span>`
         : '';
 
-      const reasons = job.match_reasons || [];
+      const reasons = !job.likely_match && state.filters.status === 'all'
+        ? (job.relevance_reasons?.length ? job.relevance_reasons : (job.match_reasons || []))
+        : (job.match_reasons || []);
       const skills = job.skills_detected || [];
       const staleNotice = staleJobNotice(job);
 
       const signalsList = [];
-      if (job.role_category) {
-        signalsList.push(`<span class="signal-pill signal-role">${esc(job.role_category)}</span>`);
-      }
+      const roleCategories = Array.isArray(job.role_categories) && job.role_categories.length
+        ? job.role_categories : (job.role_category ? [job.role_category] : []);
+      roleCategories.slice(0, 3).forEach(category => {
+        signalsList.push(`<span class="signal-pill signal-role">${esc(category)}</span>`);
+      });
+      if (roleCategories.length > 3) signalsList.push(`<span class="signal-pill signal-role" title="${esc(roleCategories.slice(3).join(', '))}">+${roleCategories.length - 3} categories</span>`);
       skills.slice(0, 3).forEach(s => {
         signalsList.push(`<span class="signal-pill signal-skill">${esc(s)}</span>`);
       });
@@ -2250,6 +2304,7 @@
 
       const signalsHtml = signalsList.slice(0, 4).join('');
       const sourceAttribution = {
+        hackernews: { label: 'Hacker News', host: /^news\.ycombinator\.com$/i, path: /^\/item$/i },
         remoteok: { label: 'Remote OK', host: /^(?:www\.)?remoteok\.com$/i, path: /^\/remote-jobs\//i },
         himalayas: { label: 'Himalayas', host: /^himalayas\.app$/i, path: /^\/companies\//i },
         weworkremotely: { label: 'We Work Remotely', host: /^weworkremotely\.com$/i, path: /^\/remote-jobs\//i },
@@ -2268,11 +2323,20 @@
         } catch (_) { /* Fall back to the plain source label for malformed URLs. */ }
       }
 
+      const isHiringPost = hiringPostsView && String(job.source || '').toLowerCase() === 'hackernews';
+      const hiringPostApplyUrl = isHiringPost
+        ? String(job.source_details?.apply_url || '')
+        : '';
+      const actionUrl = isHiringPost
+        ? (hiringPostApplyUrl || job.source_details?.listing_url || job.url)
+        : job.url;
+      const actionLabel = isHiringPost && !hiringPostApplyUrl ? 'Read post' : 'Apply Direct';
+
       return `
         <article class="opportunity-row ${isSelected ? 'is-selected' : ''} ${job.alertable ? 'is-alertable' : ''}" data-job-id="${esc(job.id)}" tabindex="0" role="article" aria-label="${esc(job.title)} at ${esc(job.company)}">
           <div class="opportunity-score-col score-tier-${scoreTier}">
-            <span class="score-display-num">${job.match_score}%</span>
-            <span class="score-display-label">MATCH</span>
+            <span class="score-display-num">${showRelevantInsteadOfMatch ? '—' : `${job.match_score}%`}</span>
+            <span class="score-display-label"${showRelevantInsteadOfMatch ? ` title="${esc(job.relevance_reasons.join('; ') || 'Relevant to your selected roles or skills, but below the full match criteria.')}"` : ''}>${showRelevantInsteadOfMatch ? 'RELEVANT' : 'MATCH'}</span>
             ${alertableBadge}
             ${notificationBadge}
             ${appliedBadge}
@@ -2298,8 +2362,8 @@
           </div>
 
           <div class="opportunity-actions-col">
-            <a href="${esc(job.url)}" target="_blank" rel="noopener" class="btn-action-primary" data-job-id="${esc(job.id)}" title="Apply directly on source website">
-              <span>Apply Direct</span> ${SVG_ICONS.arrowUpRight}
+            <a href="${esc(actionUrl)}" target="_blank" rel="noopener" class="btn-action-primary" data-job-id="${esc(job.id)}" title="${isHiringPost && !hiringPostApplyUrl ? 'Read the original hiring post' : 'Apply directly on source website'}">
+              <span>${actionLabel}</span> ${SVG_ICONS.arrowUpRight}
             </a>
             <button type="button" class="btn-action-secondary ${applied ? 'is-applied' : ''} btn-action-applied" data-job-id="${esc(job.id)}" title="Track application">
               ${applied ? SVG_ICONS.check : SVG_ICONS.checkCircle}
@@ -2362,6 +2426,8 @@
       tags.push(`Query: "${esc(state.filters.search)}"`);
     }
     if (state.filters.status === 'matched') tags.push('View: Matched');
+    else if (state.activeSection === 'hiringPostsSection') tags.push('View: All relevant posts');
+    else if (!state.isAdmin) tags.push('View: All relevant');
     if (state.filters.roleCategory.length) tags.push(`Roles: ${esc(state.filters.roleCategory.join(', '))}`);
     if (state.filters.experienceBand) {
       const labels = {
@@ -2406,7 +2472,7 @@
 
   function clearAllFilters() {
     state.filters.search = '';
-    state.filters.status = 'all';
+    state.filters.status = 'matched';
     state.filters.roleCategory = [];
     state.filters.experienceBand = '';
     state.filters.locations = [];
@@ -4183,7 +4249,11 @@
     });
     const searchQuery = String(state.filters.search || '').trim();
     if (searchQuery) params.set('search', searchQuery);
-    if (state.filters.source) params.set('source', state.filters.source);
+    if (state.activeSection === 'hiringPostsSection') {
+      params.set('source', 'hackernews');
+      params.set('hiring_posts_only', 'true');
+    }
+    else if (state.filters.source) params.set('source', state.filters.source);
     if (state.filters.roleCategory.length) params.set('role_category', state.filters.roleCategory.join('||'));
     if (state.filters.experienceBand) params.set('experience_band', state.filters.experienceBand);
     if (state.filters.minScore > 0) params.set('min_score', String(state.filters.minScore));
@@ -4200,6 +4270,8 @@
     jobsSearchTimer = null;
     clearTimeout(jobsFeedFilterTimer);
     jobsFeedFilterTimer = null;
+    clearTimeout(personalizationPollTimer);
+    personalizationPollTimer = null;
     jobsFeedRequest?.controller.abort();
     jobsFeedRequest = null;
   }
@@ -4214,8 +4286,21 @@
   }
 
   function syncFeedViewButtons() {
+    const hiringPostsView = state.activeSection === 'hiringPostsSection';
+    const toolbar = document.querySelector('.feed-filter-toolbar');
+    const search = $('searchInput');
+    const feed = $('jobsListContainer');
+    const pagination = $('feedPagination');
+    toolbar?.setAttribute('aria-label', hiringPostsView ? 'Hiring Post Search and Filters' : 'Job Search and Filters');
+    search?.setAttribute('aria-label', hiringPostsView ? 'Search hiring posts' : 'Search jobs');
+    feed?.setAttribute('aria-label', hiringPostsView ? 'Relevant hiring posts' : 'Job opportunities');
+    pagination?.setAttribute('aria-label', hiringPostsView ? 'Hiring post pages' : 'Job feed pages');
+    $('refreshFeedBtn')?.setAttribute('title', hiringPostsView ? 'Refresh hiring posts' : 'Refresh live feed');
     document.querySelectorAll('[data-feed-status]').forEach(button => {
       const active = button.dataset.feedStatus === state.filters.status;
+      button.textContent = button.dataset.feedStatus === 'matched'
+        ? 'Matched'
+        : (hiringPostsView ? 'All posts' : (state.isAdmin ? 'All jobs' : 'All relevant'));
       button.classList.toggle('active', active);
       button.setAttribute('aria-pressed', String(active));
     });
@@ -4269,8 +4354,9 @@
     }
   }
 
-  async function loadJobsFeed({ refreshSummary = false, preferencesSaved = false } = {}) {
+  async function loadJobsFeed({ refreshSummary = false, preferencesSaved = false, personalizationRetry = false } = {}) {
     if (signingOut) return;
+    if (!personalizationRetry) personalizationPollCount = 0;
     const params = jobsFeedParams();
     const path = '/jobs?' + params.toString();
     cancelJobsFeed();
@@ -4285,6 +4371,16 @@
       if (jobsFeedRequest !== request) return;
       if (!jobsData) { window.location.reload(); return; }
 
+      state.personalizationPending = jobsData.personalization_pending === true;
+      if (state.personalizationPending && personalizationPollCount < 12) {
+        personalizationPollCount += 1;
+        personalizationPollTimer = window.setTimeout(() => {
+          personalizationPollTimer = null;
+          void loadJobsFeed({ personalizationRetry: true });
+        }, 5000);
+      } else if (!state.personalizationPending) {
+        personalizationPollCount = 0;
+      }
       const previousSelection = state.jobs.find(job => job.id === state.selectedJobId);
       state.jobs = (jobsData.jobs || []).map(normalizeJob).filter(Boolean);
       state.pagination = jobsData.pagination || {
@@ -4319,7 +4415,7 @@
         updateTelemetry(0, 0, 0, 'Feed Offline');
         renderFeed();
       }
-      if (state.activeSection === 'jobsSection' || preferencesSaved) {
+      if (state.activeSection === 'jobsSection' || state.activeSection === 'hiringPostsSection' || preferencesSaved) {
         showToast(state.pagination
           ? (preferencesSaved
             ? 'Preferences were saved, but jobs could not be refreshed. Showing the last loaded jobs.'
@@ -5251,8 +5347,7 @@
 
     // Refresh buttons
     $('refreshFeedBtn')?.addEventListener('click', () => {
-      if (state.activeSection === 'hiringPostsSection') void loadHiringPosts();
-      else void loadJobsFeed({ refreshSummary: true });
+      void loadJobsFeed({ refreshSummary: state.activeSection === 'jobsSection' });
     });
     $('refreshSourcesBtn')?.addEventListener('click', () => {
       if (!sourceHealthSaving) void loadSourceStatusTelemetry(true);
@@ -5364,6 +5459,49 @@
       clearTimeout(taxonomyAdminSearchTimer);
       taxonomyAdminSearchTimer = setTimeout(() => void loadTaxonomyAdminItems(), 220);
     });
+    $('roleSignalCategory')?.addEventListener('change', () => void loadRoleCategorySignals());
+    $('roleSignalRestore')?.addEventListener('click', async event => {
+      const button = event.currentTarget;
+      const categoryId = $('roleSignalCategory')?.value || '';
+      button.disabled = true;
+      try {
+        await restoreRoleCategoryDefaults(categoryId);
+        showToast('Built-in category rules restored. Existing job matches are refreshing.', 'success');
+        await loadRoleCategorySignals();
+      } catch (error) {
+        if ($('roleSignalStatus')) $('roleSignalStatus').textContent = error.message || 'Built-in rules could not be restored.';
+      } finally {
+        button.disabled = false;
+      }
+    });
+    $('roleSignalAddForm')?.addEventListener('submit', async event => {
+      event.preventDefault();
+      const categoryId = $('roleSignalCategory')?.value || '';
+      const kind = $('roleSignalKind')?.value || 'title';
+      const value = $('roleSignalValue')?.value.trim() || '';
+      try {
+        await addRoleCategorySignal({ category_id: categoryId, kind, value });
+        if ($('roleSignalValue')) $('roleSignalValue').value = '';
+        showToast('Category criterion saved. Existing job matches are refreshing.', 'success');
+        await loadRoleCategorySignals();
+      } catch (error) {
+        if ($('roleSignalStatus')) $('roleSignalStatus').textContent = error.message || 'Criterion could not be saved.';
+      }
+    });
+    $('roleSignalItems')?.addEventListener('click', async event => {
+      const button = event.target.closest('[data-role-signal-delete]');
+      if (!button) return;
+      button.disabled = true;
+      const row = button.closest('[data-role-signal-id]');
+      try {
+        await deleteRoleCategorySignal(button.dataset.roleSignalDelete, row?.dataset.legacy === 'true');
+        showToast('Category criterion removed. Existing job matches are refreshing.', 'success');
+        await loadRoleCategorySignals();
+      } catch (error) {
+        button.disabled = false;
+        if ($('roleSignalStatus')) $('roleSignalStatus').textContent = error.message || 'Criterion could not be removed.';
+      }
+    });
     $('taxonomyRequests')?.addEventListener('input', event => {
       const input = event.target.closest('[data-parent-search]');
       if (!input) return;
@@ -5436,7 +5574,10 @@
         if (input) input.value = '';
         showToast(`${kind === 'role' ? 'Role' : 'Skill'} added to the shared catalog.`, 'success');
         await loadTaxonomyAdminItems();
-        if (kind === 'role') void populateRoleCategoryFilterOptions();
+        if (kind === 'role') {
+          void populateRoleCategoryFilterOptions();
+          void loadRoleCategorySignals();
+        }
       } catch (error) {
         if ($('taxonomyAdminStatus')) $('taxonomyAdminStatus').textContent = error.message;
       }
@@ -5481,7 +5622,10 @@
           showToast(button.dataset.enabled === 'true' ? 'Catalog item enabled.' : 'Catalog item disabled.', 'success');
         }
         await loadTaxonomyAdminItems();
-        if (kind === 'role' && action !== 'parent') void populateRoleCategoryFilterOptions();
+        if (kind === 'role' && action !== 'parent') {
+          void populateRoleCategoryFilterOptions();
+          void loadRoleCategorySignals();
+        }
       } catch (error) {
         if ($('taxonomyAdminStatus')) $('taxonomyAdminStatus').textContent = error.message;
       }
@@ -5936,6 +6080,7 @@
     workspaceInitialized = true;
     state.currentUser = user;
     state.isAdmin = user?.role === 'admin';
+    syncFeedViewButtons();
     document.body.classList.add('auth-ready');
     document.body.classList.remove('user-ready');
     // Start the shared feed as soon as authentication and onboarding are done.
@@ -5997,8 +6142,9 @@
     }
 
     const refreshFeedIfVisible = () => {
-      if (state.activeSection !== 'jobsSection' || document.visibilityState !== 'visible' || jobsFeedRequest || jobsSearchTimer) return;
-      void loadJobsFeed({ refreshSummary: true });
+      if (!['jobsSection', 'hiringPostsSection'].includes(state.activeSection)
+          || document.visibilityState !== 'visible' || jobsFeedRequest || jobsSearchTimer) return;
+      void loadJobsFeed({ refreshSummary: state.activeSection === 'jobsSection' });
     };
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') refreshFeedIfVisible();

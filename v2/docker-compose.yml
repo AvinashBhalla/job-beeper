@@ -1,6 +1,6 @@
 services:
   radar:
-    image: job-beeper-prod-release:ats-discovery-20261204
+    image: job-beeper-prod-release:main
     build:
       context: ..
       dockerfile: v2/Dockerfile

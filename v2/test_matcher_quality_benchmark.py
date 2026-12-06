@@ -25,7 +25,8 @@ class MatcherQualityBenchmarkTests(unittest.TestCase):
         self.assertTrue(mismatch["review_required"])
         self.assertEqual(mismatch["status"], "review_required")
         self.assertTrue(mismatch["actual_match"])
-        self.assertEqual(mismatch["score"], 88)
+        # Structured skill evidence must not be counted as title evidence.
+        self.assertEqual(mismatch["score"], 73)
         self.assertEqual(report["summary"]["review_cases_currently_matching"], 1)
 
 

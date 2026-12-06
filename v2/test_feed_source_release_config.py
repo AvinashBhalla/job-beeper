@@ -17,7 +17,7 @@ class FeedSourceReleaseConfigTests(unittest.TestCase):
         self.assertFalse(enabled["weworkremotely"])
         self.assertNotIn("hiringcafe", enabled)
         self.assertEqual(config["poll_seconds"]["himalayas"], 3600)
-        self.assertEqual(config["config_version"], 27)
+        self.assertEqual(config["config_version"], 28)
 
     def test_dev_and_default_have_feed_cadence_and_flags(self):
         for filename in ("config.json", "config.dev.json", "config.prod.json"):

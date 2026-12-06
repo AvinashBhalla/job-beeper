@@ -248,10 +248,18 @@ def parse_linkedin_export(
             for alias in aliases:
                 skill_aliases[alias.casefold()] = skill_aliases[canonical.casefold()]
     skills: list[str] = []
+    skill_keys: set[str] = set()
     for row in parsed.get("skills.csv", []):
-        label = skill_aliases.get(row.get("name", "").casefold())
-        if label and label.casefold() not in {item.casefold() for item in skills}:
+        raw_label = " ".join(str(row.get("name", "")).split()).strip(" ,;|")
+        label = skill_aliases.get(raw_label.casefold(), raw_label)
+        if len(label) > 120 or not re.search(r"[a-z0-9]", label, re.I):
+            continue
+        key = label.casefold()
+        if label and key not in skill_keys:
             skills.append(label)
+            skill_keys.add(key)
+            if len(skills) >= 100:
+                break
 
     role_labels = list(extra_roles) if extra_roles else [category for category, _pattern in resume_parser._RESUME_ROLE_RULES]
     position_titles = [
@@ -281,8 +289,8 @@ def parse_linkedin_export(
     )
     combined_text = "\n".join((profile.get("headline", ""), profile.get("summary", ""), combined_text))
     inferred_skills = resume_parser._find_skills(combined_text, default_skills)
-    skill_set = {item.casefold() for item in skills}
-    skills.extend(item for item in inferred_skills if item.casefold() not in skill_set)
+    skills.extend(item for item in inferred_skills if item.casefold() not in skill_keys)
+    skill_keys.update(item.casefold() for item in inferred_skills)
     skills = skills[:100]
     career_evidence = _career_evidence(parsed, skills)
     certifications = list(dict.fromkeys(

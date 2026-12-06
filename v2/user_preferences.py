@@ -297,6 +297,8 @@ def init_preferences_schema(db_path: Path) -> None:
                 experience_max_years REAL,
                 alertable INTEGER NOT NULL DEFAULT 0,
                 alertability_reasons_json TEXT NOT NULL DEFAULT '[]',
+                relevant INTEGER NOT NULL DEFAULT 0,
+                relevance_reasons_json TEXT NOT NULL DEFAULT '[]',
                 UNIQUE(user_id, job_id)
             );
             CREATE INDEX IF NOT EXISTS idx_user_job_evaluations_feed
@@ -309,6 +311,22 @@ def init_preferences_schema(db_path: Path) -> None:
                 initialized_at TEXT NOT NULL
             );
             """
+        )
+        columns = {
+            str(row[1])
+            for row in conn.execute("PRAGMA table_info(user_job_evaluations)")
+        }
+        if "relevant" not in columns:
+            conn.execute(
+                "ALTER TABLE user_job_evaluations ADD COLUMN relevant INTEGER NOT NULL DEFAULT 0"
+            )
+        if "relevance_reasons_json" not in columns:
+            conn.execute(
+                "ALTER TABLE user_job_evaluations ADD COLUMN relevance_reasons_json TEXT NOT NULL DEFAULT '[]'"
+            )
+        conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_user_job_evaluations_relevant
+               ON user_job_evaluations(user_id, relevant, preference_fingerprint, evaluated_at DESC)"""
         )
 
 
@@ -434,6 +452,8 @@ def preferences_fingerprint(preferences: dict[str, Any], matcher_rules_version: 
         for key in (
             "_role_categories",
             "_role_title_mappings",
+            "_role_category_signals",
+            "_role_category_overrides",
             "_personal_role_title_aliases",
         )
         if key in preferences

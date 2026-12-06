@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import sqlite3
 import tempfile
+import time
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -15,6 +16,8 @@ from v2 import auth, radar, user_preferences, user_notifications, profile_taxono
 
 class UserScopedJobFeedTests(unittest.TestCase):
     def setUp(self):
+        if not self._wait_for_evaluation_worker():
+            self.fail("A prior user-evaluation worker did not finish before test setup")
         self.temp_dir = tempfile.TemporaryDirectory()
         self.db_path = Path(self.temp_dir.name) / "user-feed.sqlite3"
         self.config_path = Path(self.temp_dir.name) / "config.json"
@@ -71,9 +74,37 @@ class UserScopedJobFeedTests(unittest.TestCase):
 
     def tearDown(self):
         self.client.close()
+        if not self._wait_for_evaluation_worker():
+            self.fail("User-evaluation worker did not finish before database cleanup")
         self.config_patch.stop()
         self.db_patch.stop()
         self.temp_dir.cleanup()
+
+    def _wait_for_evaluation_worker(self, timeout: float = 30) -> bool:
+        deadline = time.monotonic() + timeout
+        while True:
+            with radar._USER_EVALUATION_INIT_LOCK:
+                worker = radar._USER_EVALUATION_INIT_WORKER
+                queue_pending = bool(radar._USER_EVALUATION_INIT_QUEUE)
+            if worker is None and not queue_pending:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            if worker is not None:
+                worker.join(min(0.05, remaining))
+            else:
+                time.sleep(min(0.01, remaining))
+
+    def _get_jobs(self, path: str):
+        response = self.client.get(path)
+        if response.status_code == 200 and response.json().get("personalization_pending"):
+            self.assertTrue(
+                self._wait_for_evaluation_worker(),
+                "Personalized jobs did not finish initializing",
+            )
+            response = self.client.get(path)
+        return response
 
     def _login(self, email: str, password: str):
         with radar.connect_sqlite(self.db_path) as conn:
@@ -102,10 +133,10 @@ class UserScopedJobFeedTests(unittest.TestCase):
             ).status_code,
             200,
         )
-        response = self.client.get("/api/jobs")
+        response = self._get_jobs("/api/jobs")
         self.assertEqual(response.status_code, 200)
-        recent = self.client.get("/api/jobs?minutes=4320&max_age_hours=72&page=1&per_page=1").json()
-        all_time = self.client.get("/api/jobs?all_time=true&page=2&per_page=1").json()
+        recent = self._get_jobs("/api/jobs?minutes=4320&max_age_hours=72&page=1&per_page=1").json()
+        all_time = self._get_jobs("/api/jobs?all_time=true&page=2&per_page=1").json()
         self.assertEqual(all_time["pagination"]["total"], recent["pagination"]["total"] + 1)
         self.assertEqual(all_time["pagination"]["page"], 2)
         older_job = all_time["jobs"][0]
@@ -165,7 +196,7 @@ class UserScopedJobFeedTests(unittest.TestCase):
         self.assertEqual(saved.status_code, 200, saved.text)
         self.assertTrue(saved.json()["preferences"]["onboarding_complete"])
 
-        feed = self.client.get("/api/jobs?minutes=10080&status=matched")
+        feed = self._get_jobs("/api/jobs?minutes=10080&status=matched")
         self.assertEqual(feed.status_code, 200, feed.text)
         titles = {job["title"] for job in feed.json()["jobs"]}
         self.assertIn("Python Developer", titles)
@@ -200,8 +231,8 @@ class UserScopedJobFeedTests(unittest.TestCase):
         radar.upsert_jobs(extra_jobs, config)
         self.assertEqual(self._login("a@example.com", "user-a-password-long").status_code, 200)
 
-        first = self.client.get("/api/jobs?minutes=10080&page=1&per_page=2&status=matched&sort_by=created_at&sort_order=desc&search=python")
-        second = self.client.get("/api/jobs?minutes=10080&page=2&per_page=2&status=matched&sort_by=created_at&sort_order=desc&search=python")
+        first = self._get_jobs("/api/jobs?minutes=10080&page=1&per_page=2&status=matched&sort_by=created_at&sort_order=desc&search=python")
+        second = self._get_jobs("/api/jobs?minutes=10080&page=2&per_page=2&status=matched&sort_by=created_at&sort_order=desc&search=python")
         self.assertEqual(first.status_code, 200, first.text)
         self.assertEqual(second.status_code, 200, second.text)
         first_data = first.json()
@@ -244,7 +275,7 @@ class UserScopedJobFeedTests(unittest.TestCase):
         ]
         radar.upsert_jobs(jobs, config)
         self.assertEqual(self._login("a@example.com", "user-a-password-long").status_code, 200)
-        response = self.client.get("/api/jobs?minutes=10080&page=1&per_page=20&status=matched")
+        response = self._get_jobs("/api/jobs?minutes=10080&page=1&per_page=20&status=matched")
         self.assertEqual(response.status_code, 200, response.text)
         by_source_job_id = {job["source_job_id"]: job for job in response.json()["jobs"]}
         self.assertEqual(by_source_job_id["python-employer-exp"]["experience_provenance"], "employer_stated")
@@ -277,12 +308,12 @@ class UserScopedJobFeedTests(unittest.TestCase):
 
     def test_job_feed_filters_and_match_sort_apply_before_pagination(self):
         self.assertEqual(self._login("a@example.com", "user-a-password-long").status_code, 200)
-        response = self.client.get(
+        response = self._get_jobs(
             "/api/jobs?minutes=10080&page=1&per_page=20&status=matched&source=naukri&min_score=55&sort_by=match_score&sort_order=desc"
         )
         self.assertEqual(response.status_code, 200, response.text)
         data = response.json()
-        self.assertEqual(data["pagination"]["total"], 1)
+        self.assertEqual(data["pagination"]["total"], 1, data)
         self.assertEqual(len(data["jobs"]), 1)
         self.assertEqual(data["jobs"][0]["source"], "naukri")
 
@@ -519,22 +550,22 @@ class UserScopedJobFeedTests(unittest.TestCase):
 
     def test_each_user_receives_independent_job_evaluations(self):
         self.assertEqual(self._login("a@example.com", "user-a-password-long").status_code, 200)
-        feed_a = self.client.get("/api/jobs?minutes=10080&limit=20&status=matched")
+        feed_a = self._get_jobs("/api/jobs?minutes=10080&limit=20&status=matched")
         self.assertEqual(feed_a.status_code, 200)
         by_title_a = {job["title"]: job for job in feed_a.json()["jobs"]}
-        self.assertEqual(set(by_title_a), {"Python Developer"})
+        self.assertEqual(set(by_title_a), {"Python Developer"}, feed_a.json())
         self.assertTrue(by_title_a["Python Developer"]["likely_match"])
         self.assertEqual(by_title_a["Python Developer"]["notification_status"], "not_eligible")
         self.assertIsNone(by_title_a["Python Developer"]["notification_sent_at"])
         self.assertIsNone(by_title_a["Python Developer"]["notification_last_error"])
         # Filter the user's matches in SQL before LIMIT; otherwise the newer
         # non-match can consume the one-row cap and hide this older match.
-        capped = self.client.get("/api/jobs?minutes=10080&limit=1&status=matched")
+        capped = self._get_jobs("/api/jobs?minutes=10080&limit=1&status=matched")
         self.assertEqual(capped.status_code, 200)
         self.assertEqual([job["title"] for job in capped.json()["jobs"]], ["Python Developer"])
 
         self.assertEqual(self._login("b@example.com", "user-b-password-long").status_code, 200)
-        feed_b = self.client.get("/api/jobs?minutes=10080&limit=20&status=matched")
+        feed_b = self._get_jobs("/api/jobs?minutes=10080&limit=20&status=matched")
         self.assertEqual(feed_b.status_code, 200)
         by_title_b = {job["title"]: job for job in feed_b.json()["jobs"]}
         self.assertEqual(set(by_title_b), {"QA Engineer"})
@@ -549,14 +580,14 @@ class UserScopedJobFeedTests(unittest.TestCase):
             headers={"X-CSRF-Token": csrf},
         )
         self.assertEqual(saved.status_code, 200)
-        updated = self.client.get("/api/jobs?minutes=10080&limit=20&status=matched")
+        updated = self._get_jobs("/api/jobs?minutes=10080&limit=20&status=matched")
         by_title = {job["title"]: job for job in updated.json()["jobs"]}
         self.assertEqual(set(by_title), {"QA Engineer"})
         self.assertTrue(by_title["QA Engineer"]["likely_match"])
 
         # The second user's independent profile/evaluations remain unchanged.
         self.assertEqual(self._login("b@example.com", "user-b-password-long").status_code, 200)
-        second = self.client.get("/api/jobs?minutes=10080&limit=20&status=matched")
+        second = self._get_jobs("/api/jobs?minutes=10080&limit=20&status=matched")
         second_by_title = {job["title"]: job for job in second.json()["jobs"]}
         self.assertEqual(set(second_by_title), {"QA Engineer"})
         self.assertTrue(second_by_title["QA Engineer"]["likely_match"])
@@ -584,9 +615,10 @@ class UserScopedJobFeedTests(unittest.TestCase):
             self._login("late-admin@example.com", "late-admin-password-long").status_code,
             200,
         )
-        response = self.client.get("/api/jobs?minutes=10080&limit=20")
+        response = self._get_jobs("/api/jobs?minutes=10080&limit=20")
         self.assertEqual(response.status_code, 200)
         self.assertGreater(len(response.json()["jobs"]), 0)
+        self.assertTrue(self._wait_for_evaluation_worker())
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
             self.assertGreater(
                 conn.execute(

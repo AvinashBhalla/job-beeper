@@ -8,8 +8,8 @@
   <link rel="icon" type="image/svg+xml" href="/dashboard/favicon.svg?v=20261202">
   <script defer src="/dashboard/posthog.js?v=posthog-async-20261202"></script>
   <title>Break-up — Opportunity Radar</title>
-  <link rel="stylesheet" href="/dashboard/styles.css?v=feed-role-filter-loading-v2-20261205">
-  <link id="onboardingStylesheet" rel="stylesheet" href="/dashboard/onboarding.css?v=resume-parsing-foreground-v2-20261206" media="print">
+  <link rel="stylesheet" href="/dashboard/styles.css?v=hiring-posts-20261207">
+  <link id="onboardingStylesheet" rel="stylesheet" href="/dashboard/onboarding.css?v=role-suggestions-20261206" media="print">
 </head>
 
 <body>
@@ -127,6 +127,7 @@
           <a class="nav-link-item" href="#hiring-posts" data-section="hiringPostsSection">
             <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M20 14a2 2 0 0 1-2 2H8l-4 4V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2zM8 9h8m-8 3h5"></path></svg>
             <span>Hiring Posts</span>
+            <span class="nav-counter" id="hiringPostsNavCount">0</span>
           </a>
           <a class="nav-link-item" href="#applied" data-section="appliedSection" id="navApplied">
             <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path><polyline points="22 4 12 14.01 9 11.01"></polyline></svg>
@@ -262,6 +263,7 @@
              1. JOBS FEED SECTION (Split Master / Inspector)
              =================================================================== -->
         <section id="jobsSection" class="workspace-page active-page" aria-label="Jobs Feed Workspace">
+          <div id="jobsFeedLayoutPlaceholder" hidden></div>
           <div class="feed-split-layout">
             <!-- Left Master Feed Pane -->
             <div class="feed-master-pane">
@@ -286,8 +288,8 @@
                 <div class="feed-view-classification-row">
                   <div class="feed-view-role-filters">
                     <div class="feed-view-switch" role="group" aria-label="Choose jobs to browse">
-                      <button type="button" class="feed-view-btn active" data-feed-status="all" aria-pressed="true">All jobs</button>
-                      <button type="button" class="feed-view-btn" data-feed-status="matched" aria-pressed="false">Matched</button>
+                      <button type="button" class="feed-view-btn active" data-feed-status="matched" aria-pressed="true">Matched</button>
+                      <button type="button" class="feed-view-btn" data-feed-status="all" aria-pressed="false">All relevant</button>
                     </div>
                     <div id="roleCategoryFilterMount" class="dropdown-mount-cell"></div>
                   </div>
@@ -436,9 +438,7 @@
              2. APPLIED JOBS SECTION
              =================================================================== -->
         <section id="hiringPostsSection" class="workspace-page" aria-label="Hiring Posts">
-          <div class="view-content-wrapper">
-            <div id="hiringPostsList" class="hiring-posts-list" aria-live="polite">Loading hiring posts…</div>
-          </div>
+          <div id="hiringPostsFeedMount" class="hiring-posts-feed-mount"></div>
         </section>
 
         <section id="appliedSection" class="workspace-page" aria-label="Applied Workspace">
@@ -827,6 +827,21 @@
                 </div>
                 <p id="taxonomyAdminStatus" class="form-help-text" role="status" aria-live="polite">Loading shared catalog…</p>
                 <div id="taxonomyAdminItems" class="taxonomy-admin-items" aria-live="polite"></div>
+                <section class="taxonomy-role-signal-editor" aria-labelledby="roleSignalHeading">
+                  <h3 id="roleSignalHeading">Job category matching criteria</h3>
+                  <p class="form-help-text">Titles match the posting title, skills match extracted job skills, and keywords match the title or job description. Any one signal assigns the category, and one job can belong to multiple categories. Editing a category here makes its listed criteria authoritative for existing and newly discovered jobs.</p>
+                  <label class="form-field-group" for="roleSignalCategory"><span class="form-field-label">Category</span>
+                    <select id="roleSignalCategory" class="number-field-input"></select>
+                  </label>
+                  <form id="roleSignalAddForm" class="taxonomy-admin-add">
+                    <select id="roleSignalKind" class="number-field-input" aria-label="Criterion type"><option value="title">Title</option><option value="skill">Skill</option><option value="keyword">Keyword</option></select>
+                    <input id="roleSignalValue" class="number-field-input" maxlength="120" placeholder="Add a title, skill, or keyword" required>
+                    <button class="btn-pill btn-pill-primary" type="submit">Add criterion</button>
+                  </form>
+                  <p id="roleSignalStatus" class="form-help-text" role="status" aria-live="polite">Loading criteria…</p>
+                  <button id="roleSignalRestore" class="btn-pill btn-pill-secondary" type="button" hidden>Restore built-in rules</button>
+                  <div id="roleSignalItems" class="taxonomy-admin-items" aria-live="polite"></div>
+                </section>
                 <div class="taxonomy-request-review">
                   <h3>Member suggestions</h3>
                   <p class="form-help-text">Approve a suggestion to add it to the shared catalog. For a location, select its parent country or state first.</p>
@@ -1097,8 +1112,8 @@
 
   <script defer src="/dashboard/auth.js?v=clerk-prefetch-20261202-perf"></script>
   <script defer src="/dashboard/location-catalog.js?v=onboarding-location-cache-20261206"></script>
-  <script defer src="/dashboard/onboarding.js?v=resume-parsing-foreground-v2-20261206"></script>
-  <script defer src="/dashboard/app.js?v=onboarding-cancel-20261206"></script>
+  <script defer src="/dashboard/onboarding.js?v=role-suggestions-20261206"></script>
+  <script defer src="/dashboard/app.js?v=hiring-posts-20261207"></script>
 </body>
 
 </html>

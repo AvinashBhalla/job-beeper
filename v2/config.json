@@ -31,18 +31,26 @@
     "Delhi"
   ],
   "linkedin_queries": [
-    "software engineer OR software developer",
-    "full stack developer OR full stack engineer OR frontend developer OR frontend engineer OR backend developer OR backend engineer",
-    "react developer OR react engineer OR python developer OR python engineer OR automation engineer",
-    "AI engineer OR LLM engineer OR AI developer"
+    "software engineer OR software developer OR data analyst OR data scientist",
+    "financial analyst OR accountant OR finance manager OR auditor OR payroll specialist",
+    "sales representative OR account executive OR account manager OR business development OR customer success",
+    "recruiter OR talent acquisition OR human resources OR HR manager OR HR business partner",
+    "marketing manager OR digital marketing OR product manager OR UX designer OR graphic designer OR operations manager",
+    "registered nurse OR healthcare administrator OR clinical research OR teacher OR instructional designer OR legal assistant"
   ],
   "naukri_queries": [
     "software engineer",
-    "full stack developer",
-    "react developer",
-    "python developer",
-    "automation engineer",
-    "AI engineer"
+    "data analyst",
+    "financial analyst",
+    "accountant",
+    "sales executive",
+    "account manager",
+    "marketing manager",
+    "human resources recruiter",
+    "operations manager",
+    "UX designer",
+    "registered nurse",
+    "teacher"
   ],
   "target_roles": [
     "software engineer",
@@ -159,7 +167,7 @@
     "eightfold": false,
     "jibe": false
   },
-  "config_version": 27,
+  "config_version": 28,
   "workday_boards": [],
   "greenhouse_boards": [
     {
@@ -224,5 +232,47 @@
       "careers_url": "https://jobicy.com/api/jobs",
       "company": "Jobicy"
     }
+  ],
+  "discovery_job_titles": [
+    "Software Engineer",
+    "Software Developer",
+    "Data Analyst",
+    "IT Support Specialist",
+    "Financial Analyst",
+    "Accountant",
+    "Finance Manager",
+    "Financial Controller",
+    "Tax Accountant",
+    "Auditor",
+    "Sales Representative",
+    "Account Executive",
+    "Account Manager",
+    "Business Development Representative",
+    "Customer Success Manager",
+    "Customer Support Specialist",
+    "Marketing Manager",
+    "Digital Marketing Specialist",
+    "SEO Specialist",
+    "Content Writer",
+    "Communications Manager",
+    "Recruiter",
+    "Talent Acquisition Specialist",
+    "HR Generalist",
+    "HR Business Partner",
+    "Operations Manager",
+    "Project Manager",
+    "Supply Chain Analyst",
+    "Procurement Specialist",
+    "Business Analyst",
+    "Product Manager",
+    "Product Designer",
+    "UX Designer",
+    "Graphic Designer",
+    "Registered Nurse",
+    "Clinical Research Associate",
+    "Healthcare Administrator",
+    "Teacher",
+    "Instructional Designer",
+    "Legal Assistant"
   ]
 }

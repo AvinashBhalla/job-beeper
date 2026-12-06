@@ -119,6 +119,27 @@ class ProfileTaxonomyRequestTests(unittest.TestCase):
         self.assertTrue(reviewed["item"]["enabled"])
         self.assertIn("OCaml", profile_taxonomy.list_enabled_labels(self.db_path, "skill"))
 
+    def test_role_suggestions_require_skill_boundaries_for_partial_matches(self):
+        finance = profile_taxonomy.add_item(self.db_path, "role", "Finance & Accounting")
+        profile_taxonomy.add_role_category_signal(
+            self.db_path, finance["id"], "skill", "financial reporting",
+        )
+
+        self.assertEqual(profile_taxonomy.suggest_role_categories_from_skills(self.db_path, ["R"]), [])
+        suggestions = profile_taxonomy.suggest_role_categories_from_skills(
+            self.db_path, ["Financial Reporting and Analysis"],
+        )
+        self.assertEqual(suggestions[0]["category"], "Finance & Accounting")
+
+        go_role = profile_taxonomy.add_item(self.db_path, "role", "Go Language Engineering")
+        profile_taxonomy.add_role_category_signal(
+            self.db_path, go_role["id"], "skill", "Go",
+        )
+        short_skill_suggestions = profile_taxonomy.suggest_role_categories_from_skills(
+            self.db_path, ["Go programming"],
+        )
+        self.assertIn("Go Language Engineering", [item["category"] for item in short_skill_suggestions])
+
     def test_incomplete_member_can_read_taxonomy_and_submit_suggestions(self):
         for method, path in (
             ("GET", "/api/profile-taxonomy/options"),

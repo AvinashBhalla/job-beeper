@@ -153,6 +153,30 @@
     return String(value || '').normalize('NFKC').toLocaleLowerCase().replace(/[^\p{L}\p{N}+#]+/gu, ' ').trim().replace(/\s+/g, ' ');
   }
 
+  const ROLE_CATEGORY_COVERAGE = {
+    'Business & Finance': ['Finance & Accounting', 'Business Analysis'],
+    Engineering: ['Engineering (Unspecified)'],
+    'Data & AI': ['Data Engineering', 'Data Science & Analytics', 'AI & Machine Learning'],
+    'QA & Testing': ['QA & Test Engineering'],
+    Security: ['Cybersecurity'],
+    Product: ['Product Management'],
+    Design: ['UX/UI Design', 'Graphic & Visual Design'],
+    Sales: ['Sales & Business Development'],
+    Marketing: ['Marketing & Communications'],
+    Operations: ['Operations & Supply Chain'],
+    'HR & Recruiting': ['Human Resources & Recruiting'],
+    Support: ['Customer Support', 'IT Support & Systems Administration'],
+    Research: ['Research & Laboratory Science'],
+  };
+
+  function selectedRoleCoversSuggestion(selectedRoles, suggestion) {
+    const suggestionKey = normalizedTaxonomyValue(suggestion);
+    return selectedRoles.some((selected) => (
+      normalizedTaxonomyValue(selected) === suggestionKey
+      || (ROLE_CATEGORY_COVERAGE[selected] || []).some((child) => normalizedTaxonomyValue(child) === suggestionKey)
+    ));
+  }
+
   function hasExactTaxonomyOption(items, query, kind) {
     const normalizedQuery = normalizedTaxonomyValue(query);
     if (!normalizedQuery) return false;
@@ -262,6 +286,8 @@
     const manualSuggestions = Object.fromEntries(suggestionFields.map((field) => [field, new Set(
       strings(state.data[field]).map(normalizedTaxonomyValue),
     )]));
+    let roleSuggestionTimer = 0;
+    let roleSuggestionRequest = 0;
 
     root.innerHTML = `
       <section class="jb-onboarding" aria-labelledby="jb-onboarding-title">
@@ -668,6 +694,49 @@
       return body;
     }
 
+    function scheduleRoleSuggestions(delay = 180) {
+      const panel = root.querySelector('[data-role="role-suggestions"]');
+      const status = root.querySelector('[data-role="role-suggestions-status"]');
+      const mount = root.querySelector('[data-role="role-suggestions-list"]');
+      if (!panel || !status || !mount) return;
+      const skills = strings(state.data.skills);
+      const requestId = ++roleSuggestionRequest;
+      clearTimeout(roleSuggestionTimer);
+      if (!skills.length) {
+        panel.hidden = true;
+        mount.replaceChildren();
+        status.textContent = '';
+        return;
+      }
+      panel.hidden = false;
+      status.textContent = 'Finding categories that use your selected skills…';
+      mount.replaceChildren();
+      roleSuggestionTimer = setTimeout(async () => {
+        try {
+          const result = await requestJson('/profile-taxonomy/suggested-roles', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ skills }),
+          });
+          if (requestId !== roleSuggestionRequest) return;
+          const suggestions = Array.isArray(result?.suggestions) ? result.suggestions : [];
+          if (!suggestions.length) {
+            status.textContent = 'No category suggestions yet. Add more specific skills or choose categories from the list above.';
+            return;
+          }
+          const selected = strings(state.data.target_roles);
+          mount.innerHTML = suggestions.map((suggestion) => {
+            const category = String(suggestion.category || '').trim();
+            const added = selectedRoleCoversSuggestion(selected, category);
+            const matched = strings(suggestion.matched_skills).join(', ');
+            return `<div class="jb-onboarding__role-suggestion"><span><strong>${escapeHtml(category)}</strong><small>Based on ${escapeHtml(matched)}</small></span><button type="button" data-add-suggested-role="${escapeHtml(category)}" ${added ? 'disabled' : ''}>${added ? 'Added' : 'Add'}</button></div>`;
+          }).join('');
+          status.textContent = 'These categories share skills with your profile and can surface more relevant jobs.';
+        } catch (error) {
+          if (requestId === roleSuggestionRequest) status.textContent = error?.message || 'Category suggestions could not be loaded.';
+        }
+      }, delay);
+    }
+
     const phoneCountrySelect = form.elements.phone_region;
     const phoneNumberInput = form.elements.phone;
     let phoneValidationTask = null;
@@ -829,6 +898,10 @@
           </div>
         </section>`).join('');
       host.innerHTML = `${ordinaryFields}
+        <section class="jb-onboarding__role-suggestions" data-role="role-suggestions" hidden>
+          <div><strong>Suggested categories from your skills</strong><p data-role="role-suggestions-status" role="status" aria-live="polite"></p></div>
+          <div class="jb-onboarding__role-suggestions-list" data-role="role-suggestions-list"></div>
+        </section>
         <div class="jb-onboarding__mode-cards" data-work-mode-cards>
           <div class="jb-onboarding__mode-cards-heading"><h3>Preferred work modes <span class="jb-onboarding__required" aria-hidden="true">*</span></h3><p>Select a mode, then choose where you want to work in that mode.</p></div>
           <small class="jb-onboarding__field-error" data-field-error="work_modes" id="jb-work-modes-error" role="alert" hidden></small>
@@ -993,6 +1066,7 @@
         const current = selectedValues(key);
         setSelectedValues(key, mergeUnique(current.filter((entry) => !(isLocationPicker(key) && entry === WORLDWIDE_LOCATION)), [value]));
       }
+      if (key === 'skills' || key === 'target_roles') scheduleRoleSuggestions();
       clearFieldErrors(key);
       const input = root.querySelector(`[data-picker-search="${key}"]`);
       input.value = '';
@@ -1037,6 +1111,7 @@
     function goTo(step, { focusHeading = true } = {}) {
       state.step = step;
       if (step === 1) void window.JobBeeperLocationCatalog?.load(client).catch(() => {});
+      if (step === 1) scheduleRoleSuggestions(0);
       root.querySelectorAll('[data-panel]').forEach((panel) => { panel.hidden = Number(panel.dataset.panel) !== step; });
       root.querySelectorAll('[data-step-label]').forEach((item) => {
         const index = Number(item.dataset.stepLabel);
@@ -1288,6 +1363,16 @@
         setSelectedValues(list, values.filter((_, index) => index !== Number(remove.dataset.index)));
         clearFieldErrors(list);
         updatePicker(list);
+        if (list === 'skills' || list === 'target_roles') scheduleRoleSuggestions();
+      }
+      const suggestedRole = event.target.closest('[data-add-suggested-role]');
+      if (suggestedRole) {
+        const role = suggestedRole.dataset.addSuggestedRole;
+        setSelectedValues('target_roles', mergeUnique(state.data.target_roles, [role]));
+        clearFieldErrors('target_roles');
+        updatePicker('target_roles');
+        scheduleRoleSuggestions(0);
+        return;
       }
       const other = event.target.closest('[data-open-request]');
       if (other) {
@@ -1518,6 +1603,12 @@
     return {
       destroy() {
         state.destroyed = true;
+        clearTimeout(roleSuggestionTimer);
+        roleSuggestionRequest += 1;
+        if (resumeParseHideTimer) window.clearTimeout(resumeParseHideTimer);
+        resumeParseAnimation?.destroy();
+        resumeParseAnimation = null;
+        root.querySelector('.jb-onboarding')?.classList.remove('is-parsing-resume', 'has-resume-parse-animation');
         document.removeEventListener('pointerdown', closePickersOnOutsidePointer, true);
         Object.values(pickers).forEach((picker) => {
           clearTimeout(picker.timer);

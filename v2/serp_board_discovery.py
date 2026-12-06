@@ -42,13 +42,14 @@ PROVIDER_SITE_DOMAINS = {
 }
 
 DEFAULT_ROLE_TERMS = (
+    "Financial Analyst",
+    "Accountant",
+    "Sales Representative",
+    "Marketing Manager",
+    "HR Recruiter",
+    "Operations Manager",
+    "UX Designer",
     "Software Engineer",
-    "Software Developer",
-    "Backend Engineer",
-    "Frontend Engineer",
-    "Full Stack Engineer",
-    "Python Developer",
-    "Automation Engineer",
 )
 
 
@@ -90,7 +91,7 @@ def build_serper_query(
 def build_dataforseo_live_payload(
     provider: str,
     *,
-    keyword: str = "software engineer India",
+    keyword: str = "jobs India",
     location_code: int = 2356,
     language_code: str = "en",
     depth: int = 10,
@@ -237,7 +238,7 @@ SEARCH_TIMEOUT_SECONDS = 20
 def search_dataforseo_live(
     provider: str,
     *,
-    keyword: str = "software engineer India",
+    keyword: str = "jobs India",
     username: str | None = None,
     password: str | None = None,
     requester: Any = requests,
@@ -374,7 +375,7 @@ def discover_provider_candidates(
     provider: str,
     *,
     engine: str,
-    keyword: str = "software engineer India",
+    keyword: str = "jobs India",
     role_terms: tuple[str, ...] | list[str] = DEFAULT_ROLE_TERMS,
     location: str = "India",
     username: str | None = None,

@@ -9,6 +9,23 @@ from v2 import hiring_posts, radar
 
 
 class HiringPostsTests(unittest.TestCase):
+    def test_hiring_roles_cover_multiple_professional_backgrounds(self):
+        titles = (
+            "Content Writer", "Graphic Designer", "Finance Analyst", "Accountant",
+            "HR Specialist", "Customer Success Manager", "Legal Counsel", "School Teacher",
+            "Chef", "Electrician", "Video Producer",
+        )
+        for post_id, title in enumerate(titles, start=10):
+            with self.subTest(title=title):
+                lead = hiring_posts._lead({
+                    "parent_id": 3,
+                    "id": post_id,
+                    "type": "comment",
+                    "created_at_i": 1793650000,
+                    "text": f"Example Co | {title} | Remote, India<p>We are hiring for this team role.</p>",
+                }, 3)
+                self.assertEqual(lead["title"], title)
+
     def test_scan_keeps_official_direct_replies_and_updates_changed_or_removed_posts(self):
         title = "Ask HN: Who is hiring? (November 2026)"
         search = {"hits": [

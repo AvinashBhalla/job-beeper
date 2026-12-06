@@ -7,6 +7,7 @@ import unittest
 import zipfile
 from unittest.mock import patch
 
+from v2 import resume_parser
 from v2.linkedin_profile_parser import (
     MAX_COMPRESSION_RATIO,
     LinkedInProfileParseError,
@@ -94,6 +95,33 @@ class LinkedInProfileParserTests(unittest.TestCase):
         result = parse_linkedin_export("Skills.csv", content)
         self.assertEqual(result["suggestions"]["skills"], ["Kubernetes"])
         self.assertNotIn("extra", str(result))
+
+    def test_keeps_explicit_unknown_skill_and_scans_profile_positions_and_projects(self):
+        content = make_zip([
+            ("Profile.csv", make_csv(
+                ["First Name", "Last Name", "Summary"],
+                [["Ada", "Lovelace", "Experienced with risk management and financial planning."]],
+            )),
+            ("Positions.csv", make_csv(
+                ["Title", "Description"],
+                [["Finance Analyst", "Used Microsoft Excel for financial reporting and forecasting."]],
+            )),
+            ("Projects.csv", make_csv(
+                ["Title", "Description"],
+                [["Insights Dashboard", "Built Data Storytelling dashboards with Tableau."]],
+            )),
+            ("Skills.csv", make_csv(["Name"], [["Workday Financials"]])),
+        ])
+        extra_skills = (*resume_parser.SKILLS, "Risk Management", "Data Storytelling")
+        skills = parse_linkedin_export(
+            "export.zip", content, extra_skills=extra_skills,
+        )["suggestions"]["skills"]
+        for skill in (
+            "Workday Financials", "Risk Management", "Financial Planning",
+            "Microsoft Excel", "Financial Reporting", "Forecasting",
+            "Data Storytelling", "Tableau",
+        ):
+            self.assertIn(skill, skills)
 
     def test_unknown_columns_and_empty_content_produce_no_fabricated_suggestions(self):
         result = parse_linkedin_export("Profile.csv", make_csv(["mystery"], [["value"]]))

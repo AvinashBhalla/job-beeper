@@ -511,6 +511,7 @@ class AuthApiTests(unittest.TestCase):
                 "/api/onboarding", "/api/onboarding/phone-countries", "/api/onboarding/validate-phone",
                 "/api/onboarding/skip", "/api/onboarding/resume", "/api/onboarding/linkedin",
                 "/api/onboarding/complete", "/api/profile-taxonomy/options", "/api/profile-taxonomy/requests",
+                "/api/profile-taxonomy/suggested-roles",
                 "/api/profile-taxonomy/role-title-phrases", "/api/profile-taxonomy/role-title-suggestions",
                 "/api/job-locations", "/api/telegram/status", "/api/telegram/link",
                 "/api/notifications/settings", "/api/hiring-posts", "/api/jobs",

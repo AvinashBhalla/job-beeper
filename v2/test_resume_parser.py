@@ -55,7 +55,7 @@ class ResumeParserTests(unittest.TestCase):
         self.assertIn("Backend", suggestions["target_roles"])
         self.assertIn("Python", suggestions["skills"])
         self.assertEqual(suggestions["locations"], [])
-        self.assertIsNone(suggestions["candidate_experience_years"])
+        self.assertEqual(suggestions["candidate_experience_years"], 4.0)
         self.assertFalse(suggestions["remote_only"])
         self.assertEqual(suggestions["work_modes"], [])
         self.assertTrue(result["requires_confirmation"])
@@ -142,7 +142,13 @@ Software Engineer 2010 - 2012
         suggestions = parse_resume("candidate.docx", content)["suggestions"]
         self.assertIn("Research", suggestions["target_roles"])
         self.assertEqual(suggestions["locations"], [])
-        self.assertIsNone(suggestions["candidate_experience_years"])
+        self.assertEqual(
+            suggestions["candidate_experience_years"],
+            _extract_positions(
+                "Experience\nResearch Assistant May 2020 - Present\n"
+                "Texas A&M University College Station, TX"
+            )[1],
+        )
         self.assertEqual(suggestions["profile_details"], {})
 
     def test_parsed_name_uses_readable_case_and_phone_is_preserved_for_review(self):
@@ -186,6 +192,62 @@ Software Engineer 2010 - 2012
             "Business Partnering", "Commercial Finance", "Planning & Budgeting",
             "P&L Analysis", "SAP", "Oracle Database", "Microsoft Excel", "Google Sheets",
         ])
+
+    def test_parses_labeled_total_experience_without_adding_it_as_a_skill(self):
+        content = make_docx(
+            "Skills\nFinancial Analysis\nFinancial Modeling\nMicrosoft Excel\n"
+            "Experience: 7 years\n"
+        )
+        suggestions = parse_resume("candidate.docx", content)["suggestions"]
+        self.assertEqual(suggestions["candidate_experience_years"], 7.0)
+        self.assertEqual(suggestions["skills"], [
+            "Financial Analysis", "Financial Modeling", "Microsoft Excel",
+        ])
+
+    def test_uses_deduplicated_work_history_when_resume_has_no_total_experience_label(self):
+        content = make_docx(
+            "Professional Experience\n"
+            "Financial Analyst\nExample Co\nJanuary 2020 - December 2022\n"
+            "Finance Manager\nExample Group\nJanuary 2023 - Present\n"
+        )
+        suggestions = parse_resume("candidate.docx", content)["suggestions"]
+        self.assertGreater(suggestions["candidate_experience_years"], 0)
+        self.assertLessEqual(suggestions["candidate_experience_years"], 30)
+
+    def test_extracts_uncatalogued_proficiencies_without_reading_dated_work_history_as_skills(self):
+        content = make_docx(
+            "Proficiencies\nStrong Collaborator\nHighly Empathetic\nProblem Solver\n"
+            "Flexible\nStrong Communicator\nCritical Thinking\nDecision Making\n"
+            "Cost Data Analysis\nRelationship Building\nTeam Building\n"
+            "Skills\nPlanning & Budgeting\nMicrosoft Excel\nGoogle\nSheets\n"
+            "Cost Center Analyst\nJune 2017 - September 2018\n"
+            "Prepared monthly cost analysis and financial reporting."
+        )
+        skills = parse_resume("candidate.docx", content)["suggestions"]["skills"]
+        for skill in (
+            "Strong Collaborator", "Highly Empathetic", "Problem Solver", "Flexible",
+            "Strong Communicator", "Critical Thinking", "Decision Making",
+            "Cost Data Analysis", "Relationship Building", "Team Building",
+            "Planning & Budgeting", "Microsoft Excel", "Google Sheets", "Financial Reporting",
+        ):
+            self.assertIn(skill, skills)
+        for not_a_skill in ("Cost Center Analyst", "Prepared monthly cost analysis", "Sheets"):
+            self.assertNotIn(not_a_skill, skills)
+
+    def test_resume_skill_suggestions_are_not_truncated_at_thirty(self):
+        skills_section = "Skills\n" + "\n".join(
+            f"Specialty {index} Practice" for index in range(40)
+        )
+        skills = parse_resume("candidate.docx", make_docx(skills_section))["suggestions"]["skills"]
+        self.assertEqual(len(skills), 40)
+        self.assertEqual(skills[0], "Specialty 0 Practice")
+        self.assertEqual(skills[-1], "Specialty 39 Practice")
+
+    def test_combined_c_cpp_entry_does_not_create_partial_language_suggestions(self):
+        skills = parse_resume(
+            "candidate.docx", make_docx("Technical Skills\nC/C++"),
+        )["suggestions"]["skills"]
+        self.assertEqual(skills, ["C/C++"])
 
     def test_project_support_title_is_not_a_support_role_but_customer_support_is(self):
         self.assertNotIn("Support", _classify_resume_roles("Project Support Professional"))

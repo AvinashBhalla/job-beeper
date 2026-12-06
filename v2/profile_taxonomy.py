@@ -44,6 +44,157 @@ _CURATED_SKILLS = (
     "Selenium", "Playwright", "Cypress", "JUnit", "pytest", "Postman", "Figma", "UI/UX", "Agile", "Scrum",
 )
 
+# Starter criteria are stored once so administrators can edit or remove them
+# without the next service restart restoring a deleted rule. A category with
+# stored criteria uses these signals instead of its legacy hard-coded rules.
+_DEFAULT_ROLE_CATEGORY_SIGNALS = {
+    "Finance & Accounting": {
+        "title": ["accountant", "accounting", "financial analyst", "finance analyst", "auditor", "bookkeeper", "payroll specialist", "tax analyst", "finance manager", "fp&a analyst", "financial controller"],
+        "skill": ["financial reporting", "general ledger", "accounts payable", "accounts receivable", "gaap", "budgeting", "forecasting", "reconciliation", "tax compliance", "financial modeling", "financial analysis", "cost accounting"],
+        "keyword": ["investment banking", "financial planning", "month-end close", "financial statements", "accounts payable", "accounts receivable", "fp&a"],
+    },
+    "Business Analysis": {
+        "title": ["business analyst", "business systems analyst", "requirements analyst", "process analyst", "business process analyst"],
+        "skill": ["business requirements", "requirements gathering", "process mapping", "business process analysis", "use cases", "user stories", "stakeholder interviews", "functional specifications", "business process modeling"],
+        "keyword": ["requirements elicitation", "gap analysis", "acceptance criteria", "workflow analysis", "business process improvement"],
+    },
+    "Software Development": {
+        "title": ["software engineer", "software development engineer", "software developer", "javascript developer", "application developer", "programmer", "web developer"],
+        "skill": ["software development", "application development", "microservices", "Python", "Java", "JavaScript", "TypeScript", "C++", "Go", "Rust"],
+        "keyword": ["software engineering", "backend services", "web application development", "REST API development"],
+    },
+    "Backend": {
+        "title": ["backend engineer", "backend developer", "server-side engineer", "API engineer"],
+        "skill": ["server-side development", "API development", "distributed systems", "database schema", "REST API", "GraphQL", "microservices"],
+        "keyword": ["backend services", "server-side", "API development", "distributed systems"],
+    },
+    "Frontend": {
+        "title": ["frontend engineer", "frontend developer", "UI engineer", "web UI developer"],
+        "skill": ["frontend development", "React", "Angular", "Vue.js", "CSS", "HTML", "accessibility"],
+        "keyword": ["frontend application", "user interface development", "web UI"],
+    },
+    "Data Science & Analytics": {
+        "title": ["data scientist", "data analyst", "analytics engineer", "business intelligence analyst", "BI analyst"],
+        "skill": ["statistical modeling", "data visualization", "predictive analytics", "Tableau", "Power BI", "Looker", "experimentation"],
+        "keyword": ["business intelligence", "predictive analytics", "data visualization", "statistical analysis"],
+    },
+    "Data Engineering": {
+        "title": ["data engineer", "data platform engineer", "ETL developer"],
+        "skill": ["data pipeline", "ETL", "ELT", "data warehouse", "lakehouse", "Apache Spark", "Airflow", "dbt", "Kafka"],
+        "keyword": ["data pipeline development", "data warehouse", "lakehouse architecture"],
+    },
+    "AI & Machine Learning": {
+        "title": ["machine learning engineer", "ML engineer", "AI engineer", "NLP engineer", "deep learning engineer"],
+        "skill": ["machine learning", "deep learning", "large language models", "neural networks", "PyTorch", "TensorFlow", "computer vision", "natural language processing"],
+        "keyword": ["machine learning models", "deep learning", "large language models", "neural networks"],
+    },
+    "DevOps & SRE": {
+        "title": ["DevOps engineer", "site reliability engineer", "SRE", "release engineer", "build and release engineer"],
+        "skill": ["infrastructure as code", "continuous integration", "continuous delivery", "CI/CD", "observability", "Kubernetes", "Terraform", "deployment automation"],
+        "keyword": ["site reliability", "infrastructure as code", "continuous integration", "continuous delivery", "on-call"],
+    },
+    "Cybersecurity": {
+        "title": ["cybersecurity analyst", "information security analyst", "penetration tester", "security engineer", "infosec analyst"],
+        "skill": ["cybersecurity", "penetration testing", "threat detection", "incident response", "security operations", "vulnerability management"],
+        "keyword": ["information security", "security operations center", "threat detection", "incident response"],
+    },
+    "QA & Test Engineering": {
+        "title": ["QA engineer", "test engineer", "test automation engineer", "software tester"],
+        "skill": ["test automation", "automated testing", "quality assurance", "software testing", "Selenium", "Playwright", "Cypress", "pytest"],
+        "keyword": ["automated testing", "quality assurance", "test automation", "regression testing"],
+    },
+    "Product Management": {
+        "title": ["product manager", "product owner", "technical product manager"],
+        "skill": ["product strategy", "roadmap planning", "product discovery", "product analytics", "backlog management"],
+        "keyword": ["product roadmap", "product strategy", "product discovery", "go-to-market strategy"],
+    },
+    "Operations & Supply Chain": {
+        "title": ["operations manager", "supply chain analyst", "logistics manager", "procurement specialist", "inventory manager"],
+        "skill": ["supply chain management", "logistics", "procurement", "inventory management", "warehouse operations", "demand planning"],
+        "keyword": ["supply chain", "inventory management", "procurement", "warehouse operations"],
+    },
+    "Mobile": {
+        "title": ["mobile app developer", "mobile engineer", "Android developer", "iOS developer", "React Native developer"],
+        "skill": ["mobile application development", "Android", "iOS", "Swift", "Kotlin", "React Native", "Flutter"],
+        "keyword": ["mobile application", "mobile app development", "iOS and Android"],
+    },
+    "Cloud & Platform Engineering": {
+        "title": ["cloud engineer", "cloud architect", "platform engineer", "cloud support engineer"],
+        "skill": ["cloud architecture", "cloud infrastructure", "AWS", "Azure", "Google Cloud", "Terraform", "Kubernetes"],
+        "keyword": ["cloud migration", "cloud infrastructure", "infrastructure platform"],
+    },
+    "Solutions Architecture": {
+        "title": ["solution architect", "solutions architect", "enterprise architect", "software architect"],
+        "skill": ["solution architecture", "enterprise architecture", "system design", "architecture design"],
+        "keyword": ["reference architecture", "technical architecture", "architecture patterns"],
+    },
+    "Project & Program Management": {
+        "title": ["project manager", "program manager", "programme manager", "project coordinator", "program coordinator"],
+        "skill": ["project management", "program management", "Agile", "Scrum", "project planning", "risk management"],
+        "keyword": ["project delivery", "program delivery", "project planning", "stakeholder management"],
+    },
+    "UX/UI Design": {
+        "title": ["UX designer", "UI designer", "product designer", "interaction designer", "user experience designer"],
+        "skill": ["UX design", "UI design", "UI/UX", "Figma", "interaction design", "user research", "prototyping"],
+        "keyword": ["user experience design", "interface design", "interaction design", "design systems"],
+    },
+    "Graphic & Visual Design": {
+        "title": ["graphic designer", "visual designer", "brand designer", "motion designer"],
+        "skill": ["graphic design", "visual design", "brand design", "motion graphics", "Adobe Illustrator", "Adobe Photoshop"],
+        "keyword": ["visual communication", "brand identity", "graphic design"],
+    },
+    "Sales & Business Development": {
+        "title": ["sales representative", "account executive", "business development manager", "presales consultant", "pre-sales engineer"],
+        "skill": ["sales", "business development", "account management", "salesforce", "sales operations", "lead generation"],
+        "keyword": ["pipeline development", "quota attainment", "customer acquisition", "sales strategy"],
+    },
+    "Marketing & Communications": {
+        "title": ["marketing manager", "growth marketer", "content strategist", "SEO specialist", "communications manager"],
+        "skill": ["digital marketing", "content marketing", "SEO", "communications", "brand marketing", "marketing analytics"],
+        "keyword": ["public relations", "growth marketing", "content strategy", "marketing campaigns"],
+    },
+    "Customer Success": {
+        "title": ["customer success manager", "client success manager", "implementation specialist", "customer onboarding specialist"],
+        "skill": ["customer success", "client success", "customer onboarding", "implementation management", "customer retention"],
+        "keyword": ["customer adoption", "customer retention", "client onboarding", "customer health"],
+    },
+    "Customer Support": {
+        "title": ["customer support representative", "customer service representative", "customer care specialist", "support representative"],
+        "skill": ["customer support", "customer service", "technical support", "help desk", "service desk"],
+        "keyword": ["customer care", "call center", "technical assistance", "support operations"],
+    },
+    "Human Resources & Recruiting": {
+        "title": ["recruiter", "talent acquisition specialist", "HR manager", "people operations manager", "HR business partner"],
+        "skill": ["recruiting", "talent acquisition", "human resources", "HRIS", "employee relations", "people operations"],
+        "keyword": ["candidate sourcing", "talent acquisition", "workforce planning", "employee engagement"],
+    },
+    "Research & Laboratory Science": {
+        "title": ["research scientist", "research associate", "laboratory scientist", "lab technician", "laboratory researcher"],
+        "skill": ["laboratory research", "research methods", "clinical research", "molecular biology", "data analysis"],
+        "keyword": ["laboratory research", "scientific research", "experimental design", "research study"],
+    },
+    "Healthcare & Clinical": {
+        "title": ["nurse", "physician", "clinical coordinator", "medical assistant", "pharmacist", "therapist"],
+        "skill": ["patient care", "clinical research", "nursing", "pharmacy", "healthcare", "medical records"],
+        "keyword": ["clinical care", "patient services", "healthcare delivery", "medical practice"],
+    },
+    "Education & Teaching": {
+        "title": ["teacher", "educator", "instructor", "lecturer", "professor", "tutor"],
+        "skill": ["teaching", "curriculum development", "lesson planning", "instructional design", "education"],
+        "keyword": ["curriculum development", "classroom instruction", "student learning", "educational programs"],
+    },
+    "Legal": {
+        "title": ["attorney", "lawyer", "legal counsel", "paralegal", "legal assistant", "solicitor"],
+        "skill": ["legal research", "contract review", "corporate law", "litigation", "compliance"],
+        "keyword": ["legal advice", "legal proceedings", "contract negotiation", "regulatory compliance"],
+    },
+    "Retail & Hospitality": {
+        "title": ["retail associate", "store manager", "hotel manager", "restaurant manager", "chef", "guest services"],
+        "skill": ["retail operations", "hospitality", "food service", "merchandising", "point of sale", "guest services"],
+        "keyword": ["hotel operations", "restaurant operations", "front of house", "retail store"],
+    },
+}
+
 
 def _normalize(value: str) -> str:
     value = unicodedata.normalize("NFKC", str(value or "")).casefold()
@@ -224,6 +375,24 @@ def init_schema(db_path: str | Path, role_categories: Iterable[str], resume_skil
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_profile_role_title_mappings_category ON profile_role_title_mappings(category_id, normalized_title)")
         conn.execute("""
+            CREATE TABLE IF NOT EXISTS profile_role_category_overrides (
+              category_id TEXT PRIMARY KEY REFERENCES profile_taxonomy_items(id) ON DELETE CASCADE,
+              updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS profile_role_category_signals (
+              id TEXT PRIMARY KEY,
+              category_id TEXT NOT NULL REFERENCES profile_taxonomy_items(id) ON DELETE CASCADE,
+              kind TEXT NOT NULL CHECK(kind IN ('title','skill','keyword')),
+              value TEXT NOT NULL,
+              normalized_value TEXT NOT NULL,
+              created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              UNIQUE(category_id, kind, normalized_value)
+            )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_profile_role_category_signals_category ON profile_role_category_signals(category_id,kind,normalized_value)")
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS profile_role_title_suggestions (
               id TEXT PRIMARY KEY,
               user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -263,6 +432,33 @@ def init_schema(db_path: str | Path, role_categories: Iterable[str], resume_skil
                   (id, kind, label, parent_id, level, normalized_label, path, enabled, builtin, origin)
                 VALUES (?, ?, ?, NULL, ?, ?, ?, 1, 1, 'builtin')
             """, [(f"{kind}:{_normalize(label).replace(' ', '-')}", kind, label, kind, _normalize(label), label) for label in labels])
+        for category, signal_kinds in _DEFAULT_ROLE_CATEGORY_SIGNALS.items():
+            normalized_category = _normalize(category)
+            category_row = conn.execute(
+                "SELECT id FROM profile_taxonomy_items WHERE kind='role' AND normalized_label=? LIMIT 1",
+                (normalized_category,),
+            ).fetchone()
+            seed_key = f"role_signals_seeded:v2:{normalized_category}"
+            if category_row and not conn.execute(
+                "SELECT 1 FROM profile_taxonomy_meta WHERE key=?", (seed_key,),
+            ).fetchone():
+                category_id = category_row[0]
+                configured = conn.execute(
+                    "SELECT 1 FROM profile_role_category_overrides WHERE category_id=?",
+                    (category_id,),
+                ).fetchone()
+                if not configured:
+                    for signal_kind, values in signal_kinds.items():
+                        for value in values:
+                            clean = _clean_label(value)
+                            conn.execute(
+                                "INSERT OR IGNORE INTO profile_role_category_signals(id,category_id,kind,value,normalized_value) VALUES(?,?,?,?,?)",
+                                (f"role-signal:{uuid.uuid4().hex}", category_id, signal_kind, clean, _normalize(clean)),
+                            )
+                conn.execute(
+                    "INSERT INTO profile_taxonomy_meta(key,value) VALUES(?, '1')",
+                    (seed_key,),
+                )
         conn.commit()
         try:
             _import_gazetteer(conn)
@@ -519,6 +715,173 @@ def delete_role_title_mapping(db_path: str | Path, mapping_id: str) -> bool:
     with DB_LOCK, connect_sqlite(db_path) as conn:
         cursor = conn.execute("DELETE FROM profile_role_title_mappings WHERE id=?", (mapping_id,))
         return cursor.rowcount > 0
+
+
+def list_role_category_signals(db_path: str | Path) -> dict[str, Any]:
+    with connect_sqlite(db_path) as conn:
+        categories = conn.execute(
+            "SELECT id,label,enabled FROM profile_taxonomy_items WHERE kind='role' ORDER BY enabled DESC,builtin DESC,normalized_label"
+        ).fetchall()
+        signals = conn.execute("""
+            SELECT s.id,s.category_id,t.label,s.kind,s.value
+            FROM profile_role_category_signals s
+            JOIN profile_taxonomy_items t ON t.id=s.category_id AND t.kind='role'
+            ORDER BY t.normalized_label,s.kind,s.normalized_value
+        """).fetchall()
+        overrides = {
+            row[0] for row in conn.execute("SELECT category_id FROM profile_role_category_overrides")
+        }
+        legacy_titles = conn.execute("""
+            SELECT m.id,m.category_id,t.label,m.title
+            FROM profile_role_title_mappings m
+            JOIN profile_taxonomy_items t ON t.id=m.category_id AND t.kind='role'
+            ORDER BY t.normalized_label,m.normalized_title
+        """).fetchall()
+    return {
+        "categories": [
+            {"id": row[0], "label": row[1], "enabled": bool(row[2]), "configured": row[0] in overrides}
+            for row in categories
+        ],
+        "signals": [
+            {"id": row[0], "category_id": row[1], "category": row[2], "kind": row[3], "value": row[4]}
+            for row in signals
+        ],
+        "legacy_title_mappings": [
+            {"id": row[0], "category_id": row[1], "category": row[2], "value": row[3]}
+            for row in legacy_titles
+        ],
+    }
+
+
+def list_enabled_role_category_signal_context(db_path: str | Path) -> dict[str, Any]:
+    with connect_sqlite(db_path) as conn:
+        signal_rows = conn.execute("""
+            SELECT s.kind,s.value,t.label
+            FROM profile_role_category_signals s
+            JOIN profile_taxonomy_items t ON t.id=s.category_id AND t.kind='role' AND t.enabled=1
+            ORDER BY t.normalized_label,s.kind,s.normalized_value
+        """).fetchall()
+        title_rows = conn.execute("""
+            SELECT m.title,t.label
+            FROM profile_role_title_mappings m
+            JOIN profile_taxonomy_items t ON t.id=m.category_id AND t.kind='role' AND t.enabled=1
+            ORDER BY length(m.normalized_title) DESC,m.normalized_title
+        """).fetchall()
+        override_rows = conn.execute("""
+            SELECT t.label FROM profile_role_category_overrides o
+            JOIN profile_taxonomy_items t ON t.id=o.category_id AND t.kind='role' AND t.enabled=1
+        """).fetchall()
+    signals = [
+        {"kind": row[0], "value": row[1], "category": row[2]} for row in signal_rows
+    ]
+    signals.extend(
+        {"kind": "title", "value": row[0], "category": row[1]} for row in title_rows
+    )
+    return {"signals": signals, "overrides": [row[0] for row in override_rows]}
+
+
+def add_role_category_signal(
+    db_path: str | Path, category_id: str, kind: str, value: object,
+) -> dict[str, Any]:
+    signal_kind = str(kind or "").strip().casefold()
+    if signal_kind not in {"title", "skill", "keyword"}:
+        raise ValueError("Choose a title, skill, or keyword criterion.")
+    clean = _clean_label(value)
+    normalized = _normalize(clean)
+    if not normalized:
+        raise ValueError("Enter a title, skill, or keyword.")
+    with DB_LOCK, connect_sqlite(db_path) as conn:
+        category = conn.execute(
+            "SELECT label FROM profile_taxonomy_items WHERE id=? AND kind='role' AND enabled=1",
+            (category_id,),
+        ).fetchone()
+        if not category:
+            raise ValueError("Choose an enabled job category.")
+        try:
+            conn.execute(
+                "INSERT INTO profile_role_category_signals(id,category_id,kind,value,normalized_value) VALUES(?,?,?,?,?)",
+                (f"role-signal:{uuid.uuid4().hex}", category_id, signal_kind, clean, normalized),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ValueError("That criterion already exists for this category.") from exc
+        conn.execute(
+            "INSERT INTO profile_role_category_overrides(category_id) VALUES(?) ON CONFLICT(category_id) DO UPDATE SET updated_at=CURRENT_TIMESTAMP",
+            (category_id,),
+        )
+        row = conn.execute(
+            "SELECT id FROM profile_role_category_signals WHERE category_id=? AND kind=? AND normalized_value=?",
+            (category_id, signal_kind, normalized),
+        ).fetchone()
+    return {"id": row[0], "category_id": category_id, "category": category[0], "kind": signal_kind, "value": clean}
+
+
+def delete_role_category_signal(db_path: str | Path, signal_id: str) -> bool:
+    with DB_LOCK, connect_sqlite(db_path) as conn:
+        row = conn.execute(
+            "SELECT category_id FROM profile_role_category_signals WHERE id=?", (signal_id,),
+        ).fetchone()
+        if not row:
+            return False
+        conn.execute(
+            "INSERT INTO profile_role_category_overrides(category_id) VALUES(?) ON CONFLICT(category_id) DO UPDATE SET updated_at=CURRENT_TIMESTAMP",
+            (row[0],),
+        )
+        conn.execute("DELETE FROM profile_role_category_signals WHERE id=?", (signal_id,))
+        return True
+
+
+def restore_role_category_defaults(db_path: str | Path, category_id: str) -> bool:
+    with DB_LOCK, connect_sqlite(db_path) as conn:
+        category = conn.execute(
+            "SELECT label FROM profile_taxonomy_items WHERE id=? AND kind='role'",
+            (category_id,),
+        ).fetchone()
+        if not category:
+            return False
+        conn.execute("DELETE FROM profile_role_category_signals WHERE category_id=?", (category_id,))
+        conn.execute("DELETE FROM profile_role_category_overrides WHERE category_id=?", (category_id,))
+        defaults = next((
+            rules for label, rules in _DEFAULT_ROLE_CATEGORY_SIGNALS.items()
+            if _normalize(label) == _normalize(category[0])
+        ), {})
+        for kind, values in defaults.items():
+            for value in values:
+                clean = _clean_label(value)
+                conn.execute(
+                    "INSERT OR IGNORE INTO profile_role_category_signals(id,category_id,kind,value,normalized_value) VALUES(?,?,?,?,?)",
+                    (f"role-signal:{uuid.uuid4().hex}", category_id, kind, clean, _normalize(clean)),
+                )
+        return True
+
+
+def suggest_role_categories_from_skills(
+    db_path: str | Path, skills: Iterable[object], limit: int = 8,
+) -> list[dict[str, Any]]:
+    selected = {_normalize(str(skill or "")) for skill in skills}
+    selected.discard("")
+    if not selected:
+        return []
+    context = list_enabled_role_category_signal_context(db_path)
+    matched: dict[str, set[str]] = {}
+    for signal in context["signals"]:
+        if signal["kind"] != "skill":
+            continue
+        normalized_signal = _normalize(signal["value"])
+        hits = {skill for skill in selected if skill == normalized_signal}
+        if not hits:
+            hits = {
+                skill for skill in selected
+                if (
+                    f" {normalized_signal} " in f" {skill} "
+                    or f" {skill} " in f" {normalized_signal} "
+                )
+            }
+        if hits:
+            matched.setdefault(signal["category"], set()).update(hits)
+    return [
+        {"category": category, "matched_skills": sorted(values), "match_count": len(values)}
+        for category, values in sorted(matched.items(), key=lambda item: (-len(item[1]), item[0].casefold()))[:max(1, min(int(limit), 20))]
+    ]
 
 
 def list_role_title_phrases(db_path: str | Path, category: str, user_id: int) -> dict[str, Any] | None:

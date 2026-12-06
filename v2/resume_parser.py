@@ -26,7 +26,8 @@ MAX_DOCX_UNCOMPRESSED_BYTES = 20 * 1024 * 1024
 MAX_DOCX_ENTRIES = 1_000
 SUPPORTED_EXTENSIONS = {".pdf", ".docx"}
 
-# Deliberately conservative vocabulary. Unknown terms are left for the user to add.
+# Bounded vocabulary for deterministic matching. Short items in labeled skill
+# sections are also retained when a resume uses a term not yet in this list.
 SKILLS = (
     "Python", "Django", "FastAPI", "Flask", "JavaScript", "TypeScript",
     "React", "React Native", "Next.js", "Node.js", "Express", "Java",
@@ -46,6 +47,13 @@ SKILLS = (
     "Business Partnering", "Commercial Finance", "Planning & Budgeting",
     "P&L Analysis", "SAP", "Oracle Database", "Microsoft Excel", "Google Sheets",
     "Financial Analysis", "Financial Reporting", "Cost Accounting",
+    "Attention to Detail", "Cost Data Analysis", "Relationship Building",
+    "Team Building", "Matrix Reporting", "Collaboration", "Communication",
+    "Problem Solving", "Critical Thinking", "Decision Making",
+    "Stakeholder Management", "Financial Planning", "Financial Modeling",
+    "Budgeting", "Forecasting", "Variance Analysis", "Profitability Analysis",
+    "Transfer Pricing", "Management Reporting", "Cost Management",
+    "General Ledger", "Accounts Payable", "Accounts Receivable", "FP&A",
 )
 ROLES = (
     "Software Engineer", "Software Developer", "Full Stack Developer",
@@ -82,7 +90,17 @@ _SECTION_HEADINGS = {
     "awards", "publications", "volunteering", "interests", "summary",
     "professional summary", "profile", "objective", "languages", "experience",
     "work experience", "professional experience", "employment history", "work history",
-    "leadership", "achievements",
+    "leadership", "achievements", "core skills", "core competencies",
+    "competencies", "areas of expertise", "proficiencies", "key skills",
+    "skills and tools", "tools and technologies", "technology stack",
+    "technical proficiencies",
+}
+
+_SKILL_SECTION_HEADINGS = {
+    "skills", "technical skills", "core skills", "core competencies",
+    "competencies", "areas of expertise", "proficiencies", "key skills",
+    "skills and tools", "tools and technologies", "technology stack",
+    "technical proficiencies",
 }
 
 _CAREER_EVIDENCE_HEADINGS = {
@@ -90,7 +108,7 @@ _CAREER_EVIDENCE_HEADINGS = {
     "project": ("projects", "project experience", "personal projects"),
     "education": ("education", "academic background"),
     "certification": ("certifications", "certificates", "licenses", "licenses and certifications"),
-    "skill": ("skills", "technical skills", "core skills", "skills and tools"),
+    "skill": tuple(sorted(_SKILL_SECTION_HEADINGS)),
     "achievement": ("awards", "publications", "volunteering", "leadership", "achievements"),
     "summary": ("summary", "professional summary", "profile", "objective"),
 }
@@ -343,55 +361,195 @@ _SKILL_ALIASES = {
 
 
 def _technical_skill_excerpt(text: str) -> str:
-    """Return the compact skills section so single-letter languages need context."""
+    """Return skill-list sections so ambiguous one-letter skills need context."""
+    sections: list[str] = []
+    active = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        key = _skill_heading_key(line)
+        section_key = _skill_heading_key(re.split(r"[:|–—-]", line, maxsplit=1)[0])
+        inline = _inline_skill_heading(line)
+        if key in _NORMALIZED_SKILL_SECTION_HEADINGS:
+            active = True
+            sections.append(line)
+        elif inline:
+            active = True
+            sections.append(inline)
+        elif key in _NORMALIZED_SECTION_HEADINGS or section_key in _NORMALIZED_SECTION_HEADINGS:
+            active = False
+        elif active and line:
+            if _DATE_RANGE.search(line):
+                active = False
+                continue
+            sections.append(line)
+    return "\n".join(sections)
+
+
+def _skill_heading_key(value: str) -> str:
+    value = re.sub(r"&", " and ", value.casefold())
+    return re.sub(r"[^a-z ]", " ", value).strip()
+
+
+_NORMALIZED_SKILL_SECTION_HEADINGS = frozenset(_skill_heading_key(value) for value in _SKILL_SECTION_HEADINGS)
+_NORMALIZED_SECTION_HEADINGS = frozenset(_skill_heading_key(value) for value in _SECTION_HEADINGS)
+
+
+def _inline_skill_heading(line: str) -> str:
+    match = re.match(r"^\s*(?P<heading>[^:|–—-]{2,50})\s*[:|–—-]\s*(?P<body>.+?)\s*$", line)
+    if match and _skill_heading_key(match.group("heading")) in _NORMALIZED_SKILL_SECTION_HEADINGS:
+        return match.group("body")
+    return ""
+
+
+def _explicit_skill_phrases(text: str, known_skills: tuple[str, ...]) -> list[str]:
+    """Keep short, user-written entries from named skill and proficiency sections."""
+    active = False
+    candidates: list[tuple[str, int]] = []
     lines = text.splitlines()
-    start = next((index for index, line in enumerate(lines)
-                  if re.fullmatch(r"\s*(?:technical\s+)?skills\s*:?[\s]*", line, re.I)), None)
-    if start is None:
-        return ""
-    excerpt = []
-    for line in lines[start:start + 30]:
-        if excerpt and re.fullmatch(
-            r"\s*(?:experience|work experience|education|projects|certifications|awards|publications)\s*:?[\s]*",
-            line, re.I,
-        ):
-            break
-        excerpt.append(line)
-    return "\n".join(excerpt)
+    role_title = re.compile(
+        r"\b(?:analyst|accountant|engineer|developer|manager|consultant|specialist|"
+        r"executive|director|officer|intern|coordinator|lead|partner|designer|"
+        r"scientist|administrator|associate|president|professional)\b", re.I,
+    )
+    prose_start = re.compile(
+        r"^(?:responsible|worked|provided|prepare|prepared|preparing|manage|managed|"
+        r"monitor|monitored|monitoring|drive|drove|driving|conduct|conducted|"
+        r"conducting|create|created|lead|leading|supporting|supported|liaise|"
+        r"ensure|ensuring|perform|performed|performing|assist|assisted|take|taking|"
+        r"discuss|discussed|discussing|looking|analyze|analyzed|analyzing|"
+        r"organize|organized|build|built|deliver|delivered)\b", re.I,
+    )
+    known_fragments = {
+        re.sub(r"\s+", " ", str(value or "")).strip().casefold()
+        for value in (*SKILLS, *known_skills) if str(value or "").strip()
+    }
+    for index, raw_line in enumerate(lines):
+        line = raw_line.strip()
+        key = _skill_heading_key(line)
+        section_key = _skill_heading_key(re.split(r"[:|–—-]", line, maxsplit=1)[0])
+        inline = _inline_skill_heading(line)
+        if key in _NORMALIZED_SKILL_SECTION_HEADINGS:
+            active = True
+            continue
+        if inline:
+            active = True
+            line = inline
+        elif key in _NORMALIZED_SECTION_HEADINGS or section_key in _NORMALIZED_SECTION_HEADINGS:
+            active = False
+            continue
+        if not active:
+            continue
+        if _DATE_RANGE.search(line):
+            # In multi-column PDFs, the skill list may be followed by work history
+            # without a second heading. A dated role starts that next section.
+            if index and role_title.search(lines[index - 1]):
+                candidates = [entry for entry in candidates if entry[1] != index - 1]
+            active = False
+            continue
+
+        line = re.sub(r"^\s*(?:[•·▪◦*\-–—]+|\d+[.)])\s*", "", line).strip()
+        line = re.sub(
+            r"^(?:strong\s+hands[ -]*on|well\s+versed\s+(?:in|with)|"
+            r"proficient\s+(?:in|with)|experienced\s+(?:in|with))\s+",
+            "", line, flags=re.I,
+        )
+        for piece in re.split(r"\s*(?:[,;|•·▪◦])\s*", line):
+            phrase = piece.strip(" \t•·▪◦*|,;:-–—")
+            words = phrase.split()
+            if (not 2 <= len(phrase) <= 100 or len(words) > 8
+                    or re.search(r"[.!?@\n]", phrase)
+                    or prose_start.search(phrase)
+                    or _skill_match_labels(phrase, known_skills)):
+                continue
+            phrase_key = phrase.casefold()
+            if len(words) == 1 and any(
+                phrase_key != known and re.search(rf"(?<!\w){re.escape(phrase_key)}(?!\w)", known)
+                for known in known_fragments
+            ):
+                continue
+            if phrase_key not in {item.casefold() for item, _line in candidates}:
+                candidates.append((phrase, index))
+    return [phrase for phrase, _line in candidates]
+
+
+def _compile_skill_pattern(labels: dict[str, str]) -> re.Pattern[str] | None:
+    if not labels:
+        return None
+    alternatives = sorted(labels, key=lambda value: (-len(value), value))
+    expression = "|".join(re.escape(value).replace(r"\ ", r"\s+") for value in alternatives)
+    return re.compile(rf"(?<![A-Za-z0-9+#])({expression})(?![A-Za-z0-9+#])", re.I)
+
+
+@lru_cache(maxsize=8)
+def _compiled_skill_matchers(
+    extra_skills: tuple[str, ...],
+) -> tuple[re.Pattern[str] | None, dict[str, str], re.Pattern[str] | None, dict[str, str]]:
+    """Compile one cached matcher for the shared skill catalog instead of scanning each label."""
+    catalog: dict[str, str] = {}
+    for value in (*SKILLS, *extra_skills):
+        label = " ".join(str(value or "").split()).strip()
+        if label and len(label) <= 120:
+            catalog.setdefault(label.casefold(), label)
+
+    direct: dict[str, str] = {}
+    aliases: dict[str, str] = {}
+    for key, label in catalog.items():
+        target = direct if key not in {"c", "r"} else aliases
+        target.setdefault(label, label)
+        for alias in _SKILL_ALIASES.get(label, ())[1:]:
+            aliases.setdefault(" ".join(alias.split()), label)
+
+    regular_labels: dict[str, str] = {}
+    single_labels: dict[str, str] = {}
+    for phrase, label in (*direct.items(), *aliases.items()):
+        normalized = " ".join(phrase.split()).casefold()
+        target = single_labels if normalized in {"c", "r"} else regular_labels
+        target.setdefault(normalized, label)
+    return (
+        _compile_skill_pattern(regular_labels), regular_labels,
+        _compile_skill_pattern(single_labels), single_labels,
+    )
+
+
+def _skill_match_labels(text: str, extra_skills: tuple[str, ...] | list[str] = ()) -> list[str]:
+    catalog = tuple(str(value) for value in extra_skills)
+    matcher, labels, single_matcher, single_labels = _compiled_skill_matchers(catalog)
+    found: list[str] = []
+    seen: set[str] = set()
+    combined_c_cpp = bool(re.search(
+        r"(?<![A-Za-z0-9+#])C\s*/\s*C\+\+(?![A-Za-z0-9+#])", text, re.I,
+    ))
+
+    def collect(pattern: re.Pattern[str] | None, mapping: dict[str, str], source: str) -> None:
+        if pattern is None:
+            return
+        for match in pattern.finditer(source):
+            label = mapping.get(" ".join(match.group(1).split()).casefold(), "")
+            key = label.casefold()
+            if combined_c_cpp and key in {"c", "c++"}:
+                continue
+            if label and key not in seen:
+                seen.add(key)
+                found.append(label)
+
+    collect(matcher, labels, text)
+    collect(single_matcher, single_labels, _technical_skill_excerpt(text))
+    return found
 
 
 def _find_skills(text: str, extra_skills: tuple[str, ...] | list[str] = ()) -> list[str]:
-    """Find canonical skills, including common spelling variants from skill sections."""
-    found: list[str] = []
-    found_keys: set[str] = set()
-    combined_c_cpp = bool(re.search(r"(?<![A-Za-z0-9+#])C\s*/\s*C\+\+(?![A-Za-z0-9+#])", text, re.I))
-    technical_skills = _technical_skill_excerpt(text)
-    normalized_text = re.sub(r"\s+", " ", text.casefold())
-
-    def matches_skill(source: str, candidate: str) -> bool:
-        pattern = re.escape(candidate).replace(r"\ ", r"\s+")
-        return bool(re.search(rf"(?<![A-Za-z0-9+#]){pattern}(?![A-Za-z0-9+#])", source, re.I))
-
-    for skill in SKILLS:
-        if combined_c_cpp and skill in {"C", "C++"}:
-            continue
-        candidates = _SKILL_ALIASES.get(skill, (skill,))
-        search_text = technical_skills if skill in {"C", "R"} else text
-        if any(matches_skill(search_text, candidate) for candidate in candidates):
-            if skill.casefold() not in found_keys:
-                found.append(skill)
-                found_keys.add(skill.casefold())
-    for skill in extra_skills:
-        canonical = " ".join(str(skill or "").split()).strip()
-        normalized = canonical.casefold()
-        # The catalog can contain thousands of labels. A cheap literal check
-        # avoids compiling and scanning a separate regex for every absent skill.
-        # Keep the regex as the final check so word-boundary behavior is unchanged.
-        if (canonical and (not normalized.isascii() or normalized in normalized_text)
-                and matches_skill(text, canonical) and normalized not in found_keys):
-            found.append(canonical)
-            found_keys.add(normalized)
-    return found
+    """Find catalog skills in one text scan and retain uncatalogued listed skills."""
+    catalog = tuple(extra_skills)
+    found = _skill_match_labels(text, catalog)
+    known = (*SKILLS, *catalog)
+    seen = {item.casefold() for item in found}
+    for phrase in _explicit_skill_phrases(text, known):
+        if phrase.casefold() not in seen:
+            found.append(phrase)
+            seen.add(phrase.casefold())
+        if len(found) >= 100:
+            break
+    return found[:100]
 
 
 def _extract_career_evidence(text: str, skills: list[str]) -> list[dict[str, str]]:
@@ -547,6 +705,7 @@ def _readable_name(value: str) -> str:
 
 def _experience_years(text: str) -> float | None:
     patterns = (
+        r"(?m)^\s*(?:total\s+)?experience\s*[:\-]\s*(\d{1,2}(?:\.\d)?)\s*\+?\s*years?\b",
         r"(?:total|overall|professional)\s+(?:work\s+)?experience\s*[:\-]?\s*(\d{1,2}(?:\.\d)?)\s*\+?\s*years?",
         r"(\d{1,2}(?:\.\d)?)\s*\+?\s*years?\s+(?:of\s+)?(?:total|overall|professional)\s+(?:work\s+)?experience",
     )
@@ -647,7 +806,11 @@ def parse_resume(
     extra_roles = tuple(str(role) for role in extra_roles)
     text = _extract_text(filename, content)
     name, phone = _contact_details(text)
-    position_titles = _extract_position_titles(text)
+    positions, timeline_experience_years = _extract_positions(text)
+    position_titles = list(dict.fromkeys(
+        str(position.get("title") or "").strip()
+        for position in positions if str(position.get("title") or "").strip()
+    ))
     roles = _find_terms(text, ROLES)
     # When dated work titles are available, classify those instead of unrelated
     # role words in skills, projects, or education. Fall back to recognized
@@ -658,15 +821,18 @@ def parse_resume(
         for evidence in role_evidence
         for category in _classify_resume_roles(evidence, extra_roles)
     ))
+    candidate_experience_years = _experience_years(text)
+    if candidate_experience_years is None:
+        candidate_experience_years = timeline_experience_years
     skills = _find_skills(text, extra_skills)
     career_evidence = _extract_career_evidence(text, skills)
     suggestions = {
         "name": name,
         "phone": phone,
         "target_roles": target_roles[:10],
-        "skills": skills[:30],
+        "skills": skills[:100],
         "locations": [],
-        "candidate_experience_years": None,
+        "candidate_experience_years": candidate_experience_years,
         "remote_only": False,
         "work_modes": [],
         "profile_details": {},

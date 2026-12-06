@@ -1047,6 +1047,18 @@ a:hover {
   overflow: hidden;
 }
 
+.hiring-posts-feed-mount {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+}
+
+.hiring-posts-feed-mount .feed-master-pane {
+  border-right: 0;
+}
+
 .feed-master-pane {
   flex: 1;
   min-width: 0;
@@ -1160,6 +1172,12 @@ a:hover {
 
 .feed-view-btn:hover { color: var(--text-primary); background: var(--bg-hover); }
 .feed-view-btn.active { color: var(--text-primary); background: var(--accent-subtle); border-color: var(--accent-border); }
+.feed-personalization-wait { min-height: 220px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 40px 24px; text-align: center; color: var(--text-muted); }
+.feed-personalization-wait h3 { margin: 0; color: var(--text-primary); font-size: 15px; }
+.feed-personalization-wait p { max-width: 440px; margin: 0; font-size: 13px; }
+.feed-personalization-spinner { width: 22px; height: 22px; border: 2px solid var(--divider-default); border-top-color: var(--accent-primary); border-radius: 50%; animation: feed-personalization-spin .8s linear infinite; }
+@keyframes feed-personalization-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .feed-personalization-spinner { animation: none; } }
 .feed-classification-filters {
   flex: 1 1 360px;
   min-width: 0;
@@ -3289,6 +3307,22 @@ body.user-ready #userWorkspace {
   padding: var(--space-16);
   color: var(--text-muted);
   text-align: center;
+}
+
+.taxonomy-role-signal-editor {
+  display: grid;
+  gap: var(--space-10);
+  padding: var(--space-12);
+  border: 1px solid var(--divider-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+}
+.taxonomy-role-signal-editor h3,
+.taxonomy-role-signal-editor p { margin: 0; }
+.taxonomy-role-signal-editor > .form-field-group { max-width: 460px; }
+#roleSignalAddForm { grid-template-columns: minmax(120px, .35fr) minmax(0, 1fr) auto; }
+@media (max-width: 700px) {
+  #roleSignalAddForm { grid-template-columns: minmax(0, 1fr); }
 }
 
 .taxonomy-suggestions {

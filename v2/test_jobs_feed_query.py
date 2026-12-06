@@ -72,6 +72,36 @@ class JobsFeedQueryTests(TestCase):
         self.assertEqual(last["pagination"]["page"], 3)
         self.assertFalse(last["pagination"]["has_next"])
 
+    def test_hiring_posts_scope_includes_only_current_linked_posts(self):
+        recent = radar.iso(radar.now() - timedelta(hours=1))
+        old = radar.iso(radar.now() - timedelta(days=3))
+        with radar.connect_sqlite(radar.DB_PATH) as conn:
+            conn.executemany(
+                """INSERT INTO jobs (
+                       id, source, source_job_id, company, title, location, url, description,
+                       discovered_at, first_seen_at, last_seen_at, source_owner_user_id,
+                       canonical_opportunity_id
+                   ) VALUES (?, 'hackernews', ?, ?, ?, 'India', '', '', ?, ?, ?, NULL, ?)""",
+                [
+                    (5, "hn-5", "Writer Co", "Content Writer", recent, recent, recent, 5),
+                    (6, "hn-6", "Finance Co", "Accountant", recent, recent, recent, 6),
+                ],
+            )
+            conn.executemany(
+                """INSERT INTO hiring_posts
+                   (id,company,title,location,posted_at,last_seen_at,job_id)
+                   VALUES (?,?,?,?,?,?,?)""",
+                [
+                    (105, "Writer Co", "Content Writer", "India", recent, recent, 5),
+                    (106, "Finance Co", "Accountant", "India", recent, old, 6),
+                ],
+            )
+        result = radar.jobs(
+            user=self.admin, all_time=True, source="hackernews",
+            hiring_posts_only=True, per_page=20,
+        )
+        self.assertEqual([job["id"] for job in result["jobs"]], [5])
+
     def test_trigram_search_index_builds_and_tracks_job_edits(self):
         with radar.connect_sqlite(radar.DB_PATH) as conn:
             conn.execute("UPDATE jobs SET description='A unique needle in the job details' WHERE id=3")
@@ -166,7 +196,9 @@ class JobsFeedQueryTests(TestCase):
             self.assertEqual(len(tasks.tasks), 1)
         finally:
             with radar._USER_EVALUATION_INIT_LOCK:
-                radar._USER_EVALUATION_INIT_PENDING.discard(self.member["id"])
+                radar._USER_EVALUATION_INIT_PENDING.discard(
+                    radar._user_evaluation_init_key(self.member["id"], radar.DB_PATH)
+                )
 
     def test_jobs_feed_returns_while_first_user_scoring_runs_in_background(self):
         preferences = user_preferences.save_user_preferences(
@@ -188,7 +220,11 @@ class JobsFeedQueryTests(TestCase):
                     user=self.member, all_time=True, per_page=1,
                     background_tasks=tasks,
                 )
-                self.assertEqual(len(result["jobs"]), 1)
+                # The personalized All view stays empty until the first
+                # relevance pass is ready; the client renders its dedicated
+                # preparing-personalized-jobs state and polls in the background.
+                self.assertEqual(result["jobs"], [])
+                self.assertTrue(result["personalization_pending"])
                 self.assertLess(time.perf_counter() - before, 3.0)
                 self.assertEqual(len(tasks.tasks), 1)
                 tasks.tasks[0].func(*tasks.tasks[0].args, **tasks.tasks[0].kwargs)
@@ -196,7 +232,9 @@ class JobsFeedQueryTests(TestCase):
         finally:
             release.set()
             with radar._USER_EVALUATION_INIT_LOCK:
-                radar._USER_EVALUATION_INIT_PENDING.discard(self.member["id"])
+                radar._USER_EVALUATION_INIT_PENDING.discard(
+                    radar._user_evaluation_init_key(self.member["id"], radar.DB_PATH)
+                )
 
     def test_location_and_work_mode_filter_before_pagination(self):
         with radar.connect_sqlite(radar.DB_PATH) as conn:
@@ -367,7 +405,9 @@ class JobsFeedQueryTests(TestCase):
             self.assertEqual(len(tasks.tasks), 1)
         finally:
             with radar._USER_EVALUATION_INIT_LOCK:
-                radar._USER_EVALUATION_INIT_PENDING.discard(int(self.member["id"]))
+                radar._USER_EVALUATION_INIT_PENDING.discard(
+                    radar._user_evaluation_init_key(int(self.member["id"]), radar.DB_PATH)
+                )
 
     def test_members_can_browse_all_jobs_and_filter_role_and_experience_server_side(self):
         preferences = user_preferences.save_user_preferences(
@@ -435,7 +475,7 @@ class JobsFeedQueryTests(TestCase):
             radar.jobs(user=self.member, all_time=True, role_category="Backend||invalid")
         self.assertEqual(error.exception.status_code, 422)
 
-    def test_role_filter_uses_the_same_title_category_shown_on_job_cards(self):
+    def test_role_filter_includes_secondary_categories_shown_on_job_cards(self):
         with radar.connect_sqlite(radar.DB_PATH) as conn:
             conn.execute(
                 "UPDATE jobs SET title='Survey Programmer', description=?, source_owner_user_id=? WHERE id=2",
@@ -448,9 +488,14 @@ class JobsFeedQueryTests(TestCase):
         backend_jobs = radar.jobs(user=self.member, all_time=True, role_category="Backend")
         software_jobs = radar.jobs(user=self.member, all_time=True, role_category="Software Development")
 
-        self.assertNotIn(2, {job["id"] for job in backend_jobs["jobs"]})
+        backend_job = next(job for job in backend_jobs["jobs"] if job["id"] == 2)
         survey_job = next(job for job in software_jobs["jobs"] if job["id"] == 2)
         self.assertEqual(survey_job["role_category"], "Software Development")
+        self.assertEqual(
+            set(backend_job["role_categories"]),
+            set(survey_job["role_categories"]),
+        )
+        self.assertIn("Backend", backend_job["role_categories"])
 
     def test_admin_added_category_is_available_and_filters_matching_job_titles(self):
         profile_taxonomy.init_schema(

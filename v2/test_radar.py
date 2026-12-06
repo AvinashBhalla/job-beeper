@@ -1,5 +1,6 @@
 import unittest
 import json
+import time
 from contextlib import closing
 
 from unittest.mock import MagicMock, Mock, patch
@@ -39,16 +40,27 @@ BASE_CONFIG = {
     "notifications_enabled": True,
 }
 
+COMPLETE_ALERT_DESCRIPTION = (
+    "Design and build reliable Python backend services for our customer platform. "
+    "Collaborate with product and engineering partners, review code, improve "
+    "automated testing, monitor production systems, and document technical decisions. "
+    "Strong Python skills are required."
+)
+
 
 class UserEvaluationInitializationSchedulingTests(unittest.TestCase):
     def setUp(self):
         self.user_id = 987654321
         with radar._USER_EVALUATION_INIT_LOCK:
-            radar._USER_EVALUATION_INIT_PENDING.discard(self.user_id)
+            radar._USER_EVALUATION_INIT_PENDING.discard(
+                radar._user_evaluation_init_key(self.user_id)
+            )
 
     def tearDown(self):
         with radar._USER_EVALUATION_INIT_LOCK:
-            radar._USER_EVALUATION_INIT_PENDING.discard(self.user_id)
+            radar._USER_EVALUATION_INIT_PENDING.discard(
+                radar._user_evaluation_init_key(self.user_id)
+            )
 
     def test_initial_match_pass_is_queued_once_after_the_response(self):
         tasks = radar.BackgroundTasks()
@@ -60,7 +72,7 @@ class UserEvaluationInitializationSchedulingTests(unittest.TestCase):
         with patch.object(
             radar.user_preferences, "preferences_complete", return_value=True
         ), patch.object(
-            radar, "_with_user_role_title_context", side_effect=lambda _uid, value: value
+            radar, "_with_user_role_title_context", side_effect=lambda _uid, value, *_: value
         ), patch.object(
             radar.user_preferences, "preferences_fingerprint", return_value="test-v1"
         ), patch.object(
@@ -80,9 +92,17 @@ class UserEvaluationInitializationSchedulingTests(unittest.TestCase):
             task = tasks.tasks[0]
             task.func(*task.args, **task.kwargs)
             self.assertTrue(initialized.wait(1))
+            deadline = time.monotonic() + 1
+            while radar._user_evaluation_init_key(self.user_id) in radar._USER_EVALUATION_INIT_PENDING:
+                if time.monotonic() >= deadline:
+                    self.fail("evaluation initialization did not clear its pending guard")
+                time.sleep(0.005)
 
-        initialize.assert_called_once_with(self.user_id, preferences)
-        self.assertNotIn(self.user_id, radar._USER_EVALUATION_INIT_PENDING)
+        initialize.assert_called_once_with(self.user_id, preferences, radar.DB_PATH)
+        self.assertNotIn(
+            radar._user_evaluation_init_key(self.user_id),
+            radar._USER_EVALUATION_INIT_PENDING,
+        )
 
     def test_incomplete_preferences_do_not_queue_a_match_pass(self):
         tasks = radar.BackgroundTasks()
@@ -115,7 +135,7 @@ class UserEvaluationInitializationSchedulingTests(unittest.TestCase):
                     )
                 writer_connections = []
                 with patch.object(
-                    radar, "_with_user_role_title_context", side_effect=lambda _uid, prefs: prefs
+                    radar, "_with_user_role_title_context", side_effect=lambda _uid, prefs, *_: prefs
                 ), patch.object(
                     radar.user_preferences, "preferences_complete", return_value=True
                 ), patch.object(
@@ -144,6 +164,26 @@ def make_job(title, description="", location="Bengaluru, India"):
     }
 
 
+def software_development_config(config):
+    categories = ["Software Development", "Other"]
+    signals = [
+        {"kind": "title", "value": "software development engineer", "category": "Software Development"},
+        {"kind": "title", "value": "javascript developer", "category": "Software Development"},
+        {"kind": "skill", "value": "JavaScript", "category": "Software Development"},
+    ]
+    return {
+        **config,
+        "target_roles": ["Software Development"],
+        "_role_categories": categories,
+        "_role_title_mappings": [],
+        "_role_category_signals": signals,
+        "_role_category_overrides": [],
+        "_role_category_patterns": radar._feed_role_category_context(
+            categories, [], signals, []
+        ),
+    }
+
+
 class LegacyNotificationGateTests(unittest.TestCase):
     def test_global_telegram_requires_credentials_and_enabled_switch(self):
         self.assertFalse(
@@ -160,6 +200,33 @@ class LegacyNotificationGateTests(unittest.TestCase):
 
 
 class FeedRoleCategoryTests(unittest.TestCase):
+    def test_filtered_role_context_preserves_selected_category_classification(self):
+        categories = [*radar._JOB_ROLE_CATEGORIES, "Finance & Accounting"]
+        signals = [
+            {"kind": "skill", "value": "Financial Reporting", "category": "Business & Finance"},
+            {"kind": "keyword", "value": "accounts payable", "category": "Finance & Accounting"},
+            {"kind": "skill", "value": "Kubernetes", "category": "DevOps & SRE"},
+        ]
+        full_context = radar._feed_role_category_context(categories, [], signals, [])
+        filtered_context, selected_labels = radar._feed_role_category_context_for_filter(
+            full_context, ["Business & Finance"],
+        )
+        cases = [
+            ("Senior Financial Analyst", "Financial reporting and accounts payable."),
+            ("Platform Engineer", "Kubernetes, deployment pipelines, and cloud operations."),
+            ("Business Analyst", "Financial reporting, forecasting, and planning."),
+        ]
+
+        for title, description in cases:
+            with self.subTest(title=title):
+                expected = radar._feed_role_categories_for_context(
+                    title, description, {}, full_context, ["Business & Finance"],
+                )
+                actual = radar._feed_role_categories_for_context(
+                    title, description, {}, filtered_context, selected_labels,
+                )
+                self.assertEqual(actual, expected)
+
     def test_admin_added_category_classifies_titles_before_generic_engineering(self):
         categories = [*radar._JOB_ROLE_CATEGORIES, "Climate Tech"]
         self.assertEqual(
@@ -853,10 +920,7 @@ class MatcherTests(unittest.TestCase):
                 radar.source_state.pop("linkedin", None)
 
     def test_software_development_engineer_variant_matches(self):
-        config = {
-            **BASE_CONFIG,
-            "require_explicit_experience_for_alerts": False,
-        }
+        config = software_development_config(BASE_CONFIG)
         details = match_details(
             make_job(
                 "Software Development Engineer 2",
@@ -867,15 +931,13 @@ class MatcherTests(unittest.TestCase):
         )
         self.assertTrue(details["match"])
         self.assertGreaterEqual(details["score"], 55)
-        self.assertIn("software engineer", " ".join(details["reasons"]).lower())
+        self.assertIn("software development", " ".join(details["reasons"]).lower())
 
     def test_javascript_developer_matches_from_skill_plus_title(self):
-        config = {
+        config = software_development_config({
             **BASE_CONFIG,
-            "target_roles": ["software engineer", "software developer"],
             "skills": ["javascript", "python"],
-            "require_explicit_experience_for_alerts": False,
-        }
+        })
         details = match_details(
             make_job(
                 "Javascript Developer",
@@ -1021,11 +1083,11 @@ class MatcherTests(unittest.TestCase):
                         FROM jobs
                         ORDER BY id
                     """).fetchall()
+                    ledger = conn.execute(
+                        "SELECT count(*), min(status) FROM notification_ledger"
+                    ).fetchone()
                 self.assertEqual(len(rows), 2)
                 self.assertEqual(rows[0][1], rows[1][1])
-                ledger = conn.execute(
-                    "SELECT count(*), min(status) FROM notification_ledger"
-                ).fetchone()
                 self.assertEqual(ledger[0], 1)
                 self.assertEqual(ledger[1], "pending")
             finally:
@@ -1041,7 +1103,7 @@ class MatcherTests(unittest.TestCase):
                 job = normalize_job(
                     "linkedin", "li-1", "Acme", "Software Engineer",
                     "Bengaluru", "https://linkedin.com/jobs/view/1", None,
-                    "unknown", "Build Python services. 2 years experience.",
+                    "unknown", COMPLETE_ALERT_DESCRIPTION + " Requires 2 years of professional experience.",
                 )
                 self.assertEqual(upsert_jobs([job]), 1)
 
@@ -1488,8 +1550,8 @@ class MatcherTests(unittest.TestCase):
                 self.assertEqual(item["likely_match"], bool(global_evaluation[0]))
                 self.assertEqual(item["match_score"], global_evaluation[1])
                 self.assertEqual(item["match_reasons"], json.loads(global_evaluation[2]))
-                self.assertEqual(item["experience_min_years"], global_evaluation[3])
-                self.assertEqual(item["experience_max_years"], global_evaluation[4])
+                self.assertEqual(item["experience_min_years"], 1.0)
+                self.assertEqual(item["experience_max_years"], 2.0)
                 self.assertEqual(item["alertable"], bool(global_evaluation[5]))
             finally:
                 radar.DB_PATH = original_db
@@ -1577,7 +1639,7 @@ class MatcherTests(unittest.TestCase):
                 job = normalize_job(
                     "linkedin", "li-queue", "Acme", "Software Engineer",
                     "Bengaluru", "https://linkedin.com/jobs/view/queue", None,
-                    "unknown", "Build Python services. 2 years experience.",
+                    "unknown", COMPLETE_ALERT_DESCRIPTION + " Requires 2 years of professional experience.",
                 )
                 self.assertEqual(upsert_jobs([job], BASE_CONFIG), 1)
                 self.assertEqual(radar.refresh_notification_decisions(BASE_CONFIG), 1)
@@ -1600,7 +1662,7 @@ class MatcherTests(unittest.TestCase):
                 job = normalize_job(
                     "linkedin", "li-api-consistency", "Acme", "Software Engineer",
                     "Bengaluru, India", "https://linkedin.com/jobs/view/api-consistency",
-                    None, "unknown", "Build Python services. Experience 1-2 years.",
+                    None, "unknown", COMPLETE_ALERT_DESCRIPTION + " Requires 1-2 years of professional experience.",
                 )
                 self.assertEqual(upsert_jobs([job], BASE_CONFIG), 1)
                 self.assertEqual(radar.refresh_notification_decisions(BASE_CONFIG), 1)
@@ -1650,7 +1712,8 @@ class MatcherTests(unittest.TestCase):
                 job = normalize_job(
                     "linkedin", "li-queue-revalidate", "Acme", "AI Engineer",
                     "Bengaluru", "https://linkedin.com/jobs/view/revalidate", None,
-                    "unknown", "Build AI systems with Python.",
+                    "unknown", COMPLETE_ALERT_DESCRIPTION.replace("backend services", "AI systems")
+                    + " Collaborate with engineering teams to deliver reliable machine learning products.",
                 )
 
                 self.assertEqual(upsert_jobs([job], relaxed), 1)
@@ -1710,7 +1773,7 @@ class MatcherTests(unittest.TestCase):
                     shared_url,
                     None,
                     "unknown",
-                    "Build Python services. 2 years experience.",
+                    COMPLETE_ALERT_DESCRIPTION + " Requires 2 years of professional experience.",
                 )
                 self.assertEqual(upsert_jobs([old_job], BASE_CONFIG), 1)
                 self.assertEqual(
@@ -1736,7 +1799,7 @@ class MatcherTests(unittest.TestCase):
                     shared_url,
                     None,
                     "unknown",
-                    "Build Python services. 2 years experience.",
+                    COMPLETE_ALERT_DESCRIPTION + " Requires 2 years of professional experience.",
                 )
                 self.assertEqual(upsert_jobs([new_job], BASE_CONFIG), 1)
 
@@ -1773,7 +1836,8 @@ class MatcherTests(unittest.TestCase):
                 job = normalize_job(
                     "linkedin", "li-unknown", "Acme", "AI Engineer",
                     "Bengaluru", "https://linkedin.com/jobs/view/unknown", None,
-                    "unknown", "Build AI systems with Python.",
+                    "unknown", COMPLETE_ALERT_DESCRIPTION.replace("backend services", "AI systems")
+                    + " Collaborate with engineering teams to deliver reliable machine learning products.",
                 )
                 self.assertEqual(upsert_jobs([job], BASE_CONFIG), 1)
                 self.assertEqual(radar.refresh_notification_decisions(BASE_CONFIG), 1)
@@ -1795,7 +1859,9 @@ class MatcherTests(unittest.TestCase):
                 job = normalize_job(
                     "linkedin", "li-config", "Acme", "AI Engineer",
                     "Bengaluru", "https://linkedin.com/jobs/view/config", None,
-                    "unknown", "Build AI systems with Python.",
+                    "unknown", "We are seeking an AI Engineer to design and build AI systems with Python. "
+                    "You will work with our engineering team to deliver reliable production services, "
+                    "collaborate with product partners, and maintain clear technical documentation.",
                 )
                 self.assertEqual(upsert_jobs([job], BASE_CONFIG), 1)
 
@@ -1914,7 +1980,7 @@ class MatcherTests(unittest.TestCase):
                     "unknown", "Experience with distributed systems and APIs.",
                 )
                 self.assertEqual(upsert_jobs([first, second]), 2)
-                with __import__("sqlite3").connect(radar.DB_PATH) as conn:
+                with closing(sqlite3.connect(radar.DB_PATH)) as conn, conn:
                     ids = [row[0] for row in conn.execute(
                         "SELECT canonical_opportunity_id FROM jobs ORDER BY id"
                     ).fetchall()]
@@ -2500,7 +2566,7 @@ class MatcherTests(unittest.TestCase):
                         f"https://boards.greenhouse.io/acme/jobs/{label}",
                         posted_at,
                         "minute" if posted_at is not None else "unknown",
-                        "Build Python services. 2 years experience.",
+                        COMPLETE_ALERT_DESCRIPTION + " Requires 2 years of professional experience.",
                     )
                     self.assertEqual(upsert_jobs([job], BASE_CONFIG), 1)
                     self.assertEqual(
@@ -2897,8 +2963,76 @@ class MatcherTests(unittest.TestCase):
             result = match_details({**job, **structured_fields}, config)
             self.assertIn("skills: Python, SQL", result["reasons"])
 
+    def test_one_generic_skill_does_not_make_an_unrelated_job_background_relevant(self):
+        job = make_job(
+            "Generative AI Engineer",
+            "Build LLM and RAG systems. SQL is used for data access.",
+        )
+        preferences = {
+            **BASE_CONFIG,
+            "target_roles": ["Business & Finance"],
+            "skills": ["SQL"],
+        }
+        result = match_details(job, preferences)
+        self.assertFalse(result["relevant"])
+        self.assertEqual(result["relevance_reasons"], [])
+
+    def test_multiple_skill_hits_can_make_a_job_relevant_without_a_title_hit(self):
+        job = make_job(
+            "Operations Analyst",
+            "Own financial reporting and financial modeling for the team.",
+        )
+        preferences = {
+            **BASE_CONFIG,
+            "target_roles": ["Business & Finance"],
+            "skills": ["Financial Reporting", "Financial Modeling"],
+        }
+        result = match_details(job, preferences)
+        self.assertTrue(result["relevant"])
+        self.assertEqual(result["relevance_reasons"], [
+            "skills: Financial Reporting, Financial Modeling",
+        ])
+
+    def test_employer_skill_is_not_misreported_as_title_evidence(self):
+        job = make_job(
+            "Operations Analyst",
+            "Financial reporting and financial modeling. Experience: 2 years.",
+        )
+        job["source_details"] = {"key_skills": ["Financial Reporting"]}
+        signals = [{
+            "kind": "skill", "value": "Financial Reporting",
+            "category": "Finance & Accounting",
+        }]
+        patterns = radar._feed_role_category_context(
+            radar._JOB_ROLE_CATEGORIES, None, signals, [],
+        )
+        preferences = {
+            **BASE_CONFIG,
+            "target_roles": ["Business & Finance"],
+            "skills": ["Financial Reporting"],
+            "locations": [],
+            "_role_categories": radar._JOB_ROLE_CATEGORIES,
+            "_role_category_signals": signals,
+            "_role_category_overrides": [],
+            "_role_category_patterns": patterns,
+        }
+
+        relevance = radar._job_profile_relevance_details(
+            job, preferences, "Operations Analyst Financial reporting and financial modeling",
+        )
+        result = match_details(job, preferences)
+
+        self.assertEqual(relevance["role_source"], "category mapping")
+        self.assertFalse(result["match"])
+        self.assertEqual(result["score"], 51)
+
     def test_unknown_experience_match_is_alertable_at_configured_threshold(self):
-        job = make_job("AI Engineer", "Build AI systems with Python.")
+        job = make_job(
+            "AI Engineer",
+            "We are seeking an AI Engineer to design and build AI systems with Python. "
+            "You will work with our engineering team to deliver reliable production services, "
+            "collaborate with product partners, and maintain clear technical documentation.",
+        )
         result = match_details(job, BASE_CONFIG)
         self.assertTrue(result["match"])
         self.assertGreaterEqual(result["score"], BASE_CONFIG["match_threshold"])
@@ -6125,7 +6259,7 @@ class LeverInitialSnapshotBaselineTests(unittest.TestCase):
             f"https://jobs.lever.co/example/{source_id}",
             None,
             "unknown",
-            "Python backend APIs. Requires 2 years of professional software engineering experience.",
+            COMPLETE_ALERT_DESCRIPTION + " Requires 2 years of professional experience.",
         )
 
     def _ledger_rows(self):

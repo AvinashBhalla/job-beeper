@@ -24,7 +24,15 @@ POLL_SECONDS = 15 * 60
 THREAD_TITLE = re.compile(r"Ask HN: Who is hiring\? \([A-Za-z]+ \d{4}\)")
 INDIA = re.compile(r"\b(?:india|bangalore|bengaluru|hyderabad|pune|mumbai|chennai|delhi|gurugram|gurgaon|noida)\b", re.I)
 WORLDWIDE = re.compile(r"\bremote\s*[-–—(,/]?\s*(?:worldwide|anywhere)\b", re.I)
-ROLE = re.compile(r"\b(?:engineer|developer|architect|designer|scientist|manager|analyst|director|specialist|marketer|account executive|intern|recruiter|lead)(?:s)?\b", re.I)
+ROLE = re.compile(
+    r"\b(?:engineer|developer|architect|designer|scientist|manager|analyst|director|specialist|"
+    r"marketer|marketing|writer|copywriter|editor|communications|public relations|graphic|"
+    r"finance|financial|accountant|accounting|bookkeeper|investment|banker|sales|"
+    r"customer success|customer support|support|human resources|talent acquisition|people ops|hr|"
+    r"operations|administrative|legal|lawyer|counsel|teacher|educator|nurse|clinical|healthcare|medical|"
+    r"researcher|product|ux|ui|intern|recruiter|lead)(?:s)?\b",
+    re.I,
+)
 HIRING = re.compile(r"\b(?:hir(?:e|ing)|apply|opening[s]?|open roles?|looking for|join (?:us|our)|grow our team)\b", re.I)
 JOB_SEEKER = re.compile(r"\b(?:i am|i['’]m) (?:a |an )?(?:software engineer|developer|looking for work|seeking|available for hire)\b|\b(?:willing to relocate|who['’]s hiring|seeking (?:a |an )?(?:job|role)|for hire)\b", re.I)
 FOREIGN_ONLY = re.compile(r"\b(?:(?:us|u\.s\.|usa|united states|uk|united kingdom|canada|europe)\W{0,3}(?:only|based)\b|(?:except|excluding|outside)\s+india\b)", re.I)
@@ -217,7 +225,8 @@ def _lead(item: dict, thread_id: int) -> dict | None:
     )
     headline = BeautifulSoup(headline_html, "html.parser").get_text(" ", strip=True)
     fields = re.split(r"\s*\|\s*", headline, maxsplit=4)
-    if len(fields) >= 3:
+    structured_listing = len(fields) >= 3
+    if structured_listing:
         company, title = fields[:2]
         geography = fields[2]
     else:
@@ -231,7 +240,8 @@ def _lead(item: dict, thread_id: int) -> dict | None:
             role = re.search(r"\blooking for\s+(?:an?\s+)?([^.!?:]{3,100})", text, re.I)
             title = role[1] if role else ""
     if (not 1 <= len(company.strip()) <= 100 or not 3 <= len(title.strip()) <= 170
-            or company.startswith(("http:", "https:")) or not ROLE.search(title)
+            or company.startswith(("http:", "https:"))
+            or (not structured_listing and not ROLE.search(title))
             or "@" in company or "@" in title):
         return None
     if not (INDIA.search(geography) or WORLDWIDE.search(geography)
