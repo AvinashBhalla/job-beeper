@@ -232,6 +232,7 @@
       pendingParsedPhone: '',
       parseQueue: Promise.resolve(),
       pendingParses: 0,
+      pendingResumeParses: 0,
       uploadVersions: { resume: 0, linkedin: 0 },
       careerEvidence: { resume: [], linkedin: [] },
       destroyed: false,
@@ -306,6 +307,10 @@
               </label>
               <p id="jb-resume-file-name" class="jb-onboarding__file-name">No resume selected</p>
               <p id="jb-resume-help" class="jb-onboarding__fineprint">PDF or DOCX, up to 5 MB. Files are discarded after parsing. If you opt in after review, selected structured career details are saved to your private Resume profile and can be deleted any time.</p>
+              <div class="jb-onboarding__parse-progress" data-role="resume-parse-progress" hidden>
+                <div class="jb-onboarding__parse-animation" data-role="resume-parse-animation" aria-hidden="true"></div>
+                <p><strong data-role="resume-parse-title">Reading your resume</strong><span data-role="resume-parse-copy">Preparing your suggested experience, skills and contact details…</span></p>
+              </div>
               <small class="jb-onboarding__field-error" data-field-error="resume" id="jb-resume-error" role="alert" hidden></small>
             </div>
             <div class="jb-onboarding__upload jb-onboarding__upload--optional">
@@ -471,6 +476,51 @@
       notice.textContent = message;
       notice.dataset.kind = kind;
       notice.hidden = !message;
+    }
+
+    let lottiePlayerPromise;
+    let resumeParseAnimation;
+    function setResumeParseProgress(visible, queued = false) {
+      const progress = root.querySelector('[data-role="resume-parse-progress"]');
+      const animationContainer = root.querySelector('[data-role="resume-parse-animation"]');
+      const onboarding = root.querySelector('.jb-onboarding');
+      if (!progress || !animationContainer) return;
+      progress.hidden = !visible;
+      onboarding?.classList.toggle('is-parsing-resume', visible);
+      const title = progress.querySelector('[data-role="resume-parse-title"]');
+      const copy = progress.querySelector('[data-role="resume-parse-copy"]');
+      if (title) title.textContent = queued ? 'Resume queued' : 'Reading your resume';
+      if (copy) copy.textContent = queued
+        ? 'It will start as soon as the current upload finishes.'
+        : 'Preparing your suggested experience, skills and contact details…';
+      if (!visible) {
+        resumeParseAnimation?.destroy();
+        resumeParseAnimation = null;
+        return;
+      }
+      if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+      if (!lottiePlayerPromise) {
+        lottiePlayerPromise = new Promise((resolve) => {
+          const script = document.createElement('script');
+          script.src = '/dashboard/vendor/lottie.min.js';
+          script.async = true;
+          script.onload = () => resolve(window.lottie?.loadAnimation ? window.lottie : null);
+          script.onerror = () => resolve(null);
+          document.head.append(script);
+        });
+      }
+      void lottiePlayerPromise.then((player) => {
+        if (!player || state.destroyed || !root.isConnected || !state.pendingResumeParses || resumeParseAnimation) return;
+        resumeParseAnimation = player.loadAnimation({
+          container: animationContainer,
+          renderer: 'svg',
+          loop: true,
+          autoplay: true,
+          path: '/dashboard/animations/resume-parsing.json',
+          rendererSettings: { preserveAspectRatio: 'xMidYMid meet' },
+        });
+        resumeParseAnimation.setSubframe(false);
+      }).catch(() => {});
     }
 
     function setFieldError(key, message) {
@@ -1017,11 +1067,17 @@
         return Promise.resolve();
       }
       setFieldError(isResume ? 'resume' : 'linkedin', '');
+      const queued = state.pendingParses > 0;
       state.pendingParses += 1;
+      if (isResume) {
+        state.pendingResumeParses += 1;
+        setResumeParseProgress(true, queued);
+      }
       showMessage(state.pendingParses > 1 ? `${isResume ? 'Resume' : 'LinkedIn export'} queued for parsing…` : (isResume ? 'Parsing resume…' : 'Importing LinkedIn profile…'), 'loading');
       const task = state.parseQueue.catch(() => {}).then(async () => {
         const data = new FormData();
         data.append('file', file, file.name);
+        if (isResume) setResumeParseProgress(true);
         showMessage(isResume ? 'Parsing resume…' : 'Importing LinkedIn profile…', 'loading');
         try {
           const result = await requestJson(`/onboarding/${kind}`, { method: 'POST', body: data });
@@ -1044,6 +1100,10 @@
           showMessage('');
         } finally {
           state.pendingParses = Math.max(0, state.pendingParses - 1);
+          if (isResume) {
+            state.pendingResumeParses = Math.max(0, state.pendingResumeParses - 1);
+            setResumeParseProgress(state.pendingResumeParses > 0);
+          }
           if (state.pendingParses === 0 && !state.busy) root.removeAttribute('aria-busy');
         }
       });
