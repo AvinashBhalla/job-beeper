@@ -12353,7 +12353,9 @@ def complete_user_onboarding(
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    background_tasks.add_task(refresh_user_job_evaluations, int(user["id"]), saved_preferences)
+    schedule_user_job_evaluation_initialization(
+        background_tasks, int(user["id"]), saved_preferences
+    )
     _capture_posthog_event(
         "user_onboarding_completed",
         properties={
@@ -15896,6 +15898,10 @@ def jobs(
             conditions.append("e.job_id IS NOT NULL")
         if status == "all":
             conditions.append("e.relevant=1")
+    elif status == "all" and not is_admin:
+        # Without a completed profile there is no safe basis for calling the
+        # shared inventory background-relevant.
+        conditions.append("0")
     if query:
         escaped_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         params["search_pattern"] = f"%{escaped_query.lower()}%"

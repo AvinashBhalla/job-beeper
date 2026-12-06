@@ -450,6 +450,11 @@ class JobsFeedQueryTests(TestCase):
         unknown_exp = radar.jobs(user=self.member, all_time=True, experience_band="unknown")
         self.assertIn(3, {job["id"] for job in unknown_exp["jobs"]})
 
+    def test_all_relevant_view_does_not_expose_inventory_without_preferences(self):
+        result = radar.jobs(user=self.member, status="all", all_time=True, per_page=20)
+        self.assertEqual(result["jobs"], [])
+        self.assertEqual(result["pagination"]["total"], 0)
+
     def test_experience_bands_use_inclusive_lower_and_exclusive_upper_minimum(self):
         with radar.connect_sqlite(radar.DB_PATH) as conn:
             conn.executemany(

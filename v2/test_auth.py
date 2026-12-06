@@ -372,6 +372,38 @@ class AuthApiTests(unittest.TestCase):
         self.assertIn("retry-after", response.headers)
         self.assertEqual(consume.call_args.args[2:], ("profile_import", 20, 3600))
 
+    def test_onboarding_uses_guarded_background_match_initialization(self):
+        from v2 import candidate_profile
+
+        candidate_profile.ensure_profile(self.db_path, self.user["id"], required=True)
+        candidate_profile.mark_resume_processed(self.db_path, self.user["id"])
+        self.assertEqual(self.login().status_code, 200)
+        csrf = self.client.cookies.get("job_beeper_csrf")
+        payload = {
+            "name": "Finance Candidate",
+            "resume_reviewed": True,
+            "target_roles": ["Business & Finance"],
+            "skills": ["Accounting"],
+            "locations": ["Delhi, India"],
+            "work_modes": ["On-site"],
+            "work_mode_locations": {"On-site": ["Delhi, India"]},
+            "remote_worldwide": False,
+            "remote_only": False,
+            "candidate_experience_years": 5,
+        }
+        with patch.object(radar, "schedule_user_job_evaluation_initialization") as schedule, \
+             patch.object(radar, "refresh_user_job_evaluations") as refresh:
+            response = self.client.post(
+                "/api/onboarding/complete", json=payload,
+                headers={"X-CSRF-Token": csrf},
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        schedule.assert_called_once()
+        self.assertEqual(schedule.call_args.args[1], self.user["id"])
+        self.assertEqual(schedule.call_args.args[2], response.json()["preferences"])
+        refresh.assert_not_called()
+
     def test_successful_login_clears_failed_attempt_counter(self):
         for _ in range(4):
             self.client.post("/api/auth/login", json={"email": "user@example.com", "password": "incorrect password value"})

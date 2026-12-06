@@ -57,6 +57,7 @@
     globalCandidates: [],
     discoveredCompanies: [],
     activeSection: 'jobsSection',
+    feedStatusBySection: { jobsSection: 'matched', hiringPostsSection: 'matched' },
     filters: {
       search: '',
       status: 'matched',
@@ -1928,6 +1929,14 @@
         setPortalRoute('jobs');
       }
       const activeSectionChanged = state.activeSection !== target.id;
+      if (activeSectionChanged) {
+        if (state.feedStatusBySection[state.activeSection]) {
+          state.feedStatusBySection[state.activeSection] = state.filters.status;
+        }
+        if (state.feedStatusBySection[target.id]) {
+          state.filters.status = state.feedStatusBySection[target.id];
+        }
+      }
       state.activeSection = target.id;
       moveOpportunityFeed(target.id);
       syncFeedViewButtons();
@@ -2429,7 +2438,9 @@
       tags.push(`Query: "${esc(state.filters.search)}"`);
     }
     if (state.filters.status === 'matched') tags.push('View: Matched');
-    else if (state.activeSection === 'hiringPostsSection') tags.push('View: All relevant posts');
+    else if (state.activeSection === 'hiringPostsSection') {
+      tags.push(state.isAdmin ? 'View: All posts' : 'View: All relevant posts');
+    }
     else if (!state.isAdmin) tags.push('View: All relevant');
     if (state.filters.roleCategory.length) tags.push(`Roles: ${esc(state.filters.roleCategory.join(', '))}`);
     if (state.filters.experienceBand) {
@@ -2476,6 +2487,9 @@
   function clearAllFilters() {
     state.filters.search = '';
     state.filters.status = 'matched';
+    if (state.feedStatusBySection[state.activeSection]) {
+      state.feedStatusBySection[state.activeSection] = 'matched';
+    }
     state.filters.roleCategory = [];
     state.filters.experienceBand = '';
     state.filters.locations = [];
@@ -5290,6 +5304,9 @@
         const status = button.dataset.feedStatus;
         if (!['all', 'matched'].includes(status) || status === state.filters.status) return;
         state.filters.status = status;
+        if (state.feedStatusBySection[state.activeSection]) {
+          state.feedStatusBySection[state.activeSection] = status;
+        }
         state.feedPage = 1;
         syncFeedViewButtons();
         loadJobsFeed();
