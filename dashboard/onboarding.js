@@ -283,6 +283,12 @@
           <li data-step-label="2"><span>3</span><b>Review</b></li>
         </ol>
         <div class="jb-onboarding__notice" data-role="notice" role="status" aria-live="polite" hidden></div>
+        <div class="jb-onboarding__parse-progress" data-role="resume-parse-progress" role="status" aria-live="polite" hidden>
+          <div class="jb-onboarding__parse-animation" data-role="resume-parse-animation" aria-hidden="true"></div>
+          <div class="jb-onboarding__parse-status">
+            <p><strong data-role="resume-parse-title">Reading your resume</strong><span data-role="resume-parse-copy">Preparing your suggested experience, skills and contact details…</span></p>
+          </div>
+        </div>
         <form class="jb-onboarding__form" novalidate>
           <section class="jb-onboarding__panel" data-panel="0" aria-labelledby="jb-details-heading">
               <h2 id="jb-details-heading" tabindex="-1">Your details</h2>
@@ -307,10 +313,6 @@
               </label>
               <p id="jb-resume-file-name" class="jb-onboarding__file-name">No resume selected</p>
               <p id="jb-resume-help" class="jb-onboarding__fineprint">PDF or DOCX, up to 5 MB. Files are discarded after parsing. If you opt in after review, selected structured career details are saved to your private Resume profile and can be deleted any time.</p>
-              <div class="jb-onboarding__parse-progress" data-role="resume-parse-progress" hidden>
-                <div class="jb-onboarding__parse-animation" data-role="resume-parse-animation" aria-hidden="true"></div>
-                <p><strong data-role="resume-parse-title">Reading your resume</strong><span data-role="resume-parse-copy">Preparing your suggested experience, skills and contact details…</span></p>
-              </div>
               <small class="jb-onboarding__field-error" data-field-error="resume" id="jb-resume-error" role="alert" hidden></small>
             </div>
             <div class="jb-onboarding__upload jb-onboarding__upload--optional">
@@ -480,13 +482,17 @@
 
     let lottiePlayerPromise;
     let resumeParseAnimation;
+    let resumeParseHideTimer;
+    const resumeParseFadeMs = 420;
     function setResumeParseProgress(visible, queued = false) {
       const progress = root.querySelector('[data-role="resume-parse-progress"]');
       const animationContainer = root.querySelector('[data-role="resume-parse-animation"]');
       const onboarding = root.querySelector('.jb-onboarding');
       if (!progress || !animationContainer) return;
-      progress.hidden = !visible;
-      onboarding?.classList.toggle('is-parsing-resume', visible);
+      if (resumeParseHideTimer) {
+        window.clearTimeout(resumeParseHideTimer);
+        resumeParseHideTimer = null;
+      }
       const title = progress.querySelector('[data-role="resume-parse-title"]');
       const copy = progress.querySelector('[data-role="resume-parse-copy"]');
       if (title) title.textContent = queued ? 'Resume queued' : 'Reading your resume';
@@ -494,13 +500,32 @@
         ? 'It will start as soon as the current upload finishes.'
         : 'Preparing your suggested experience, skills and contact details…';
       if (!visible) {
-        onboarding?.classList.remove('is-parsing-resume');
-        resumeParseAnimation?.destroy();
-        resumeParseAnimation = null;
+        progress.classList.remove('is-visible');
+        resumeParseHideTimer = window.setTimeout(() => {
+          if (state.pendingResumeParses > 0) return;
+          progress.hidden = true;
+          form.inert = false;
+          onboarding?.classList.remove('is-parsing-resume', 'has-resume-parse-animation');
+          resumeParseAnimation?.destroy();
+          resumeParseAnimation = null;
+          animationContainer.replaceChildren();
+          resumeParseHideTimer = null;
+        }, resumeParseFadeMs);
         return;
       }
+      const progressWasHidden = progress.hidden;
+      progress.hidden = false;
+      form.inert = true;
+      onboarding?.classList.add('is-parsing-resume');
+      if (progressWasHidden) {
+        window.requestAnimationFrame(() => {
+          if (state.pendingResumeParses > 0 && !state.destroyed) progress.classList.add('is-visible');
+        });
+      } else {
+        progress.classList.add('is-visible');
+      }
+      onboarding?.classList.remove('has-resume-parse-animation');
       if (resumeParseAnimation) return;
-      onboarding?.classList.remove('is-parsing-resume');
       const prefersReducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches || false;
       if (!lottiePlayerPromise) {
         lottiePlayerPromise = new Promise((resolve) => {
@@ -513,7 +538,8 @@
         });
       }
       void lottiePlayerPromise.then((player) => {
-        if (!player || state.destroyed || !root.isConnected || !state.pendingResumeParses || resumeParseAnimation) return;
+        if (state.destroyed || !root.isConnected || !state.pendingResumeParses || resumeParseAnimation) return;
+        if (!player) return;
         const animation = player.loadAnimation({
           container: animationContainer,
           renderer: 'svg',
@@ -526,12 +552,12 @@
         resumeParseAnimation = animation;
         animation.addEventListener('DOMLoaded', () => {
           if (resumeParseAnimation !== animation || state.destroyed) return;
-          onboarding?.classList.add('is-parsing-resume');
+          onboarding?.classList.add('has-resume-parse-animation');
           if (prefersReducedMotion) animation.goToAndStop(0, true);
         });
         const useSpinnerFallback = () => {
           if (resumeParseAnimation !== animation) return;
-          onboarding?.classList.remove('is-parsing-resume');
+          onboarding?.classList.remove('has-resume-parse-animation');
           animation.destroy();
           animationContainer.replaceChildren();
           resumeParseAnimation = null;
