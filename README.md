@@ -27,6 +27,13 @@ JobBeeper is evolving into an end-to-end job-search product: discover relevant j
   sudo docker compose --env-file .env -f v2/docker-compose.yml logs --tail=100 radar
   ```
 
+## Local development preview
+
+- Run `powershell -ExecutionPolicy Bypass -File .\scripts\run-local-dev.ps1` from the repository root.
+- The app binds only to `127.0.0.1:8001` and stores its database and runtime config under `%LOCALAPPDATA%\BreakUpRadarLocal`.
+- It starts from `v2/config.feature.json`, with job sources and external enrichment disabled. Local accounts and data are separate from production; use a local account to preview onboarding.
+- Stop with Ctrl+C. Remove `%LOCALAPPDATA%\BreakUpRadarLocal` when you want to reset the local database and settings.
+
 ## Isolated development service
 
 - Compose file: `v2/docker-compose.dev.yml`; safe defaults: `v2/config.dev.json`.
