@@ -494,11 +494,14 @@
         ? 'It will start as soon as the current upload finishes.'
         : 'Preparing your suggested experience, skills and contact details…';
       if (!visible) {
+        onboarding?.classList.remove('is-parsing-resume');
         resumeParseAnimation?.destroy();
         resumeParseAnimation = null;
         return;
       }
-      if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+      if (resumeParseAnimation) return;
+      onboarding?.classList.remove('is-parsing-resume');
+      const prefersReducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches || false;
       if (!lottiePlayerPromise) {
         lottiePlayerPromise = new Promise((resolve) => {
           const script = document.createElement('script');
@@ -511,15 +514,30 @@
       }
       void lottiePlayerPromise.then((player) => {
         if (!player || state.destroyed || !root.isConnected || !state.pendingResumeParses || resumeParseAnimation) return;
-        resumeParseAnimation = player.loadAnimation({
+        const animation = player.loadAnimation({
           container: animationContainer,
           renderer: 'svg',
           loop: true,
-          autoplay: true,
-          path: '/dashboard/animations/resume-parsing.json',
+          autoplay: !prefersReducedMotion,
+          path: '/dashboard/animations/resume-parsing.json?v=csp-safe-20261206',
           rendererSettings: { preserveAspectRatio: 'xMidYMid meet' },
         });
         resumeParseAnimation.setSubframe(false);
+        resumeParseAnimation = animation;
+        animation.addEventListener('DOMLoaded', () => {
+          if (resumeParseAnimation !== animation || state.destroyed) return;
+          onboarding?.classList.add('is-parsing-resume');
+          if (prefersReducedMotion) animation.goToAndStop(0, true);
+        });
+        const useSpinnerFallback = () => {
+          if (resumeParseAnimation !== animation) return;
+          onboarding?.classList.remove('is-parsing-resume');
+          animation.destroy();
+          animationContainer.replaceChildren();
+          resumeParseAnimation = null;
+        };
+        animation.addEventListener('data_failed', useSpinnerFallback);
+        animation.addEventListener('error', useSpinnerFallback);
       }).catch(() => {});
     }
 
