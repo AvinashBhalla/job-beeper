@@ -5799,6 +5799,31 @@
     if (!clerkEnabled && message && $('authStatusMsg')) $('authStatusMsg').textContent = message;
   }
 
+  function setAuthMode(mode) {
+    authMode = mode === 'signup' ? 'signup' : 'login';
+    const signup = authMode === 'signup';
+    const name = $('authName');
+    const nameLabel = $('authNameLabel');
+    const title = $('authGateTitle');
+    const submit = $('authLoginBtn');
+    const password = $('authPassword');
+    const forgotPassword = $('forgotPasswordBtn');
+    const authModeToggle = $('authModeToggle');
+    if (name) { name.hidden = !signup; name.required = signup; }
+    if (nameLabel) nameLabel.hidden = !signup;
+    if (title) title.innerHTML = signup
+      ? 'Create your <em class="brand-word">Break-up</em> account'
+      : 'Sign in to <em class="brand-word">Break-up</em>';
+    if (submit) submit.textContent = signup ? 'Create account' : 'Sign in';
+    if (password) { password.minLength = signup ? 12 : 5; password.autocomplete = signup ? 'new-password' : 'current-password'; }
+    if (forgotPassword) forgotPassword.hidden = signup;
+    if (authModeToggle) {
+      authModeToggle.textContent = signup ? 'Already have an account? Sign in' : 'Create an account';
+      authModeToggle.setAttribute('aria-pressed', String(signup));
+    }
+    if ($('authStatusMsg')) $('authStatusMsg').textContent = '';
+  }
+
   function showUserPanel(user) {
     setAuthPanel('authUserPanel');
     if ($('authUserEmail')) $('authUserEmail').textContent = user.email;
@@ -5860,7 +5885,13 @@
                 throw new Error('Could not cancel setup. Please try again.');
               }
               if (window.Clerk?.session) await window.Clerk.signOut();
-              window.location.assign('/');
+              onboardingController?.destroy();
+              onboardingController = null;
+              gate.hidden = true;
+              document.body.classList.remove('onboarding-required');
+              document.documentElement.classList.remove('onboarding-required');
+              setAuthMode('login');
+              showLoginPanel();
             },
             onComplete: async () => {
               onboardingController?.destroy();
@@ -6071,29 +6102,6 @@
 
     const form = $('authLoginForm');
     const authModeToggle = $('authModeToggle');
-    const setAuthMode = mode => {
-      authMode = mode === 'signup' ? 'signup' : 'login';
-      const signup = authMode === 'signup';
-      const name = $('authName');
-      const nameLabel = $('authNameLabel');
-      const title = $('authGateTitle');
-      const submit = $('authLoginBtn');
-      const password = $('authPassword');
-      const forgotPassword = $('forgotPasswordBtn');
-      if (name) { name.hidden = !signup; name.required = signup; }
-      if (nameLabel) nameLabel.hidden = !signup;
-      if (title) title.innerHTML = signup
-        ? 'Create your <em class="brand-word">Break-up</em> account'
-        : 'Sign in to <em class="brand-word">Break-up</em>';
-      if (submit) submit.textContent = signup ? 'Create account' : 'Sign in';
-      if (password) { password.minLength = signup ? 12 : 5; password.autocomplete = signup ? 'new-password' : 'current-password'; }
-      if (forgotPassword) forgotPassword.hidden = signup;
-      if (authModeToggle) {
-        authModeToggle.textContent = signup ? 'Already have an account? Sign in' : 'Create an account';
-        authModeToggle.setAttribute('aria-pressed', String(signup));
-      }
-      if ($('authStatusMsg')) $('authStatusMsg').textContent = '';
-    };
     if (authModeToggle) authModeToggle.addEventListener('click', () => setAuthMode(authMode === 'login' ? 'signup' : 'login'));
     $('forgotPasswordBtn')?.addEventListener('click', () => {
       $('resetEmail').value = $('authEmail')?.value.trim() || '';

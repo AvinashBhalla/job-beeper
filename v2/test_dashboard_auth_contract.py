@@ -33,6 +33,21 @@ class DashboardAuthContractTests(unittest.TestCase):
         source = (ROOT / "dashboard" / "app.js").read_text(encoding="utf-8")
         self.assertIn("setAuthPanel(clerkEnabled ? 'authClerkPanel' : 'authLoginPanel')", source)
 
+    def test_cancel_setup_returns_to_login_after_logout_without_reloading(self):
+        source = (ROOT / "dashboard" / "app.js").read_text(encoding="utf-8")
+        cancel_flow = source.split("onCancel: async () => {", 1)[1].split(
+            "onComplete: async () => {", 1
+        )[0]
+        self.assertIn("await authClient.logout()", cancel_flow)
+        self.assertIn("await window.Clerk.signOut()", cancel_flow)
+        self.assertIn("onboardingController?.destroy()", cancel_flow)
+        self.assertIn("gate.hidden = true", cancel_flow)
+        self.assertIn("document.body.classList.remove('onboarding-required')", cancel_flow)
+        self.assertIn("document.documentElement.classList.remove('onboarding-required')", cancel_flow)
+        self.assertIn("setAuthMode('login')", cancel_flow)
+        self.assertIn("showLoginPanel()", cancel_flow)
+        self.assertNotIn("window.location.assign", cancel_flow)
+
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for the dashboard auth-client contract test")
     def test_auth_client_supports_cookie_and_clerk_bearer_sessions(self):
         script = r"""
@@ -171,7 +186,7 @@ const { createClient, resolveApiBase } = require('./dashboard/auth.js');
         self.assertIn('class="app-shell"', (ROOT / "dashboard" / "index.html").read_text(encoding="utf-8"))
         source = (ROOT / "dashboard" / "app.js").read_text(encoding="utf-8")
         for required in (
-            "async function initializeWorkspace(user, skipOnboarding = false)", "state.isAdmin ? '/config' : '/preferences'",
+            "async function initializeWorkspace(user, skipOnboarding = false, initialSetup = null)", "state.isAdmin ? '/config' : '/preferences'",
             "state.isAdmin ? collectPreferencesPayload() : collectUserPreferencesPayload()",
             "state.currentUser.id", "userOnboardingNotice",
             "if (!state.isAdmin && target.id === 'sourcesSection')",
