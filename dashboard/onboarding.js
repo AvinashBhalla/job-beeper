@@ -522,7 +522,7 @@
           path: '/dashboard/animations/resume-parsing.json?v=csp-safe-20261206',
           rendererSettings: { preserveAspectRatio: 'xMidYMid meet' },
         });
-        resumeParseAnimation.setSubframe(false);
+        animation.setSubframe(false);
         resumeParseAnimation = animation;
         animation.addEventListener('DOMLoaded', () => {
           if (resumeParseAnimation !== animation || state.destroyed) return;
