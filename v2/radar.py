@@ -10622,6 +10622,19 @@ def ingest_hiring_post_leads(posts: list[dict[str, Any]]) -> dict[int, int]:
     }
 
 
+def _refresh_startup_evaluations(config: dict[str, Any]) -> None:
+    for name, refresh in (
+        ("job", lambda: refresh_job_evaluations(config)),
+        ("notification", lambda: refresh_notification_decisions(config)),
+        ("member", refresh_configured_user_evaluations),
+    ):
+        try:
+            changed = refresh()
+            log.info("startup %s evaluation refresh complete changed=%s", name, changed)
+        except Exception:
+            log.exception("startup %s evaluation refresh failed", name)
+
+
 @app.on_event("startup")
 async def startup() -> None:
     configure_posthog_log_exporter()
@@ -10647,9 +10660,11 @@ async def startup() -> None:
     restore_source_rate_limit_state("brightdata_linkedin")
     ensure_runtime_config()
     config = get_config()
-    refresh_job_evaluations(config)
-    refresh_notification_decisions(config)
-    refresh_configured_user_evaluations()
+    # The inventory can be large. Keep API startup fast and refresh cached
+    # scores in the background while feed queries continue using stored rows.
+    app.state.startup_evaluations_task = asyncio.create_task(
+        asyncio.to_thread(_refresh_startup_evaluations, config)
+    )
     app.state.scheduler_task = asyncio.create_task(scheduler())
     app.state.notification_worker_task = asyncio.create_task(notification_worker())
     app.state.google_alerts_gmail_worker_task = asyncio.create_task(
@@ -15826,14 +15841,20 @@ def jobs(
     personalization_pending = False
     personalization_fingerprint = ""
     personalization_ready = True
+    show_previous_matcher_evaluations = False
     if personalized_feed:
         evaluation_preferences = _with_user_role_title_context(int(user["id"]), preferences)
         personalization_fingerprint = user_preferences.preferences_fingerprint(
             evaluation_preferences, MATCHER_RULES_VERSION
         )
-        personalization_ready = (
-            _user_job_evaluation_initialization_fingerprint(int(user["id"]))
-            == personalization_fingerprint
+        initialization_fingerprint = _user_job_evaluation_initialization_fingerprint(int(user["id"]))
+        personalization_ready = initialization_fingerprint == personalization_fingerprint
+        show_previous_matcher_evaluations = (
+            not personalization_ready
+            and MATCHER_RULES_VERSION > 1
+            and initialization_fingerprint == user_preferences.preferences_fingerprint(
+                evaluation_preferences, MATCHER_RULES_VERSION - 1
+            )
         )
         personalization_pending = not personalization_ready
 
@@ -15850,7 +15871,6 @@ def jobs(
     }
     if personalized_feed:
         params["preference_fingerprint"] = personalization_fingerprint
-        params["personalization_ready"] = int(personalization_ready)
     conditions = [
         "j.discovered_at >= :cutoff",
         "(j.source_owner_user_id IS NULL OR j.source_owner_user_id=:user_id)",
@@ -15868,9 +15888,12 @@ def jobs(
     elif status == "unmatched":
         conditions.append(f"{match_sql}=0")
     if personalized_feed:
-        conditions.append(
-            ":personalization_ready=1 AND e.preference_fingerprint=:preference_fingerprint"
-        )
+        if personalization_ready or not show_previous_matcher_evaluations:
+            conditions.append("e.preference_fingerprint=:preference_fingerprint")
+        else:
+            # Keep scores for unchanged preferences visible during a matcher
+            # rules-only refresh; changed profiles must never reuse old matches.
+            conditions.append("e.job_id IS NOT NULL")
         if status == "all":
             conditions.append("e.relevant=1")
     if query:

@@ -1173,6 +1173,7 @@ a:hover {
 .feed-view-btn:hover { color: var(--text-primary); background: var(--bg-hover); }
 .feed-view-btn.active { color: var(--text-primary); background: var(--accent-subtle); border-color: var(--accent-border); }
 .feed-personalization-wait { min-height: 220px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 40px 24px; text-align: center; color: var(--text-muted); }
+.feed-personalization-inline { display: inline-block; margin-left: 10px; color: var(--text-muted); font-size: 12px; }
 .feed-personalization-wait h3 { margin: 0; color: var(--text-primary); font-size: 15px; }
 .feed-personalization-wait p { max-width: 440px; margin: 0; font-size: 13px; }
 .feed-personalization-spinner { width: 22px; height: 22px; border: 2px solid var(--divider-default); border-top-color: var(--accent-primary); border-radius: 50%; animation: feed-personalization-spin .8s linear infinite; }

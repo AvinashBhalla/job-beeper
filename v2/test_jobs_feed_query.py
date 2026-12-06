@@ -205,6 +205,24 @@ class JobsFeedQueryTests(TestCase):
             radar.DB_PATH, self.member["id"],
             {"target_roles": ["Python Developer"], "locations": ["India"], "work_modes": ["Hybrid"]},
         )
+        previous_fingerprint = user_preferences.preferences_fingerprint(
+            radar._with_user_role_title_context(self.member["id"], preferences),
+            radar.MATCHER_RULES_VERSION - 1,
+        )
+        with radar.connect_sqlite(radar.DB_PATH) as conn:
+            conn.execute(
+                """INSERT INTO user_job_evaluation_initializations
+                   (user_id,preference_fingerprint,initialized_at) VALUES (?,?,?)""",
+                (self.member["id"], previous_fingerprint, radar.iso(radar.now())),
+            )
+            conn.execute(
+                """INSERT INTO user_job_evaluations (
+                       user_id,job_id,preference_fingerprint,evaluated_at,match,score,
+                       reasons_json,alertable,alertability_reasons_json,relevant,relevance_reasons_json
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                (self.member["id"], 4, previous_fingerprint, radar.iso(radar.now()),
+                 1, 90, "[]", 0, "[]", 1, "[]"),
+            )
         tasks = radar.BackgroundTasks()
         started = Event()
         release = Event()
@@ -220,10 +238,9 @@ class JobsFeedQueryTests(TestCase):
                     user=self.member, all_time=True, per_page=1,
                     background_tasks=tasks,
                 )
-                # The personalized All view stays empty until the first
-                # relevance pass is ready; the client renders its dedicated
-                # preparing-personalized-jobs state and polls in the background.
-                self.assertEqual(result["jobs"], [])
+                # Existing evaluations remain visible while a new fingerprint
+                # is populated; a new member with no rows still sees the wait state.
+                self.assertEqual([job["id"] for job in result["jobs"]], [4])
                 self.assertTrue(result["personalization_pending"])
                 self.assertLess(time.perf_counter() - before, 3.0)
                 self.assertEqual(len(tasks.tasks), 1)

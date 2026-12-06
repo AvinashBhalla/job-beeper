@@ -2186,6 +2186,9 @@
       countText.innerHTML = 'Showing <b>' + firstItem +
         (lastItem > firstItem ? '–' + lastItem : '') +
         '</b> of <b>' + pagination.total + '</b> ' + feedNoun;
+      if (state.personalizationPending && jobs.length) {
+        countText.innerHTML += ' <span class="feed-personalization-inline" role="status">Refreshing match coverage; showing available results.</span>';
+      }
     }
     const navBadge = $('jobsNavCount');
     if (navBadge && !hiringPostsView) navBadge.textContent = pagination.total;
@@ -4372,12 +4375,13 @@
       if (!jobsData) { window.location.reload(); return; }
 
       state.personalizationPending = jobsData.personalization_pending === true;
-      if (state.personalizationPending && personalizationPollCount < 12) {
+      if (state.personalizationPending && personalizationPollCount < 60) {
+        const pollDelay = Math.min(5000 * (personalizationPollCount + 1), 30000);
         personalizationPollCount += 1;
         personalizationPollTimer = window.setTimeout(() => {
           personalizationPollTimer = null;
           void loadJobsFeed({ personalizationRetry: true });
-        }, 5000);
+        }, pollDelay);
       } else if (!state.personalizationPending) {
         personalizationPollCount = 0;
       }
