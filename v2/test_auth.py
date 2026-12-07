@@ -5,6 +5,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from argon2 import PasswordHasher
 from cryptography.fernet import Fernet
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stderr, redirect_stdout
@@ -79,6 +80,25 @@ class AuthPersistenceTests(unittest.TestCase):
         self.assertEqual(auth.verify_user(self.db_path, "PERSON@example.com", "correct horse battery staple")["email"], "person@example.com")
         self.assertIsNone(auth.verify_user(self.db_path, "person@example.com", "incorrect password value"))
         self.assertIsNone(auth.verify_user(self.db_path, "missing@example.com", "correct horse battery staple"))
+
+    def test_legacy_password_hash_is_upgraded_without_changing_the_password(self):
+        user = auth.create_user(self.db_path, "legacy@example.com", "correct horse battery staple")
+        legacy_hash = PasswordHasher().hash("correct horse battery staple")
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute("UPDATE users SET password_hash=? WHERE id=?", (legacy_hash, user["id"]))
+
+        self.assertTrue(auth.rehash_user_password(
+            self.db_path, user["id"], "correct horse battery staple"
+        ))
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            upgraded_hash = conn.execute(
+                "SELECT password_hash FROM users WHERE id=?", (user["id"],)
+            ).fetchone()[0]
+        self.assertFalse(auth._PASSWORD_HASHER.check_needs_rehash(upgraded_hash))
+        self.assertEqual(
+            auth.verify_user(self.db_path, "legacy@example.com", "correct horse battery staple")["id"],
+            user["id"],
+        )
 
     def test_password_validation_requires_twelve_characters(self):
         user = auth.create_user(self.db_path, "strong@example.com", "a sufficiently strong password")
@@ -312,6 +332,24 @@ class AuthApiTests(unittest.TestCase):
         response = self.login(email="  USER@EXAMPLE.COM  ")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["user"]["email"], "user@example.com")
+
+    def test_successful_login_rehashes_legacy_password_in_background(self):
+        password = "another correct horse battery staple"
+        legacy_hash = PasswordHasher().hash(password)
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute(
+                "UPDATE users SET password_hash=? WHERE id=?",
+                (legacy_hash, self.user["id"]),
+            )
+
+        response = self.login(password=password)
+
+        self.assertEqual(response.status_code, 200)
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            upgraded_hash = conn.execute(
+                "SELECT password_hash FROM users WHERE id=?", (self.user["id"],)
+            ).fetchone()[0]
+        self.assertFalse(auth._PASSWORD_HASHER.check_needs_rehash(upgraded_hash))
 
     def test_current_user_endpoint_returns_safe_session_identity(self):
         self.assertEqual(self.login().status_code, 200)

@@ -23,7 +23,9 @@ LOGIN_WINDOW_SECONDS = 15 * 60
 LOGIN_FAILURE_LIMIT = 5
 LOGIN_ACCOUNT_FAILURE_LIMIT = 20
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-_PASSWORD_HASHER = PasswordHasher()
+# Keep Argon2id within OWASP's recommended minimum profile so authentication
+# stays responsive on the small production VM while remaining memory-hard.
+_PASSWORD_HASHER = PasswordHasher(time_cost=2, memory_cost=19_456, parallelism=1)
 _DUMMY_PASSWORD_HASH = _PASSWORD_HASHER.hash(secrets.token_urlsafe(32))
 
 
@@ -438,6 +440,32 @@ def verify_user(db_path: Path, email: str, password: str) -> dict[str, Any] | No
     if not verified or row is None or row["status"] != "active":
         return None
     return _safe_user(row)
+
+
+def rehash_user_password(db_path: Path, user_id: int, password: str) -> bool:
+    """Upgrade a verified legacy hash after login, without delaying its response."""
+    with _connect(Path(db_path)) as conn:
+        row = conn.execute(
+            "SELECT password_hash FROM users WHERE id=? AND status='active'",
+            (int(user_id),),
+        ).fetchone()
+    if row is None or not _PASSWORD_HASHER.check_needs_rehash(row["password_hash"]):
+        return False
+
+    old_hash = row["password_hash"]
+    new_hash = _PASSWORD_HASHER.hash(password)
+    try:
+        with _connect(Path(db_path)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cursor = conn.execute(
+                """UPDATE users SET password_hash=?,updated_at=?
+                   WHERE id=? AND status='active' AND password_hash=?""",
+                (new_hash, _utc_iso(), int(user_id), old_hash),
+            )
+        return cursor.rowcount == 1
+    except sqlite3.OperationalError:
+        # A rehash is an optimization, not a reason to undo a successful login.
+        return False
 
 
 def create_session(

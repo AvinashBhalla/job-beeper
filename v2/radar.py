@@ -10971,7 +10971,12 @@ def require_admin(
 
 
 @app.post("/api/auth/login")
-def auth_login(payload: AuthLoginRequest, request: Request, response: Response):
+def auth_login(
+    payload: AuthLoginRequest,
+    request: Request,
+    response: Response,
+    background_tasks: BackgroundTasks,
+):
     # Prevent login CSRF: browser form/fetch submissions carry Origin. Non-browser
     # clients may omit it, but a supplied origin must match this same-origin API.
     _validate_auth_origin(request)
@@ -11003,11 +11008,19 @@ def auth_login(payload: AuthLoginRequest, request: Request, response: Response):
                 result["onboarding"] = candidate_profile.onboarding_state(DB_PATH, int(user["id"]))
             except Exception:
                 log.warning("Could not include onboarding state in login response", exc_info=True)
+        background_tasks.add_task(
+            auth.rehash_user_password, DB_PATH, int(user["id"]), payload.password
+        )
         return result
 
 
 @app.post("/api/admin/auth/login")
-def admin_auth_login(payload: AuthLoginRequest, request: Request, response: Response):
+def admin_auth_login(
+    payload: AuthLoginRequest,
+    request: Request,
+    response: Response,
+    background_tasks: BackgroundTasks,
+):
     """Authenticate local admin credentials; Clerk remains the member sign-in."""
     _validate_auth_origin(request)
     client_ip = request.client.host if request.client else "unknown"
@@ -11026,6 +11039,9 @@ def admin_auth_login(payload: AuthLoginRequest, request: Request, response: Resp
     _issue_user_session(request, response, user)
     _capture_posthog_event(
         "user_logged_in", properties={"authentication_method": "admin_password"}
+    )
+    background_tasks.add_task(
+        auth.rehash_user_password, DB_PATH, int(user["id"]), payload.password
     )
     return {"user": user}
 
