@@ -152,7 +152,8 @@ class UserEvaluationInitializationSchedulingTests(unittest.TestCase):
                 radar.DB_PATH = original_db
 
         self.assertEqual(refreshed, 450)
-        self.assertEqual(len({id(conn) for conn, _job_id in writer_connections}), 18)
+        expected_batches = (450 + radar.DB_WRITE_BATCH_SIZE - 1) // radar.DB_WRITE_BATCH_SIZE
+        self.assertEqual(len({id(conn) for conn, _job_id in writer_connections}), expected_batches)
         self.assertEqual(writer_connections[0][1], 447)
 
 

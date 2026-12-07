@@ -101,7 +101,9 @@ log = logging.getLogger("job-radar")
 _JOB_SEARCH_FTS_READY_DB_PATH: str | None = None
 _JOB_EVALUATION_REASONS_FTS_READY_DB_PATH: str | None = None
 _JOB_EVALUATION_SEARCH_ROWID_BASE = 1_000_000_000_000
-DB_WRITE_BATCH_SIZE = 25
+# Short transactions let interactive authentication and feed requests share the
+# single SQLite writer with background collectors on the small production VM.
+DB_WRITE_BATCH_SIZE = 5
 
 
 class _RedactAccessQueryFilter(logging.Filter):
