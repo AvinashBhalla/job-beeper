@@ -152,7 +152,7 @@ class UserEvaluationInitializationSchedulingTests(unittest.TestCase):
                 radar.DB_PATH = original_db
 
         self.assertEqual(refreshed, 450)
-        self.assertEqual(len({id(conn) for conn, _job_id in writer_connections}), 9)
+        self.assertEqual(len({id(conn) for conn, _job_id in writer_connections}), 18)
         self.assertEqual(writer_connections[0][1], 447)
 
 

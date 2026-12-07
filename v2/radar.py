@@ -101,6 +101,7 @@ log = logging.getLogger("job-radar")
 _JOB_SEARCH_FTS_READY_DB_PATH: str | None = None
 _JOB_EVALUATION_REASONS_FTS_READY_DB_PATH: str | None = None
 _JOB_EVALUATION_SEARCH_ROWID_BASE = 1_000_000_000_000
+DB_WRITE_BATCH_SIZE = 25
 
 
 class _RedactAccessQueryFilter(logging.Filter):
@@ -2164,7 +2165,7 @@ def upsert_jobs(
                     (int(job_id),),
                 )
 
-        for incoming in jobs:
+        for incoming_index, incoming in enumerate(jobs, start=1):
             j = dict(incoming)
             incoming_description = str(j.get("description") or "")
             incoming_description_format = (
@@ -2557,6 +2558,11 @@ def upsert_jobs(
                     _persist_job_evaluation(conn, int(cur.lastrowid), config)
                 affected_job_ids.append(int(cur.lastrowid))
                 new_count += 1
+            # Collector payloads can contain hundreds of jobs. Commit each
+            # small idempotent slice so auth and interactive API writes can
+            # acquire SQLite's single writer slot between slices.
+            if incoming_index % DB_WRITE_BATCH_SIZE == 0:
+                conn.commit()
         conn.commit()
     # Shared ingestion evaluates only the touched jobs for every configured user.
     if affected_job_ids:
@@ -2966,12 +2972,13 @@ def refresh_user_job_evaluations(
     preferences = _with_user_role_title_context(user_id, preferences, database_path)
     if not user_preferences.preferences_complete(preferences):
         return 0
-    if job_ids and len(job_ids) > 500:
+    if job_ids and len(job_ids) > DB_WRITE_BATCH_SIZE:
         return sum(
             refresh_user_job_evaluations(
-                user_id, preferences, job_ids[start:start + 500], database_path
+                user_id, preferences,
+                job_ids[start:start + DB_WRITE_BATCH_SIZE], database_path,
             )
-            for start in range(0, len(job_ids), 500)
+            for start in range(0, len(job_ids), DB_WRITE_BATCH_SIZE)
         )
     with connect_sqlite(database_path) as conn:
         tables = {row[0] for row in conn.execute(
@@ -2997,11 +3004,12 @@ def refresh_user_job_evaluations(
             ).fetchall()
         pending_job_ids = [int(row["id"]) for row in rows]
         changed = 0
-        # Keep each SQLite write transaction short so authentication and other
-        # users' feed requests are not held behind one large evaluation batch.
-        for start in range(0, len(pending_job_ids), 50):
+        # Keep each SQLite write transaction short so auth and other users'
+        # feed requests are not held behind one large evaluation batch.
+        for start in range(0, len(pending_job_ids), DB_WRITE_BATCH_SIZE):
             changed += refresh_user_job_evaluations(
-                user_id, preferences, pending_job_ids[start:start + 50], database_path
+                user_id, preferences,
+                pending_job_ids[start:start + DB_WRITE_BATCH_SIZE], database_path,
             )
         with db_lock, connect_sqlite(database_path) as conn:
             marker_table_exists = conn.execute(
