@@ -422,7 +422,9 @@ def verify_user(db_path: Path, email: str, password: str) -> dict[str, Any] | No
     except ValueError:
         normalized_email = "invalid-email"
 
-    with DB_LOCK, _connect(Path(db_path)) as conn:
+    # This lookup is read-only. WAL allows it to run beside collector writes,
+    # and it should not queue behind unrelated work under the process mutex.
+    with _connect(Path(db_path)) as conn:
         row = conn.execute(
             "SELECT id, email, password_hash, role, status FROM users WHERE email_normalized=?",
             (normalized_email,),
@@ -450,7 +452,8 @@ def create_session(
     now = time.time()
     expires_at = now + ttl_seconds
     created_at = _utc_iso(now)
-    with DB_LOCK, _connect(Path(db_path)) as conn:
+    with _connect(Path(db_path)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
         user = conn.execute(
             "SELECT id FROM users WHERE id=? AND status='active'", (user_id,)
         ).fetchone()
@@ -484,7 +487,7 @@ def get_session_user(db_path: Path, session_token: str) -> dict[str, Any] | None
 def revoke_session(db_path: Path, session_token: str) -> bool:
     if not isinstance(session_token, str) or not session_token:
         return False
-    with DB_LOCK, _connect(Path(db_path)) as conn:
+    with _connect(Path(db_path)) as conn:
         cursor = conn.execute(
             "UPDATE sessions SET revoked_at=? WHERE token_hash=? AND revoked_at IS NULL",
             (_utc_iso(), _token_hash(session_token)),
@@ -497,7 +500,8 @@ def validate_csrf(db_path: Path, session_token: str, csrf_token: str) -> bool:
         return False
     if not isinstance(csrf_token, str) or not csrf_token:
         return False
-    with DB_LOCK, _connect(Path(db_path)) as conn:
+    # CSRF validation only reads session state; WAL permits concurrent reads.
+    with _connect(Path(db_path)) as conn:
         row = conn.execute(
             """SELECT s.csrf_token_hash
                FROM sessions s JOIN users u ON u.id=s.user_id
@@ -549,7 +553,8 @@ def check_login_rate_limit(db_path: Path, email: str, client_ip: str) -> bool:
 def record_login_attempt(db_path: Path, email: str, client_ip: str, success: bool) -> None:
     email_key_hash, ip_hash = _rate_limit_identity(email, client_ip)
     now = time.time()
-    with DB_LOCK, _connect(Path(db_path)) as conn:
+    with _connect(Path(db_path)) as conn:
+        conn.execute("BEGIN IMMEDIATE")
         if success:
             # A successful account login clears failed attempts across all source IPs.
             conn.execute("DELETE FROM login_attempts WHERE email_key_hash=?", (email_key_hash,))
@@ -610,7 +615,7 @@ def begin_login_attempt(db_path: Path, email: str, client_ip: str) -> bool:
     """
     email_key_hash, ip_hash = _rate_limit_identity(email, client_ip)
     now = time.time()
-    with DB_LOCK, _connect(Path(db_path)) as conn:
+    with _connect(Path(db_path)) as conn:
         conn.execute("BEGIN IMMEDIATE")
         pair_row = conn.execute(
             """SELECT window_started_at, failed_attempts FROM login_attempts

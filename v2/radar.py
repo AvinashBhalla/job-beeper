@@ -2034,6 +2034,14 @@ def init_db() -> None:
             "CREATE INDEX IF NOT EXISTS idx_jobs_source_owner_discovered "
             "ON jobs(source_owner_user_id, discovered_at DESC)"
         )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_jobs_feed_posted "
+            "ON jobs(COALESCE(source_posted_at, discovered_at) DESC, id DESC)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_jobs_owner_by_id "
+            "ON jobs(id, source_owner_user_id)"
+        )
         _ensure_column(conn, "jobs", "canonical_opportunity_id", "INTEGER")
         _ensure_column(conn, "jobs", "canonical_match_method", "TEXT")
         _ensure_column(conn, "notification_ledger", "decision_reason_json", "TEXT DEFAULT '[]'")
@@ -2989,9 +2997,11 @@ def refresh_user_job_evaluations(
             ).fetchall()
         pending_job_ids = [int(row["id"]) for row in rows]
         changed = 0
-        for start in range(0, len(pending_job_ids), 250):
+        # Keep each SQLite write transaction short so authentication and other
+        # users' feed requests are not held behind one large evaluation batch.
+        for start in range(0, len(pending_job_ids), 50):
             changed += refresh_user_job_evaluations(
-                user_id, preferences, pending_job_ids[start:start + 250], database_path
+                user_id, preferences, pending_job_ids[start:start + 50], database_path
             )
         with db_lock, connect_sqlite(database_path) as conn:
             marker_table_exists = conn.execute(
@@ -10777,7 +10787,9 @@ def _issue_user_session(request: Request, response: Response, user: dict[str, An
     if previous_session:
         auth.revoke_session(DB_PATH, previous_session)
     session_token, csrf_token, _ = auth.create_session(DB_PATH, user["id"])
-    with DB_LOCK, connect_sqlite(DB_PATH) as conn:
+    # One short write: SQLite serializes it, and waiting on the global writer
+    # mutex here would keep an already-authenticated user on the sign-in screen.
+    with connect_sqlite(DB_PATH) as conn:
         conn.execute("UPDATE users SET last_login_at=? WHERE id=?", (iso(now()), user["id"]))
     cookie_options = {
         "path": "/",
@@ -16122,6 +16134,42 @@ def jobs(
             )
             conditions.append("j.id IN (SELECT job_id FROM feed_role_matches)")
             where_sql = " WHERE " + " AND ".join(conditions)
+        fast_personalized_page = (
+            personalized_feed
+            and not hiring_posts_only
+            and not query
+            and not source_filter
+            and not selected_role_categories
+            and not experience_band
+            and not min_score
+            and not alertable_only
+            and not location_filters
+            and not work_modes
+            and sort_by == "created_at"
+        )
+        if fast_personalized_page:
+            # Walk jobs in feed order and probe each user's evaluation by its
+            # (user_id, job_id) key. This returns the first page without sorting
+            # every relevant job before LIMIT can take effect.
+            page_from = """
+            FROM jobs AS j INDEXED BY idx_jobs_feed_posted
+            CROSS JOIN user_job_evaluations AS e
+              ON e.job_id=j.id AND e.user_id=:user_id
+            LEFT JOIN job_evaluations ge ON ge.job_id=j.id
+            LEFT JOIN notification_ledger nl
+              ON nl.canonical_opportunity_id=j.canonical_opportunity_id
+             AND :is_admin=1
+            """
+        else:
+            page_from = """
+            FROM jobs j
+            LEFT JOIN user_job_evaluations e
+              ON e.job_id=j.id AND e.user_id=:user_id
+            LEFT JOIN job_evaluations ge ON ge.job_id=j.id
+            LEFT JOIN notification_ledger nl
+              ON nl.canonical_opportunity_id=j.canonical_opportunity_id
+             AND :is_admin=1
+            """
         page_query = (
             """
             SELECT
@@ -16146,30 +16194,21 @@ def jobs(
                 nl.decision_reason_json AS notification_decision_reasons_json,
                 nl.sent_at AS notification_sent_at,
                 nl.last_error AS notification_last_error,
-                nl.candidate_job_id AS notification_candidate_job_id,
-                COUNT(*) OVER() AS feed_total
-            FROM jobs j
-            LEFT JOIN user_job_evaluations e
-              ON e.job_id=j.id AND e.user_id=:user_id
-            LEFT JOIN job_evaluations ge ON ge.job_id=j.id
-            LEFT JOIN notification_ledger nl
-              ON nl.canonical_opportunity_id=j.canonical_opportunity_id
-             AND :is_admin=1
+                nl.candidate_job_id AS notification_candidate_job_id
             """
+            + page_from
             + where_sql
             + " " + order_sql
             + " LIMIT :page_size OFFSET :offset"
         )
         page_params = {**params, "page_size": page_size, "offset": offset}
         rows = conn.execute(page_query, page_params).fetchall()
-        total = int(rows[0]["feed_total"]) if rows else 0
+        total = int(conn.execute(
+            "SELECT COUNT(*)" + count_from + where_sql, params,
+        ).fetchone()[0])
         page_count = (total + page_size - 1) // page_size if total else 0
         # A stale/out-of-range page needs a count to clamp it to the last page.
         if paginated and not rows and page_number > 1:
-            total = int(conn.execute(
-                "SELECT COUNT(*)" + count_from + where_sql, params,
-            ).fetchone()[0])
-            page_count = (total + page_size - 1) // page_size if total else 0
             if page_count:
                 page_number = min(page_number, page_count)
                 page_params["offset"] = (page_number - 1) * page_size

@@ -328,6 +328,10 @@ def init_preferences_schema(db_path: Path) -> None:
             """CREATE INDEX IF NOT EXISTS idx_user_job_evaluations_relevant
                ON user_job_evaluations(user_id, relevant, preference_fingerprint, evaluated_at DESC)"""
         )
+        conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_user_job_evaluations_personalized_feed
+               ON user_job_evaluations(user_id, preference_fingerprint, relevant, job_id)"""
+        )
 
 
 def ensure_user_preferences(db_path: Path, user_id: int) -> None:

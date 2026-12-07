@@ -152,7 +152,7 @@ class UserEvaluationInitializationSchedulingTests(unittest.TestCase):
                 radar.DB_PATH = original_db
 
         self.assertEqual(refreshed, 450)
-        self.assertEqual(len({id(conn) for conn, _job_id in writer_connections}), 2)
+        self.assertEqual(len({id(conn) for conn, _job_id in writer_connections}), 9)
         self.assertEqual(writer_connections[0][1], 447)
 
 
@@ -3646,7 +3646,7 @@ class MatcherTests(unittest.TestCase):
             finally:
                 radar.DB_PATH = original_db
 
-    def test_member_without_preferences_can_browse_all_jobs(self):
+    def test_member_without_preferences_does_not_get_unfiltered_jobs(self):
         with TemporaryDirectory() as tmp:
             original_db = radar.DB_PATH
             try:
@@ -3670,9 +3670,8 @@ class MatcherTests(unittest.TestCase):
                 self.assertEqual(upsert_jobs(jobs, BASE_CONFIG), 2)
 
                 result = radar.jobs(minutes=10080, max_age_hours=None, status="all", limit=10, user=member)
-                self.assertEqual(result["pagination"]["total"], 2)
-                self.assertEqual(result["jobs"][0]["source_job_id"], "empty-pref-new")
-                self.assertEqual(result["jobs"][0]["match_score"], 0)
+                self.assertEqual(result["pagination"]["total"], 0)
+                self.assertEqual(result["jobs"], [])
             finally:
                 radar.DB_PATH = original_db
 

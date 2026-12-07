@@ -6270,10 +6270,21 @@
         return;
       }
       signedOut = true;
-      if (window.Clerk?.session) await window.Clerk.signOut();
-      // Reload clears in-memory job data and stops all dashboard polling timers.
-      if (window.location.pathname.startsWith('/admin')) window.location.replace('/admin/login');
-      else window.location.reload();
+      if (window.Clerk?.session) {
+        // The local session is already revoked. Let Clerk clear its own session,
+        // but never let a stalled third-party request prevent leaving the app.
+        const clerkSignOut = Promise.resolve()
+          .then(() => window.Clerk.signOut())
+          .catch(() => {});
+        await Promise.race([
+          clerkSignOut,
+          new Promise(resolve => window.setTimeout(resolve, 1200)),
+        ]);
+      }
+      const destination = window.location.pathname.startsWith('/admin')
+        ? '/admin/login'
+        : `/?signed_out=${Date.now()}`;
+      window.location.replace(destination);
     } catch (_error) {
       showToast('Authentication service unavailable. Please try again.', 'error');
     } finally {
