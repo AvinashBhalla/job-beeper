@@ -6272,7 +6272,7 @@
       signedOut = true;
       if (window.Clerk?.session) await window.Clerk.signOut();
       // Reload clears in-memory job data and stops all dashboard polling timers.
-      if (adminAuthOnly) window.location.replace('/admin/login');
+      if (window.location.pathname.startsWith('/admin')) window.location.replace('/admin/login');
       else window.location.reload();
     } catch (_error) {
       showToast('Authentication service unavailable. Please try again.', 'error');
