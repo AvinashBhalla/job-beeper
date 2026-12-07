@@ -19,6 +19,7 @@ PASSWORD_MIN_LENGTH = 12
 ADMIN_PASSWORD_MIN_LENGTH = 12
 PASSWORD_MAX_BYTES = 1024
 SESSION_TTL_SECONDS = 7 * 24 * 60 * 60
+AUTH_BUSY_TIMEOUT_MS = 2_500
 LOGIN_WINDOW_SECONDS = 15 * 60
 LOGIN_FAILURE_LIMIT = 5
 LOGIN_ACCOUNT_FAILURE_LIMIT = 20
@@ -29,11 +30,17 @@ _PASSWORD_HASHER = PasswordHasher(time_cost=2, memory_cost=19_456, parallelism=1
 _DUMMY_PASSWORD_HASH = _PASSWORD_HASHER.hash(secrets.token_urlsafe(32))
 
 
-def _connect(db_path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(db_path), timeout=SQLITE_BUSY_TIMEOUT_MS / 1000, factory=ClosingSQLiteConnection)
+def _connect(
+    db_path: Path,
+    *,
+    busy_timeout_ms: int = SQLITE_BUSY_TIMEOUT_MS,
+) -> sqlite3.Connection:
+    conn = sqlite3.connect(
+        str(db_path), timeout=busy_timeout_ms / 1000, factory=ClosingSQLiteConnection
+    )
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
+    conn.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
     return conn
 
 
@@ -472,6 +479,9 @@ def create_session(
     db_path: Path,
     user_id: int,
     ttl_seconds: int = SESSION_TTL_SECONDS,
+    *,
+    previous_session_token: str = "",
+    login_email: str | None = None,
 ) -> tuple[str, str, str]:
     if not isinstance(ttl_seconds, int) or ttl_seconds <= 0:
         raise ValueError("Session lifetime must be a positive number of seconds.")
@@ -480,13 +490,26 @@ def create_session(
     now = time.time()
     expires_at = now + ttl_seconds
     created_at = _utc_iso(now)
-    with _connect(Path(db_path)) as conn:
+    with _connect(Path(db_path), busy_timeout_ms=AUTH_BUSY_TIMEOUT_MS) as conn:
         conn.execute("BEGIN IMMEDIATE")
         user = conn.execute(
             "SELECT id FROM users WHERE id=? AND status='active'", (user_id,)
         ).fetchone()
         if user is None:
             raise ValueError("An active user is required to create a session.")
+        if previous_session_token:
+            conn.execute(
+                "UPDATE sessions SET revoked_at=? WHERE token_hash=? AND revoked_at IS NULL",
+                (created_at, _token_hash(previous_session_token)),
+            )
+        if login_email:
+            email_key_hash = _token_hash(_normalize_email(login_email))
+            conn.execute("DELETE FROM login_attempts WHERE email_key_hash=?", (email_key_hash,))
+            conn.execute(
+                "DELETE FROM login_account_attempts WHERE email_key_hash=?",
+                (email_key_hash,),
+            )
+        conn.execute("UPDATE users SET last_login_at=? WHERE id=?", (created_at, user_id))
         conn.execute(
             """INSERT INTO sessions
                (user_id, token_hash, csrf_token_hash, created_at, expires_at, last_seen_at)
@@ -515,7 +538,7 @@ def get_session_user(db_path: Path, session_token: str) -> dict[str, Any] | None
 def revoke_session(db_path: Path, session_token: str) -> bool:
     if not isinstance(session_token, str) or not session_token:
         return False
-    with _connect(Path(db_path)) as conn:
+    with _connect(Path(db_path), busy_timeout_ms=AUTH_BUSY_TIMEOUT_MS) as conn:
         cursor = conn.execute(
             "UPDATE sessions SET revoked_at=? WHERE token_hash=? AND revoked_at IS NULL",
             (_utc_iso(), _token_hash(session_token)),
@@ -581,7 +604,7 @@ def check_login_rate_limit(db_path: Path, email: str, client_ip: str) -> bool:
 def record_login_attempt(db_path: Path, email: str, client_ip: str, success: bool) -> None:
     email_key_hash, ip_hash = _rate_limit_identity(email, client_ip)
     now = time.time()
-    with _connect(Path(db_path)) as conn:
+    with _connect(Path(db_path), busy_timeout_ms=AUTH_BUSY_TIMEOUT_MS) as conn:
         conn.execute("BEGIN IMMEDIATE")
         if success:
             # A successful account login clears failed attempts across all source IPs.
@@ -643,7 +666,7 @@ def begin_login_attempt(db_path: Path, email: str, client_ip: str) -> bool:
     """
     email_key_hash, ip_hash = _rate_limit_identity(email, client_ip)
     now = time.time()
-    with _connect(Path(db_path)) as conn:
+    with _connect(Path(db_path), busy_timeout_ms=AUTH_BUSY_TIMEOUT_MS) as conn:
         conn.execute("BEGIN IMMEDIATE")
         pair_row = conn.execute(
             """SELECT window_started_at, failed_attempts FROM login_attempts

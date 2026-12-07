@@ -10792,13 +10792,12 @@ def _expected_login_origin(request: Request):
 
 def _issue_user_session(request: Request, response: Response, user: dict[str, Any]) -> None:
     previous_session = request.cookies.get(SESSION_COOKIE_NAME, "")
-    if previous_session:
-        auth.revoke_session(DB_PATH, previous_session)
-    session_token, csrf_token, _ = auth.create_session(DB_PATH, user["id"])
-    # One short write: SQLite serializes it, and waiting on the global writer
-    # mutex here would keep an already-authenticated user on the sign-in screen.
-    with connect_sqlite(DB_PATH) as conn:
-        conn.execute("UPDATE users SET last_login_at=? WHERE id=?", (iso(now()), user["id"]))
+    session_token, csrf_token, _ = auth.create_session(
+        DB_PATH,
+        int(user["id"]),
+        previous_session_token=previous_session,
+        login_email=str(user["email"]),
+    )
     cookie_options = {
         "path": "/",
         "secure": _auth_cookie_secure(request),
@@ -10993,7 +10992,6 @@ def auth_login(
     if user is None or user["role"] == "admin":
         raise HTTPException(status_code=401, detail="Invalid email or password.")
     with _posthog_user_context(user):
-        auth.record_login_attempt(DB_PATH, email, client_ip, success=True)
         _capture_posthog_event(
             "user_logged_in", properties={"authentication_method": "password"}
         )
@@ -11035,7 +11033,6 @@ def admin_auth_login(
     if user is None or user["role"] != "admin":
         raise HTTPException(status_code=401, detail="Invalid email or password.")
 
-    auth.record_login_attempt(DB_PATH, email, client_ip, success=True)
     _issue_user_session(request, response, user)
     _capture_posthog_event(
         "user_logged_in", properties={"authentication_method": "admin_password"}
