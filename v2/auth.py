@@ -462,7 +462,7 @@ def rehash_user_password(db_path: Path, user_id: int, password: str) -> bool:
     old_hash = row["password_hash"]
     new_hash = _PASSWORD_HASHER.hash(password)
     try:
-        with _connect(Path(db_path)) as conn:
+        with DB_LOCK, _connect(Path(db_path)) as conn:
             conn.execute("BEGIN IMMEDIATE")
             cursor = conn.execute(
                 """UPDATE users SET password_hash=?,updated_at=?
@@ -490,7 +490,7 @@ def create_session(
     now = time.time()
     expires_at = now + ttl_seconds
     created_at = _utc_iso(now)
-    with _connect(Path(db_path), busy_timeout_ms=AUTH_BUSY_TIMEOUT_MS) as conn:
+    with DB_LOCK, _connect(Path(db_path), busy_timeout_ms=AUTH_BUSY_TIMEOUT_MS) as conn:
         conn.execute("BEGIN IMMEDIATE")
         user = conn.execute(
             "SELECT id FROM users WHERE id=? AND status='active'", (user_id,)
@@ -538,7 +538,7 @@ def get_session_user(db_path: Path, session_token: str) -> dict[str, Any] | None
 def revoke_session(db_path: Path, session_token: str) -> bool:
     if not isinstance(session_token, str) or not session_token:
         return False
-    with _connect(Path(db_path), busy_timeout_ms=AUTH_BUSY_TIMEOUT_MS) as conn:
+    with DB_LOCK, _connect(Path(db_path), busy_timeout_ms=AUTH_BUSY_TIMEOUT_MS) as conn:
         cursor = conn.execute(
             "UPDATE sessions SET revoked_at=? WHERE token_hash=? AND revoked_at IS NULL",
             (_utc_iso(), _token_hash(session_token)),
@@ -604,7 +604,7 @@ def check_login_rate_limit(db_path: Path, email: str, client_ip: str) -> bool:
 def record_login_attempt(db_path: Path, email: str, client_ip: str, success: bool) -> None:
     email_key_hash, ip_hash = _rate_limit_identity(email, client_ip)
     now = time.time()
-    with _connect(Path(db_path), busy_timeout_ms=AUTH_BUSY_TIMEOUT_MS) as conn:
+    with DB_LOCK, _connect(Path(db_path), busy_timeout_ms=AUTH_BUSY_TIMEOUT_MS) as conn:
         conn.execute("BEGIN IMMEDIATE")
         if success:
             # A successful account login clears failed attempts across all source IPs.
@@ -666,7 +666,7 @@ def begin_login_attempt(db_path: Path, email: str, client_ip: str) -> bool:
     """
     email_key_hash, ip_hash = _rate_limit_identity(email, client_ip)
     now = time.time()
-    with _connect(Path(db_path), busy_timeout_ms=AUTH_BUSY_TIMEOUT_MS) as conn:
+    with DB_LOCK, _connect(Path(db_path), busy_timeout_ms=AUTH_BUSY_TIMEOUT_MS) as conn:
         conn.execute("BEGIN IMMEDIATE")
         pair_row = conn.execute(
             """SELECT window_started_at, failed_attempts FROM login_attempts

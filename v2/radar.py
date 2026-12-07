@@ -2135,10 +2135,19 @@ def upsert_jobs(
     config: dict[str, Any] | None = None,
     source_run_started_at: dt.datetime | None = None,
 ) -> int:
+    config = config or get_config()
+    source_run_started_at = source_run_started_at or now()
+    if len(jobs) > DB_WRITE_BATCH_SIZE:
+        return sum(
+            upsert_jobs(
+                jobs[start:start + DB_WRITE_BATCH_SIZE], config, source_run_started_at
+            )
+            for start in range(0, len(jobs), DB_WRITE_BATCH_SIZE)
+        )
+
     new_count = 0
     affected_job_ids: list[int] = []
-    config = config or get_config()
-    baseline_cutoff_text = iso(source_run_started_at or now())
+    baseline_cutoff_text = iso(source_run_started_at)
     baseline_pending_by_source: dict[str, bool] = {}
 
     with db_lock, connect_sqlite(DB_PATH) as conn:
