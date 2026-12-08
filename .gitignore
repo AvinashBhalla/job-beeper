@@ -16,3 +16,6 @@ v2/config_token
 
 # Local isolated development environment
 .venv/
+
+# Local Better Auth trial dependencies
+auth-better/node_modules/

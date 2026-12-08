@@ -2,6 +2,7 @@
 .github
 .agent
 .pytest_cache
+.venv
 __pycache__
 *.py[cod]
 *.db
@@ -14,3 +15,8 @@ v2/config.dev.json
 v2/config.feature-test.json
 **/__pycache__
 **/*.py[cod]
+**/node_modules
+*.tar
+*.tar.gz
+*.csv
+dashboard/onboarding-preview.local.*

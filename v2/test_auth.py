@@ -572,6 +572,12 @@ class AuthApiTests(unittest.TestCase):
                 # Clerk's publishable key and frontend API are public client configuration.
                 self.assertNotIn(radar.require_authenticated, dependency_calls, route.path)
                 self.assertNotIn(radar.require_admin, dependency_calls, route.path)
+            elif route.path == "/api/auth/better/{path:path}":
+                # Better Auth is a same-origin proxy with a strict endpoint allowlist;
+                # its session and CSRF checks run inside the handler before forwarding.
+                self.assertIs(route.endpoint, radar.better_auth_plugin_proxy)
+                self.assertNotIn(radar.require_authenticated, dependency_calls, route.path)
+                self.assertNotIn(radar.require_admin, dependency_calls, route.path)
             elif route.path in {"/api/auth/me", "/api/auth/logout"}:
                 self.assertIn(radar.require_authenticated, dependency_calls, route.path)
             elif route.path in {

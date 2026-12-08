@@ -10839,6 +10839,201 @@ def _validate_auth_origin(request: Request) -> None:
         raise HTTPException(status_code=403, detail="Cross-origin authentication is not allowed.")
 
 
+def _better_auth_enabled() -> bool:
+    return os.getenv("JOB_BEEPER_AUTH_BACKEND", "").strip().casefold() == "better-auth"
+
+
+def _better_auth_upstream(
+    request: Request,
+    path: str,
+    *,
+    method: str = "POST",
+    payload: dict[str, Any] | None = None,
+    raw_body: bytes | None = None,
+    query_string: str = "",
+):
+    if not _better_auth_enabled():
+        raise HTTPException(status_code=404, detail="Better Auth is disabled.")
+    port = int(os.getenv("JOB_BEEPER_BETTER_AUTH_PORT", "8002"))
+    url = f"http://127.0.0.1:{port}/api/auth/better/{path.lstrip('/')}"
+    headers = {
+        "host": request.headers.get("host", "127.0.0.1:8001"),
+        "x-forwarded-host": request.headers.get("host", "127.0.0.1:8001"),
+        "x-forwarded-proto": request.url.scheme,
+        "x-forwarded-for": request.client.host if request.client else "127.0.0.1",
+    }
+    for name in ("origin", "cookie", "content-type", "user-agent"):
+        value = request.headers.get(name)
+        if value:
+            headers[name] = value
+    try:
+        return requests.request(
+            method.upper(),
+            url,
+            params=query_string,
+            headers=headers,
+            json=payload if raw_body is None and payload is not None else None,
+            data=raw_body,
+            timeout=(1.0, 8.0),
+            allow_redirects=False,
+        )
+    except requests.RequestException:
+        log.warning("Better Auth bridge unavailable path=%s", path)
+        raise HTTPException(status_code=503, detail="Authentication service temporarily unavailable.") from None
+
+
+def _better_auth_response(
+    upstream,
+    request: Request,
+    *,
+    body: dict[str, Any] | None = None,
+    add_csrf: bool = False,
+    status_code: int | None = None,
+) -> Response:
+    content = json.dumps(body, separators=(",", ":")).encode("utf-8") if body is not None else upstream.content
+    response = Response(
+        content=content,
+        status_code=upstream.status_code if status_code is None else status_code,
+        media_type="application/json",
+        headers={"Cache-Control": "no-store"},
+    )
+    for header in ("retry-after", "www-authenticate"):
+        value = upstream.headers.get(header)
+        if value:
+            response.headers[header] = value
+    raw_headers = getattr(upstream.raw, "headers", None)
+    cookies = raw_headers.getlist("Set-Cookie") if raw_headers is not None else []
+    for cookie in cookies:
+        response.raw_headers.append((b"set-cookie", cookie.encode("latin-1")))
+    if add_csrf:
+        csrf_token = secrets.token_urlsafe(32)
+        response.set_cookie(
+            key=CSRF_COOKIE_NAME,
+            value=csrf_token,
+            httponly=False,
+            path="/",
+            secure=_auth_cookie_secure(request),
+            samesite="lax",
+        )
+    return response
+
+
+def _better_auth_payload(upstream) -> dict[str, Any]:
+    try:
+        payload = upstream.json()
+    except ValueError:
+        payload = {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _better_auth_login_response(request: Request, upstream, *, expected_role: str, email: str):
+    payload = _better_auth_payload(upstream)
+    if upstream.status_code >= 400:
+        if upstream.status_code == 429:
+            detail = "Too many sign-in attempts. Try again later."
+        else:
+            detail = "Invalid email or password."
+        return _better_auth_response(
+            upstream, request, body={"detail": detail}
+        )
+    if payload.get("twoFactorRedirect"):
+        client_ip = request.client.host if request.client else "unknown"
+        auth.record_login_attempt(DB_PATH, email, client_ip, success=True)
+        return _better_auth_response(
+            upstream,
+            request,
+            body={
+                "two_factor_required": True,
+                "methods": payload.get("twoFactorMethods", ["totp"]),
+            },
+        )
+    identity = payload.get("user") or {}
+    email = identity.get("email")
+    identity_id = identity.get("id")
+    if not isinstance(email, str) or not isinstance(identity_id, str):
+        return _better_auth_response(
+            upstream,
+            request,
+            status_code=502,
+            body={"detail": "Authentication response was invalid."},
+        )
+    try:
+        user, _created = auth.resolve_better_auth_user(
+            DB_PATH,
+            email=email,
+            better_auth_user_id=identity_id,
+            display_name=str(identity.get("name") or ""),
+        )
+    except ValueError:
+        return _better_auth_response(upstream, request, body={"detail": "Invalid email or password."})
+    if user["role"] != expected_role:
+        # Don't forward the newly issued cookie to the wrong sign-in surface.
+        return JSONResponse(status_code=401, content={"detail": "Invalid email or password."})
+    client_ip = request.client.host if request.client else "unknown"
+    auth.record_login_attempt(DB_PATH, email, client_ip, success=True)
+    with DB_LOCK, connect_sqlite(DB_PATH) as conn:
+        conn.execute("UPDATE users SET last_login_at=? WHERE id=?", (auth._utc_iso(), int(user["id"])))
+    if user["role"] == "user":
+        try:
+            return _better_auth_response(
+                upstream,
+                request,
+                body={"user": user, "onboarding": candidate_profile.onboarding_state(DB_PATH, int(user["id"]))},
+                add_csrf=True,
+            )
+        except Exception:
+            log.warning("Could not include onboarding state in Better Auth login response", exc_info=True)
+    return _better_auth_response(upstream, request, body={"user": user}, add_csrf=True)
+
+
+@app.api_route(
+    "/api/auth/better/{path:path}",
+    methods=["GET", "POST"],
+    include_in_schema=False,
+)
+async def better_auth_plugin_proxy(path: str, request: Request):
+    """Expose only Better Auth session and 2FA endpoints through the same origin."""
+    method = request.method.upper()
+    normalized_path = path.strip("/")
+    allowed = {
+        ("GET", "get-session"),
+        ("POST", "two-factor/enable"),
+        ("POST", "two-factor/disable"),
+        ("POST", "two-factor/verify-totp"),
+        ("POST", "two-factor/verify-backup-code"),
+    }
+    if not _better_auth_enabled() or (method, normalized_path) not in allowed:
+        raise HTTPException(status_code=404, detail="Authentication endpoint not found.")
+
+    if method == "POST":
+        _validate_auth_origin(request)
+        has_session_cookie = bool(
+            request.cookies.get("better-auth.session_token")
+            or request.cookies.get("__Secure-better-auth.session_token")
+        )
+        if has_session_cookie:
+            get_current_user(request)
+            cookie_token = request.cookies.get(CSRF_COOKIE_NAME, "")
+            header_token = request.headers.get(CSRF_HEADER_NAME, "")
+            if not cookie_token or not header_token or not secrets.compare_digest(cookie_token, header_token):
+                raise HTTPException(status_code=403, detail="CSRF validation failed.")
+
+    raw_body = await request.body() if method == "POST" else None
+    upstream = await asyncio.to_thread(
+        _better_auth_upstream,
+        request,
+        normalized_path,
+        method=method,
+        raw_body=raw_body,
+        query_string=request.url.query,
+    )
+    add_csrf = method == "POST" and normalized_path in {
+        "two-factor/verify-totp",
+        "two-factor/verify-backup-code",
+    } and upstream.status_code < 400
+    return _better_auth_response(upstream, request, add_csrf=add_csrf)
+
+
 def get_current_user(request: Request) -> dict[str, Any]:
     authorization = request.headers.get("authorization", "")
     if authorization:
@@ -10874,6 +11069,33 @@ def get_current_user(request: Request) -> dict[str, Any]:
             log.info("Clerk session rejected (%s)", type(exc).__name__)
             raise HTTPException(status_code=401, detail="Authentication required.") from None
         request.state.auth_method = "clerk"
+        request.state.current_user = user
+        return user
+
+    better_auth_cookie = request.cookies.get("better-auth.session_token") or request.cookies.get(
+        "__Secure-better-auth.session_token"
+    )
+    if _better_auth_enabled() and better_auth_cookie:
+        session = _better_auth_upstream(request, "get-session", method="GET")
+        if session.status_code >= 500:
+            raise HTTPException(status_code=503, detail="Authentication service temporarily unavailable.")
+        payload = _better_auth_payload(session)
+        identity = payload.get("user") if session.status_code == 200 else None
+        if not isinstance(identity, dict) or not isinstance(identity.get("email"), str) or not isinstance(identity.get("id"), str):
+            raise HTTPException(status_code=401, detail="Authentication required.")
+        try:
+            user, created = auth.resolve_better_auth_user(
+                DB_PATH,
+                email=identity["email"],
+                better_auth_user_id=identity["id"],
+                display_name=str(identity.get("name") or ""),
+            )
+        except ValueError:
+            raise HTTPException(status_code=401, detail="Authentication required.") from None
+        if created:
+            with _posthog_user_context(user):
+                _capture_posthog_event("user_signed_up")
+        request.state.auth_method = "better_auth"
         request.state.current_user = user
         return user
 
@@ -10921,17 +11143,24 @@ def require_authenticated(
     request: Request,
     user: dict[str, Any] = Depends(get_current_user),
 ):
-    if request.method not in {"GET", "HEAD", "OPTIONS"} and getattr(request.state, "auth_method", "") != "clerk":
+    auth_method = getattr(request.state, "auth_method", "")
+    if request.method not in {"GET", "HEAD", "OPTIONS"} and auth_method != "clerk":
         session_token = request.cookies.get(SESSION_COOKIE_NAME, "")
         cookie_token = request.cookies.get(CSRF_COOKIE_NAME, "")
         header_token = request.headers.get(CSRF_HEADER_NAME, "")
-        if (
-            not cookie_token
-            or not header_token
-            or not secrets.compare_digest(cookie_token, header_token)
-            or not auth.validate_csrf(DB_PATH, session_token, header_token)
-        ):
+        csrf_ok = bool(
+            cookie_token
+            and header_token
+            and secrets.compare_digest(cookie_token, header_token)
+            and (
+                auth_method == "better_auth"
+                or auth.validate_csrf(DB_PATH, session_token, header_token)
+            )
+        )
+        if not csrf_ok:
             raise HTTPException(status_code=403, detail="CSRF validation failed.")
+        if auth_method == "better_auth":
+            _validate_auth_origin(request)
     onboarding_read_paths = {
         ("GET", "/api/profile-taxonomy/options"),
         ("POST", "/api/profile-taxonomy/requests"),
@@ -10999,6 +11228,21 @@ def auth_login(
     except ValueError:
         pass
 
+    if _better_auth_enabled():
+        upstream = _better_auth_upstream(
+            request,
+            "sign-in/email",
+            payload={"email": email, "password": payload.password},
+        )
+        if upstream.status_code >= 400:
+            auth.record_login_attempt(DB_PATH, email, client_ip, success=False)
+            return _better_auth_response(
+                upstream,
+                request,
+                body={"detail": "Too many login attempts. Try again later." if upstream.status_code == 429 else "Invalid email or password."},
+            )
+        return _better_auth_login_response(request, upstream, expected_role="user", email=email)
+
     user = auth.verify_user(DB_PATH, email, payload.password)
     if user is None or user["role"] == "admin":
         raise HTTPException(status_code=401, detail="Invalid email or password.")
@@ -11040,6 +11284,21 @@ def admin_auth_login(
     except ValueError:
         pass
 
+    if _better_auth_enabled():
+        upstream = _better_auth_upstream(
+            request,
+            "sign-in/email",
+            payload={"email": email, "password": payload.password},
+        )
+        if upstream.status_code >= 400:
+            auth.record_login_attempt(DB_PATH, email, client_ip, success=False)
+            return _better_auth_response(
+                upstream,
+                request,
+                body={"detail": "Too many sign-in attempts. Try again later." if upstream.status_code == 429 else "Invalid email or password."},
+            )
+        return _better_auth_login_response(request, upstream, expected_role="admin", email=email)
+
     user = auth.verify_user(DB_PATH, email, payload.password)
     if user is None or user["role"] != "admin":
         raise HTTPException(status_code=401, detail="Invalid email or password.")
@@ -11064,6 +11323,45 @@ def auth_signup(payload: AuthSignupRequest, request: Request, response: Response
     name = payload.name.strip()
     if not name:
         raise HTTPException(status_code=422, detail="Enter your name.")
+    if _better_auth_enabled():
+        upstream = _better_auth_upstream(
+            request,
+            "sign-up/email",
+            payload={"name": name, "email": payload.email.strip().lower(), "password": payload.password},
+        )
+        if upstream.status_code >= 400:
+            result = _better_auth_payload(upstream)
+            duplicate = "already" in str(result.get("message", "")).casefold()
+            detail = (
+                "An account with this email already exists. Sign in or reset your password."
+                if duplicate else str(result.get("message") or "Enter a valid email and password.")
+            )
+            return _better_auth_response(
+                upstream, request,
+                body={"detail": detail},
+                status_code=409 if duplicate else upstream.status_code,
+            )
+        identity = _better_auth_payload(upstream).get("user") or {}
+        if not isinstance(identity.get("id"), str) or not isinstance(identity.get("email"), str):
+            return JSONResponse(status_code=502, content={"detail": "Authentication response was invalid."})
+        try:
+            user, _created = auth.resolve_better_auth_user(
+                DB_PATH,
+                email=identity["email"],
+                better_auth_user_id=identity["id"],
+                display_name=name,
+            )
+        except ValueError:
+            return JSONResponse(status_code=409, content={"detail": "An account with this email already exists."})
+        with _posthog_user_context(user):
+            _capture_posthog_event("user_signed_up")
+        return _better_auth_response(
+            upstream,
+            request,
+            body={"user": user, "onboarding_required": True},
+            add_csrf=True,
+            status_code=201,
+        )
     try:
         user = auth.create_user(DB_PATH, payload.email, payload.password, role="user")
     except ValueError as exc:
@@ -11084,13 +11382,35 @@ def auth_signup(payload: AuthSignupRequest, request: Request, response: Response
 @app.post("/api/auth/password-reset/request", status_code=202)
 def auth_password_reset_request(payload: PasswordResetRequest, request: Request):
     _validate_auth_origin(request)
-    if not auth.password_reset_email_configured():
+    better_auth_email_configured = bool(
+        os.getenv("JOB_BEEPER_SMTP_HOST", "").strip()
+        and os.getenv("JOB_BEEPER_SMTP_FROM", "").strip()
+    )
+    if _better_auth_enabled():
+        email_configured = better_auth_email_configured
+    else:
+        email_configured = auth.password_reset_email_configured()
+    if not email_configured:
         raise HTTPException(
             status_code=503,
             detail="Password reset email is not configured. Contact the administrator.",
         )
     client_ip = request.client.host if request.client else "unknown"
     if not auth.allow_password_reset_request(DB_PATH, payload.email, client_ip):
+        return {"message": "If the account exists, a reset link will be sent shortly."}
+    if _better_auth_enabled():
+        expected = _expected_login_origin(request)
+        upstream = _better_auth_upstream(
+            request,
+            "request-password-reset",
+            payload={
+                "email": payload.email.strip().lower(),
+                "redirectTo": f"{expected.scheme}://{expected.netloc}/dashboard/",
+            },
+        )
+        if upstream.status_code >= 400:
+            log.warning("Better Auth reset request failed status=%s", upstream.status_code)
+            raise HTTPException(status_code=503, detail="The reset email could not be sent. Please try again later.")
         return {"message": "If the account exists, a reset link will be sent shortly."}
     issued = auth.create_password_reset_token(DB_PATH, payload.email)
     if issued is not None:
@@ -11113,6 +11433,23 @@ def auth_password_reset_request(payload: PasswordResetRequest, request: Request)
 @app.post("/api/auth/password-reset/confirm")
 def auth_password_reset_confirm(payload: PasswordResetConfirm, request: Request):
     _validate_auth_origin(request)
+    if _better_auth_enabled():
+        try:
+            auth._validate_password(payload.password)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        upstream = _better_auth_upstream(
+            request,
+            "reset-password",
+            payload={"token": payload.token, "newPassword": payload.password},
+        )
+        if upstream.status_code >= 400:
+            return _better_auth_response(
+                upstream,
+                request,
+                body={"detail": "This reset link is invalid or expired. Request a new one."},
+            )
+        return {"message": "Password updated. Sign in with your new password."}
     try:
         completed = auth.complete_password_reset(DB_PATH, payload.token, payload.password)
     except ValueError as exc:
@@ -11553,6 +11890,16 @@ def auth_logout(
 ):
     if getattr(request.state, "auth_method", "") == "clerk":
         return {"status": "logged_out"}
+    if getattr(request.state, "auth_method", "") == "better_auth":
+        upstream = _better_auth_upstream(request, "sign-out", payload={})
+        result = _better_auth_response(upstream, request, body={"status": "logged_out"})
+        result.delete_cookie(
+            key=CSRF_COOKIE_NAME,
+            path="/",
+            secure=_auth_cookie_secure(request),
+            samesite="lax",
+        )
+        return result
     session_token = request.cookies.get(SESSION_COOKIE_NAME, "")
     cookie_token = request.cookies.get(CSRF_COOKIE_NAME, "")
     header_token = request.headers.get(CSRF_HEADER_NAME, "")

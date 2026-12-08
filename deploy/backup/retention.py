@@ -15,6 +15,7 @@ from pathlib import Path
 
 _PATTERNS = {
     "database": re.compile(r"^production-jobs-(\d{8})\.sqlite3$"),
+    "auth": re.compile(r"^production-auth-(\d{8})\.sqlite3$"),
     "config": re.compile(r"^production-config-(\d{8})\.json$"),
     "config_token": re.compile(r"^production-config-token-(\d{8})$"),
 }

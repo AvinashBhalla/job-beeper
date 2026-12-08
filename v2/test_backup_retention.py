@@ -21,6 +21,7 @@ class BackupRetentionTests(unittest.TestCase):
             for offset in range(10):
                 stamp = (start + timedelta(days=offset)).strftime("%Y%m%d")
                 (root / f"production-jobs-{stamp}.sqlite3").write_bytes(f"db-{offset}".encode())
+                (root / f"production-auth-{stamp}.sqlite3").write_bytes(f"auth-{offset}".encode())
                 (root / f"production-config-{stamp}.json").write_text("{}")
                 (root / f"production-config-token-{stamp}").write_text("token")
             (root / "production-jobs.sqlite3").write_bytes(b"current alias")
@@ -32,9 +33,11 @@ class BackupRetentionTests(unittest.TestCase):
 
             removed = rotate_snapshots(root, keep=7)
 
-            self.assertEqual(removed, {"database": 3, "config": 3, "config_token": 3})
+            self.assertEqual(removed, {"database": 3, "auth": 3, "config": 3, "config_token": 3})
             self.assertFalse((root / "production-jobs-20261101.sqlite3").exists())
+            self.assertFalse((root / "production-auth-20261101.sqlite3").exists())
             self.assertTrue((root / "production-jobs-20261110.sqlite3").exists())
+            self.assertTrue((root / "production-auth-20261110.sqlite3").exists())
             self.assertTrue((root / "production-jobs.sqlite3").exists())
             self.assertTrue((root / "production-before-release.sqlite3").exists())
             self.assertTrue((root / "pre-reboot-20261118.sqlite3").exists())
@@ -44,6 +47,8 @@ class BackupRetentionTests(unittest.TestCase):
             manifest = (root / "SHA256SUMS").read_text()
             expected = hashlib.sha256(b"db-9").hexdigest()
             self.assertIn(f"{expected}  production-jobs-20261110.sqlite3", manifest)
+            auth_hash = hashlib.sha256(b"auth-9").hexdigest()
+            self.assertIn(f"{auth_hash}  production-auth-20261110.sqlite3", manifest)
             legacy_hash = hashlib.sha256(b"rollback").hexdigest()
             reboot_hash = hashlib.sha256(b"pre reboot").hexdigest()
             legacy_hash = hashlib.sha256(b"legacy").hexdigest()
@@ -90,6 +95,8 @@ class BackupScriptContractTests(unittest.TestCase):
         self.assertIn('"$staged-wal" "$staged-shm"', script)
         self.assertIn('"$inside-wal" "$inside-shm"', script)
         self.assertIn("production-jobs-legacy-pre-retention.sqlite3", script)
+        self.assertIn("/data/better-auth.db", script)
+        self.assertIn("production-auth-$TODAY.sqlite3", script)
         self.assertIn('RETENTION_HELPER=/usr/local/lib/job-radar-backup/retention.py', script)
 
     def test_snapshot_script_keeps_legacy_snapshot_as_hard_link_before_replacing_alias(self):

@@ -1,0 +1,13 @@
+{
+  "name": "break-up-better-auth-local",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "argon2": "0.45.2",
+    "better-auth": "1.7.30",
+    "nodemailer": "10.6.4"
+  }
+}

@@ -78,6 +78,23 @@
         <button type="button" class="auth-mode-toggle" id="backToSignInFromConfirm">Back to sign in</button>
       </div>
 
+      <div id="authTwoFactorPanel" hidden>
+        <h1>Two-step verification</h1>
+        <p class="auth-description">Enter the code from your authenticator app or use a saved backup code.</p>
+        <form id="authTwoFactorForm" class="auth-form" novalidate>
+          <label for="authTwoFactorMethod">Code type</label>
+          <select id="authTwoFactorMethod" name="method">
+            <option value="totp">Authenticator code</option>
+            <option value="backup">Backup code</option>
+          </select>
+          <label for="authTwoFactorCode">Verification code</label>
+          <input id="authTwoFactorCode" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="32" required>
+          <button type="submit" class="btn-pill btn-pill-primary" id="authTwoFactorBtn">Verify and sign in</button>
+          <p class="auth-status" id="authTwoFactorStatus" role="status" aria-live="polite"></p>
+        </form>
+        <button type="button" class="auth-mode-toggle" id="backToSignInFromTwoFactor">Back to sign in</button>
+      </div>
+
       <div id="authUserPanel" hidden>
         <h1 id="authUserHeading">Your account is ready</h1>
         <p class="auth-description">You are signed in as <strong id="authUserEmail"></strong>.</p>
@@ -1045,6 +1062,33 @@
               <span id="accountRole" class="account-role">Administrator</span>
               <p class="auth-description">Your session is stored in a secure, HttpOnly browser cookie. No access token needs to be copied or saved.</p>
               <button type="button" class="btn-pill btn-pill-secondary" id="accountLogoutBtn">Sign out</button>
+            </div>
+
+            <div class="settings-block" id="accountSecurityPanel" hidden>
+              <span class="settings-block-title">Two-step verification</span>
+              <p class="auth-description">Protect sign-in with an authenticator app. Keep your backup codes somewhere safe.</p>
+              <p id="accountTwoFactorStatus" class="auth-description" role="status" aria-live="polite">Checking two-step verification…</p>
+              <label for="accountTwoFactorPassword">Current password</label>
+              <input id="accountTwoFactorPassword" type="password" autocomplete="current-password" maxlength="128">
+              <button type="button" class="btn-pill btn-pill-secondary" id="enableTwoFactorBtn">Set up authenticator</button>
+              <div id="accountTwoFactorEnrollment" hidden>
+                <p class="form-help-text">In your authenticator app, add a time-based code using this setup key, then enter the current six-digit code.</p>
+                <strong>Setup key</strong>
+                <code id="accountTwoFactorSecretKey" style="display:block;overflow-wrap:anywhere;margin:8px 0;"></code>
+                <details>
+                  <summary>Advanced setup URI</summary>
+                  <code id="accountTwoFactorUri" style="display:block;overflow-wrap:anywhere;margin:8px 0;"></code>
+                </details>
+                <label for="accountTwoFactorCode">Authenticator code</label>
+                <input id="accountTwoFactorCode" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="12">
+                <button type="button" class="btn-pill btn-pill-primary" id="confirmTwoFactorBtn">Confirm authenticator</button>
+                <div id="accountTwoFactorBackupCodes" hidden>
+                  <p><strong>Save these backup codes now. Each can be used once.</strong></p>
+                  <code id="accountTwoFactorBackupCodeList" style="display:block;white-space:pre-wrap;"></code>
+                  <button type="button" class="btn-pill btn-pill-secondary" id="copyTwoFactorBackupCodesBtn">Copy backup codes</button>
+                </div>
+              </div>
+              <button type="button" class="btn-pill btn-pill-secondary" id="disableTwoFactorBtn" hidden>Disable two-step verification</button>
             </div>
 
             <div class="settings-block" id="googleAlertsGmailPanel" hidden>

@@ -22,10 +22,11 @@ The local recovery path is installed and running. It does not use a paid provide
 
 Each daily run creates:
 - `production-jobs-YYYYMMDD.sqlite3`
+- `production-auth-YYYYMMDD.sqlite3` (Better Auth credentials, sessions and 2FA state)
 - `production-config-YYYYMMDD.json`
 - `production-config-token-YYYYMMDD`
 
-The current compatibility names `production-jobs.sqlite3`, `production-config.json`, and `production-config-token` are atomically replaced hard links to the newest dated files. The first upgraded run also preserved the pre-upgrade rolling database as `production-jobs-legacy-pre-retention.sqlite3`, without another database copy. Existing `pre-reboot-YYYYMMDD.sqlite3` snapshots are also retained.
+The current compatibility names `production-jobs.sqlite3`, `production-auth.sqlite3`, `production-config.json`, and `production-config-token` are atomically replaced hard links to the newest dated files. The first upgraded run also preserved the pre-upgrade rolling database as `production-jobs-legacy-pre-retention.sqlite3`, without another database copy. Existing `pre-reboot-YYYYMMDD.sqlite3` snapshots are also retained.
 
 Every database snapshot is checked with `PRAGMA integrity_check` and a job-row count inside the container and again after it is copied to the host. Host-side validation opens the immutable snapshot in read-only immutable mode to avoid creating SQLite WAL/SHM sidecars. The script cleans its staging files and sidecars on success and failure.
 
@@ -33,13 +34,13 @@ The configuration and token snapshots are mode **0600**. The database snapshots,
 
 ### Retention and integrity
 
-The helper keeps the newest **seven dated files in each production family** (database, config and token). It prunes only exact, validated `production-jobs-YYYYMMDD.sqlite3`, `production-config-YYYYMMDD.json` and `production-config-token-YYYYMMDD` names. It does not prune development snapshots, pre-reboot copies, the one-time legacy copy, or historical rollback files.
+The helper keeps the newest **seven dated files in each production family** (jobs database, auth database, config and token). It prunes only exact, validated production snapshot names. It does not prune development snapshots, pre-reboot copies, the one-time legacy copy, or historical rollback files.
 
 Before pruning anything, the helper hashes the retained files plus legacy and pre-reboot recovery points, writes and fsyncs a temporary SHA-256 manifest, and only then deletes stale dated files and atomically publishes `SHA256SUMS`. If a checksum/read operation fails, old recovery points remain untouched.
 
 The script also continues updating the pre-release checksum manifest under `/var/backups/job-radar-pre-release-20261106/SHA256SUMS`.
 
-Seven ~138 MB database snapshots require approximately 966 MB, plus small config/token files. Hard-link compatibility aliases do not create extra database copies.
+Seven jobs snapshots plus seven small auth snapshots require space for seven generations of both databases, plus small config/token files. Hard-link compatibility aliases do not create extra database copies.
 
 ## 18 November 2026 installation and verification
 

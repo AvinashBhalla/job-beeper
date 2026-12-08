@@ -123,6 +123,12 @@ def init_auth_schema(db_path: Path) -> None:
             CREATE INDEX IF NOT EXISTS idx_sessions_user_active
                 ON sessions(user_id, revoked_at, expires_at);
 
+            CREATE TABLE IF NOT EXISTS better_auth_account_links (
+                app_user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                better_auth_user_id TEXT NOT NULL UNIQUE,
+                created_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS login_attempts (
                 email_key_hash TEXT NOT NULL,
                 ip_hash TEXT NOT NULL,
@@ -556,6 +562,64 @@ def get_session_user(db_path: Path, session_token: str) -> dict[str, Any] | None
             (_token_hash(session_token), time.time()),
         ).fetchone()
     return _safe_user(row) if row else None
+
+
+def resolve_better_auth_user(
+    db_path: Path,
+    *,
+    email: str,
+    better_auth_user_id: str,
+    display_name: str = "",
+) -> tuple[dict[str, Any], bool]:
+    """Map a verified Better Auth session to the app's stable numeric user ID."""
+    normalized_email = _normalize_email(email)
+    provider_id = str(better_auth_user_id or "").strip()
+    if not provider_id or len(provider_id) > 255:
+        raise ValueError("The Better Auth identity is invalid.")
+
+    timestamp = _utc_iso()
+    password_hash = _PASSWORD_HASHER.hash(secrets.token_urlsafe(48))
+    with DB_LOCK, _connect(Path(db_path), busy_timeout_ms=AUTH_BUSY_TIMEOUT_MS) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT id,email,role,status FROM users WHERE email_normalized=?",
+            (normalized_email,),
+        ).fetchone()
+        created = row is None
+        if row is None:
+            cursor = conn.execute(
+                """INSERT INTO users
+                   (email,email_normalized,password_hash,role,status,created_at,updated_at)
+                   VALUES (?,?,?,'user','active',?,?)""",
+                (normalized_email, normalized_email, password_hash, timestamp, timestamp),
+            )
+            row = conn.execute(
+                "SELECT id,email,role,status FROM users WHERE id=?", (cursor.lastrowid,)
+            ).fetchone()
+        elif row["status"] != "active":
+            raise ValueError("This account is disabled.")
+
+        existing = conn.execute(
+            "SELECT better_auth_user_id FROM better_auth_account_links WHERE app_user_id=?",
+            (int(row["id"]),),
+        ).fetchone()
+        if existing and str(existing["better_auth_user_id"]) != provider_id:
+            raise ValueError("This account is already linked to another sign-in identity.")
+        conn.execute(
+            """INSERT INTO better_auth_account_links(app_user_id,better_auth_user_id,created_at)
+               VALUES (?,?,?) ON CONFLICT(app_user_id) DO NOTHING""",
+            (int(row["id"]), provider_id, timestamp),
+        )
+        user = _safe_user(row)
+
+    if created:
+        from v2 import candidate_profile, user_preferences
+
+        candidate_profile.ensure_profile(
+            Path(db_path), user["id"], display_name=display_name.strip(), required=True
+        )
+        user_preferences.ensure_user_preferences(Path(db_path), user["id"])
+    return user, created
 
 
 def revoke_session(db_path: Path, session_token: str) -> bool:

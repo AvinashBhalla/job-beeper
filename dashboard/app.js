@@ -5893,6 +5893,7 @@
   let onboardingInitializationPending = false;
   let authMode = 'login';
   let pendingPasswordResetToken = '';
+  let pendingTwoFactorBackupCodes = [];
   let clerkEnabled = false;
   let clerkMounted = false;
   let authInitializationComplete = false;
@@ -6003,6 +6004,7 @@
     [
       'authLoadingPanel', 'authLoginPanel', 'authUserPanel', 'authUnavailablePanel',
       'authClerkPanel', 'authPasswordResetRequestPanel', 'authPasswordResetConfirmPanel',
+      'authTwoFactorPanel',
     ].forEach(id => {
       const panel = $(id);
       if (panel) panel.hidden = id !== panelId;
@@ -6048,6 +6050,171 @@
   function showUserPanel(user) {
     setAuthPanel('authUserPanel');
     if ($('authUserEmail')) $('authUserEmail').textContent = user.email;
+  }
+
+  function showTwoFactorPanel(methods = []) {
+    setAuthPanel('authTwoFactorPanel');
+    const available = Array.isArray(methods) ? methods : [];
+    const methodSelect = $('authTwoFactorMethod');
+    if (methodSelect) {
+      const hasTotp = available.includes('totp');
+      methodSelect.disabled = !hasTotp;
+      if (!hasTotp && $('authTwoFactorStatus')) {
+        $('authTwoFactorStatus').textContent = 'No supported verification method is available for this account.';
+      }
+    }
+    if ($('authTwoFactorCode')) $('authTwoFactorCode').value = '';
+    if (available.includes('totp') && $('authTwoFactorStatus')) $('authTwoFactorStatus').textContent = '';
+    $('authTwoFactorCode')?.focus();
+  }
+
+  async function refreshTwoFactorPanel() {
+    const panel = $('accountSecurityPanel');
+    if (!panel) return;
+    try {
+      const response = await authClient.request('/auth/better/get-session', { cache: 'no-store' });
+      if (!response.ok) { panel.hidden = true; return; }
+      const payload = await response.json().catch(() => ({}));
+      const user = payload.user;
+      if (!user?.id || user.email !== $('accountEmail')?.textContent) { panel.hidden = true; return; }
+      panel.hidden = false;
+      const enabled = Boolean(user.twoFactorEnabled);
+      $('accountTwoFactorStatus').textContent = enabled
+        ? 'Two-step verification is enabled for this account.'
+        : 'Two-step verification is not enabled.';
+      $('enableTwoFactorBtn').hidden = enabled;
+      $('disableTwoFactorBtn').hidden = !enabled;
+      $('accountTwoFactorEnrollment').hidden = true;
+      if (!enabled) $('accountTwoFactorPassword').value = '';
+    } catch (_error) {
+      panel.hidden = true;
+    }
+  }
+
+  async function completeTwoFactorSignIn() {
+    const code = $('authTwoFactorCode')?.value.trim() || '';
+    const method = $('authTwoFactorMethod')?.value || 'totp';
+    const button = $('authTwoFactorBtn');
+    const status = $('authTwoFactorStatus');
+    if (!code) { status.textContent = 'Enter your verification code.'; return; }
+    button.disabled = true;
+    status.textContent = 'Verifying…';
+    try {
+      const endpoint = method === 'backup' ? 'verify-backup-code' : 'verify-totp';
+      const response = await authClient.request(`/auth/better/two-factor/${endpoint}`, {
+        method: 'POST', body: { code, trustDevice: false },
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.message || result.detail || 'That code could not be verified. Try again.');
+      const sessionResponse = await authClient.currentUser();
+      const session = await sessionResponse.json().catch(() => ({}));
+      const user = session.user;
+      if (!sessionResponse.ok || !user || user.role !== 'user') {
+        await authClient.logout().catch(() => {});
+        showLoginPanel('Invalid email or password.');
+        return;
+      }
+      showUserPanel(user);
+      void initializeWorkspace(user, false, session.onboarding || null).catch(() => {
+        if (!workspaceInitialized) showUnavailablePanel('Signed in, but the workspace could not be initialized. Refresh and try again.');
+      });
+      void refreshTwoFactorPanel();
+    } catch (error) {
+      status.textContent = error?.message || 'Verification failed. Try again.';
+      $('authTwoFactorCode')?.select();
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function bindAccountTwoFactor() {
+    $('enableTwoFactorBtn')?.addEventListener('click', async () => {
+      const password = $('accountTwoFactorPassword')?.value || '';
+      const status = $('accountTwoFactorStatus');
+      if (!password) { status.textContent = 'Enter your current password first.'; return; }
+      const button = $('enableTwoFactorBtn');
+      button.disabled = true;
+      status.textContent = 'Preparing authenticator setup…';
+      try {
+        const response = await authClient.request('/auth/better/two-factor/enable', {
+          method: 'POST', body: { password, method: 'totp' },
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(payload.message || payload.detail || 'Could not start authenticator setup.');
+        pendingTwoFactorBackupCodes = Array.isArray(payload.backupCodes) ? payload.backupCodes : [];
+        $('accountTwoFactorUri').textContent = payload.totpURI || '';
+        try {
+          $('accountTwoFactorSecretKey').textContent = new URL(payload.totpURI).searchParams.get('secret') || '';
+        } catch (_error) {
+          $('accountTwoFactorSecretKey').textContent = '';
+        }
+        $('accountTwoFactorBackupCodeList').textContent = pendingTwoFactorBackupCodes.join('\n');
+        $('accountTwoFactorBackupCodes').hidden = pendingTwoFactorBackupCodes.length === 0;
+        $('accountTwoFactorEnrollment').hidden = false;
+        $('accountTwoFactorCode').value = '';
+        status.textContent = 'Authenticator setup started. Save the backup codes and confirm with a current code.';
+        $('accountTwoFactorCode').focus();
+      } catch (error) {
+        status.textContent = error?.message || 'Could not start authenticator setup.';
+      } finally {
+        button.disabled = false;
+      }
+    });
+    $('confirmTwoFactorBtn')?.addEventListener('click', async () => {
+      const code = $('accountTwoFactorCode')?.value.trim() || '';
+      const status = $('accountTwoFactorStatus');
+      if (!code) { status.textContent = 'Enter the current code from your authenticator app.'; return; }
+      const button = $('confirmTwoFactorBtn');
+      button.disabled = true;
+      try {
+        const response = await authClient.request('/auth/better/two-factor/verify-totp', {
+          method: 'POST', body: { code, trustDevice: false },
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(payload.message || payload.detail || 'That code could not be verified.');
+        status.textContent = 'Two-step verification is enabled. Save your backup codes before leaving this page.';
+        $('accountTwoFactorPassword').value = '';
+        $('accountTwoFactorCode').value = '';
+        $('accountTwoFactorEnrollment').hidden = true;
+        $('enableTwoFactorBtn').hidden = true;
+        $('disableTwoFactorBtn').hidden = false;
+      } catch (error) {
+        status.textContent = error?.message || 'That code could not be verified.';
+      } finally {
+        button.disabled = false;
+      }
+    });
+    $('disableTwoFactorBtn')?.addEventListener('click', async () => {
+      const password = $('accountTwoFactorPassword')?.value || '';
+      const status = $('accountTwoFactorStatus');
+      if (!password) { status.textContent = 'Enter your current password to disable two-step verification.'; return; }
+      const button = $('disableTwoFactorBtn');
+      button.disabled = true;
+      try {
+        const response = await authClient.request('/auth/better/two-factor/disable', {
+          method: 'POST', body: { password },
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(payload.message || payload.detail || 'Could not disable two-step verification.');
+        status.textContent = 'Two-step verification is disabled.';
+        $('accountTwoFactorPassword').value = '';
+        $('disableTwoFactorBtn').hidden = true;
+        $('enableTwoFactorBtn').hidden = false;
+        pendingTwoFactorBackupCodes = [];
+      } catch (error) {
+        status.textContent = error?.message || 'Could not disable two-step verification.';
+      } finally {
+        button.disabled = false;
+      }
+    });
+    $('copyTwoFactorBackupCodesBtn')?.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(pendingTwoFactorBackupCodes.join('\n'));
+        $('accountTwoFactorStatus').textContent = 'Backup codes copied.';
+      } catch (_error) {
+        $('accountTwoFactorStatus').textContent = 'Copy was blocked. Select and copy the backup codes above.';
+      }
+    });
   }
 
   function splitUserTags(value) {
@@ -6156,6 +6323,7 @@
     document.documentElement.classList.remove('onboarding-required');
     workspaceInitialized = true;
     state.currentUser = user;
+    void refreshTwoFactorPanel();
     state.isAdmin = user?.role === 'admin';
     syncFeedViewButtons();
     document.body.classList.add('auth-ready');
@@ -6303,10 +6471,14 @@
   }
 
   function bindAuthEvents() {
-    const resetLink = window.location.hash.match(/^#reset-password=([A-Za-z0-9_-]+)$/);
-    if (resetLink) {
-      pendingPasswordResetToken = resetLink[1];
-      window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
+    const resetLink = window.location.hash.match(/^#reset-password=([A-Za-z0-9_.-]+)$/);
+    const queryResetToken = startupParams.get('token');
+    if (queryResetToken || resetLink) {
+      pendingPasswordResetToken = queryResetToken || resetLink[1];
+      const cleanedUrl = new URL(window.location.href);
+      cleanedUrl.searchParams.delete('token');
+      cleanedUrl.hash = '';
+      window.history.replaceState(null, '', `${cleanedUrl.pathname}${cleanedUrl.search}`);
     }
     const googleButton = $('googleSignInBtn');
     const googleSignup = $('googleSignupWrap');
@@ -6351,6 +6523,14 @@
     ['backToSignInFromReset', 'backToSignInFromConfirm'].forEach(id => {
       $(id)?.addEventListener('click', () => showLoginPanel());
     });
+    $('backToSignInFromTwoFactor')?.addEventListener('click', () => {
+      showLoginPanel();
+    });
+    $('authTwoFactorForm')?.addEventListener('submit', event => {
+      event.preventDefault();
+      void completeTwoFactorSignIn();
+    });
+    bindAccountTwoFactor();
 
     $('authPasswordResetRequestForm')?.addEventListener('submit', async event => {
       event.preventDefault();
@@ -6426,6 +6606,11 @@
             return;
           }
           const authResult = await response.json().catch(() => ({}));
+          if (authResult?.two_factor_required) {
+            if (passwordInput) passwordInput.value = '';
+            showTwoFactorPanel(authResult.methods || authResult.twoFactorMethods || []);
+            return;
+          }
           const user = authResult?.user;
           if (!user || !Number.isInteger(user.id) || !['admin', 'user'].includes(user.role)) {
             throw new Error('The authentication response was invalid. Please try again.');

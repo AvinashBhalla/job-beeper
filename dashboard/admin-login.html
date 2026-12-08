@@ -24,6 +24,19 @@
         <button class="btn-pill btn-pill-primary" id="adminLoginButton" type="submit">Sign in</button>
         <p class="auth-status" id="adminLoginStatus" role="status" aria-live="polite"></p>
       </form>
+      <form id="adminTwoFactorForm" class="auth-form" hidden novalidate>
+        <p class="auth-description">Enter a code from your authenticator app or use a saved backup code.</p>
+        <label for="adminTwoFactorMethod">Code type</label>
+        <select id="adminTwoFactorMethod">
+          <option value="totp">Authenticator code</option>
+          <option value="backup">Backup code</option>
+        </select>
+        <label for="adminTwoFactorCode">Verification code</label>
+        <input id="adminTwoFactorCode" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="32" required>
+        <button class="btn-pill btn-pill-primary" id="adminTwoFactorButton" type="submit">Verify and sign in</button>
+        <p class="auth-status" id="adminTwoFactorStatus" role="status" aria-live="polite"></p>
+        <button class="auth-mode-toggle" id="adminBackToPassword" type="button">Back to password sign in</button>
+      </form>
       <a class="admin-member-link" href="/dashboard/?forgot-password=1">Forgot password?</a>
       <a class="admin-member-link" href="/">Back to member sign in</a>
     </section>
