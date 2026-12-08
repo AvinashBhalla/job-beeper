@@ -15564,18 +15564,24 @@ def _feed_role_category_patterns(
     def phrase_pattern(phrase: str):
         normalized = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9+#./ -]+", " ", phrase.casefold())).strip()
         if not normalized:
-            return None
-        return re.compile(r"(?<![\w])" + re.escape(normalized).replace(r"\ ", r"\s+") + r"(?![\w])")
+            return "", None
+        return normalized, re.compile(
+            r"(?<![\w])" + re.escape(normalized).replace(r"\ ", r"\s+") + r"(?![\w])"
+        )
 
     mappings = tuple(
-        (enabled(category), pattern)
+        (enabled(category), pattern, needle)
         for title, category in title_mapping_pairs
-        if (pattern := phrase_pattern(title)) and enabled(category)
+        if enabled(category)
+        for needle, pattern in (phrase_pattern(title),)
+        if pattern
     )
     signals = tuple(
-        (enabled(category), kind, pattern)
+        (enabled(category), kind, pattern, needle)
         for kind, value, category in signal_pairs
-        if (pattern := phrase_pattern(value)) and enabled(category)
+        if enabled(category)
+        for needle, pattern in (phrase_pattern(value),)
+        if pattern
     )
     specific = tuple(
         (label, pattern)
@@ -15697,9 +15703,10 @@ def _feed_role_categories_for_context(
 ) -> list[str]:
     value = re.sub(r"[^a-z0-9+#./ -]+", " ", str(title or "").casefold())
     value = re.sub(r"\s+", " ", value).strip()
+    description_text = str(description or "")[:12000].casefold()
     evidence = re.sub(
         r"[^a-z0-9+#./ -]+", " ",
-        f"{value} {str(description or '')[:12000]}".casefold(),
+        f"{value} {description_text}",
     )
     evidence = re.sub(r"\s+", " ", evidence).strip()
     details = source_details if isinstance(source_details, dict) else _job_source_details(
@@ -15735,11 +15742,11 @@ def _feed_role_categories_for_context(
         if category and category.casefold() != "other" and relevant(category) and category not in matches:
             matches.append(category)
 
-    for category, pattern in mappings:
-        if category and relevant(category) and pattern.search(value):
+    for category, pattern, needle in mappings:
+        if category and relevant(category) and needle in value and pattern.search(value):
             add(category)
-    for category, kind, pattern in signals:
-        if kind == "title" and relevant(category) and pattern.search(value):
+    for category, kind, pattern, needle in signals:
+        if kind == "title" and relevant(category) and needle in value and pattern.search(value):
             add(category)
     for label, pattern in specific:
         if relevant(label) and pattern.search(value):
@@ -15748,16 +15755,20 @@ def _feed_role_categories_for_context(
         if relevant(label) and pattern.search(value):
             add(label)
 
-    for category, kind, pattern in signals:
+    for category, kind, pattern, needle in signals:
         if not relevant(category):
             continue
-        if kind == "skill" and (
-            any(pattern.search(skill) for skill in skills)
-            or pattern.search(str(description or "")[:12000].casefold())
-        ):
-            add(category)
+        if kind == "skill":
+            # Literal screening avoids running hundreds of phrase regexes over
+            # every long description; the regex still enforces exact boundaries.
+            found = any(needle in skill and pattern.search(skill) for skill in skills)
+            if not found and needle in evidence:
+                found = bool(pattern.search(description_text))
+            if found:
+                add(category)
         elif kind == "keyword" and (
-            pattern.search(evidence) or pattern.search(structured_evidence)
+            (needle in evidence and pattern.search(evidence))
+            or (needle in structured_evidence and pattern.search(structured_evidence))
         ):
             add(category)
 
