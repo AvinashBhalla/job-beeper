@@ -15696,49 +15696,6 @@ def _feed_role_category_context_for_filter(
     )
 
 
-def _feed_role_category_filter_search_terms(
-    compiled_patterns: Any,
-    role_signals: list[dict[str, str]],
-    relevant_categories: set[str],
-) -> tuple[list[str], list[str]]:
-    """Build a broad indexed prefilter; exact category classification still runs afterward."""
-    _, mappings, signals, specific, title_rules, description_rules, _, _ = compiled_patterns
-    if any(category.casefold() == "other" for category in relevant_categories):
-        return [], []
-    indexed: set[str] = set()
-    short: set[str] = set()
-
-    def add_terms(value: str, *, phrase: bool = False) -> None:
-        text = str(value or "").casefold().strip()
-        if phrase and len(text) >= 3:
-            indexed.add(text)
-        terms = re.findall(r"[a-z0-9+#./-]+", str(value or "").casefold())
-        indexed.update(term for term in terms if len(term) >= 3)
-        short.update(term for term in terms if len(term) < 3 and term.isalnum())
-
-    for _, _, needle in mappings:
-        add_terms(needle, phrase=True)
-    for _, _, _, needle in signals:
-        add_terms(needle, phrase=True)
-    for signal in role_signals:
-        if signal.get("category") in relevant_categories:
-            add_terms(signal.get("value", ""), phrase=True)
-    for label, _ in specific:
-        add_terms(label, phrase=True)
-    for _, pattern in title_rules:
-        add_terms(re.sub(r"\\[bBdDsSwW]", " ", pattern.pattern))
-    for _, weighted_patterns in description_rules:
-        for _, pattern in weighted_patterns:
-            add_terms(re.sub(r"\\[bBdDsSwW]", " ", pattern.pattern))
-
-    terms = sorted(indexed)
-    queries = [
-        " OR ".join(f'"{term.replace(chr(34), chr(34) * 2)}"' for term in terms[offset:offset + 64])
-        for offset in range(0, len(terms), 64)
-    ]
-    return queries, sorted(short)
-
-
 def _feed_role_categories_for_context(
     title: str,
     description: str = "",
@@ -15940,11 +15897,6 @@ def jobs(
         role_category_filter_patterns, role_category_filter = _feed_role_category_context_for_filter(
             role_category_patterns, selected_role_categories,
         )
-        role_filter_text_queries, role_filter_short_terms = _feed_role_category_filter_search_terms(
-            role_category_filter_patterns, role_signals, role_category_filter,
-        )
-    else:
-        role_filter_text_queries, role_filter_short_terms = [], []
     experience_band = str(experience_band or "").strip().casefold()
     if experience_band and experience_band not in _EXPERIENCE_BANDS:
         raise HTTPException(status_code=422, detail="experience_band must be entry, junior, mid, senior, or unknown.")
@@ -16180,33 +16132,8 @@ def jobs(
         # Keep the count, page IDs and details on the same snapshot while ingestion writes.
         conn.execute("BEGIN")
         if selected_role_categories:
-            candidate_where_sql = where_sql
-            candidate_text_conditions = []
-            if _JOB_SEARCH_FTS_READY_DB_PATH == str(DB_PATH.resolve()):
-                if role_filter_text_queries:
-                    conn.execute(
-                        "CREATE TEMP TABLE feed_role_text_candidates (job_id INTEGER PRIMARY KEY)"
-                    )
-                    for text_query in role_filter_text_queries:
-                        conn.execute(
-                            "INSERT OR IGNORE INTO feed_role_text_candidates(job_id) "
-                            "SELECT rowid FROM jobs_search_fts WHERE jobs_search_fts MATCH ?",
-                            (text_query,),
-                        )
-                    candidate_text_conditions.append(
-                        "j.id IN (SELECT job_id FROM feed_role_text_candidates)"
-                    )
-                for index, term in enumerate(role_filter_short_terms):
-                    param_name = f"role_filter_short_{index}"
-                    params[param_name] = f"%{term}%"
-                    candidate_text_conditions.append(
-                        "LOWER(COALESCE(j.title,'') || ' ' || COALESCE(j.description,'') || ' ' || "
-                        f"COALESCE(j.source_details_json,'{{}}')) LIKE :{param_name}"
-                    )
-            if candidate_text_conditions:
-                candidate_where_sql += " AND (" + " OR ".join(candidate_text_conditions) + ")"
             candidates = conn.execute(
-                "SELECT j.id, j.title, j.description, j.source_details_json" + count_from + candidate_where_sql, params,
+                "SELECT j.id, j.title, j.description, j.source_details_json" + count_from + where_sql, params,
             )
             location_matches = _feed_location_matcher(location_filters) if location_filters else None
             matched_ids = []
