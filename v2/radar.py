@@ -15702,7 +15702,7 @@ def _feed_role_category_filter_search_terms(
     relevant_categories: set[str],
 ) -> tuple[list[str], list[str]]:
     """Build a broad indexed prefilter; exact category classification still runs afterward."""
-    _, mappings, signals, specific, title_rules, description_rules, _, _ = compiled_patterns
+    enabled_categories, mappings, signals, specific, title_rules, description_rules, _, generic_engineering_fallback = compiled_patterns
     if any(category.casefold() == "other" for category in relevant_categories):
         return [], []
     indexed: set[str] = set()
@@ -15730,6 +15730,9 @@ def _feed_role_category_filter_search_terms(
     for _, weighted_patterns in description_rules:
         for _, pattern in weighted_patterns:
             add_terms(re.sub(r"\\[bBdDsSwW]", " ", pattern.pattern))
+    engineering = enabled_categories.get("engineering (unspecified)")
+    if generic_engineering_fallback and engineering in relevant_categories:
+        add_terms("engineer engineering")
 
     terms = sorted(indexed)
     queries = [
