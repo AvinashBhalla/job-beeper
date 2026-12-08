@@ -11113,71 +11113,11 @@ def auth_password_reset_request(payload: PasswordResetRequest, request: Request)
 @app.post("/api/auth/password-reset/confirm")
 def auth_password_reset_confirm(payload: PasswordResetConfirm, request: Request):
     _validate_auth_origin(request)
-    if not auth.complete_password_reset(DB_PATH, payload.token, payload.password):
-        raise HTTPException(status_code=400, detail="This reset link is invalid or expired. Request a new one.")
-    return {"message": "Password updated. Sign in with your new password."}
-
-
-@app.post("/api/auth/signup", status_code=201)
-def auth_signup(payload: AuthSignupRequest, request: Request, response: Response):
-    """Create a member account and issue a session for the required first-run setup."""
-    _validate_auth_origin(request)
-    client_ip = request.client.host if request.client else "unknown"
-    if not candidate_profile.allow_signup_attempt(DB_PATH, client_ip):
-        raise HTTPException(status_code=429, detail="Too many account creation attempts. Try again later.")
-    name = payload.name.strip()
-    if not name:
-        raise HTTPException(status_code=422, detail="Enter your name.")
     try:
-        user = auth.create_user(DB_PATH, payload.email, payload.password, role="user")
+        completed = auth.complete_password_reset(DB_PATH, payload.token, payload.password)
     except ValueError as exc:
-        if "already exists" in str(exc).lower():
-            raise HTTPException(
-                status_code=409,
-                detail="An account with this email already exists. Sign in or reset your password.",
-            ) from None
-        raise HTTPException(status_code=422, detail="Enter a valid email and password.") from None
-    with _posthog_user_context(user):
-        candidate_profile.ensure_profile(DB_PATH, user["id"], display_name=name, required=True)
-        user_preferences.ensure_user_preferences(DB_PATH, user["id"])
-        _capture_posthog_event("user_signed_up")
-        _issue_user_session(request, response, user)
-        return {"user": user, "onboarding_required": True}
-
-
-@app.post("/api/auth/password-reset/request", status_code=202)
-def auth_password_reset_request(payload: PasswordResetRequest, request: Request):
-    _validate_auth_origin(request)
-    if not auth.password_reset_email_configured():
-        raise HTTPException(
-            status_code=503,
-            detail="Password reset email is not configured. Contact the administrator.",
-        )
-    client_ip = request.client.host if request.client else "unknown"
-    if not auth.allow_password_reset_request(DB_PATH, payload.email, client_ip):
-        return {"message": "If the account exists, a reset link will be sent shortly."}
-    issued = auth.create_password_reset_token(DB_PATH, payload.email)
-    if issued is not None:
-        recipient, token = issued
-        expected = _expected_login_origin(request)
-        origin = f"{expected.scheme}://{expected.netloc}"
-        reset_url = f"{origin}/dashboard/#reset-password={token}"
-        try:
-            auth.send_password_reset_email(recipient, reset_url)
-        except Exception as exc:
-            auth.discard_password_reset_token(DB_PATH, token)
-            log.error("password reset email delivery failed error_type=%s", type(exc).__name__)
-            raise HTTPException(
-                status_code=503,
-                detail="The reset email could not be sent. Please try again later.",
-            ) from None
-    return {"message": "If the account exists, a reset link will be sent shortly."}
-
-
-@app.post("/api/auth/password-reset/confirm")
-def auth_password_reset_confirm(payload: PasswordResetConfirm, request: Request):
-    _validate_auth_origin(request)
-    if not auth.complete_password_reset(DB_PATH, payload.token, payload.password):
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    if not completed:
         raise HTTPException(status_code=400, detail="This reset link is invalid or expired. Request a new one.")
     return {"message": "Password updated. Sign in with your new password."}
 

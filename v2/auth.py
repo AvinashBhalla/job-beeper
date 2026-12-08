@@ -3,10 +3,14 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import os
 import re
 import secrets
+import smtplib
+import ssl
 import sqlite3
 import time
+from email.message import EmailMessage
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -23,6 +27,8 @@ AUTH_BUSY_TIMEOUT_MS = 2_500
 LOGIN_WINDOW_SECONDS = 15 * 60
 LOGIN_FAILURE_LIMIT = 5
 LOGIN_ACCOUNT_FAILURE_LIMIT = 20
+PASSWORD_RESET_TTL_SECONDS = 30 * 60
+PASSWORD_RESET_WINDOW_SECONDS = 15 * 60
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 # Keep Argon2id within OWASP's recommended minimum profile so authentication
 # stays responsive on the small production VM while remaining memory-hard.
@@ -133,6 +139,23 @@ def init_auth_schema(db_path: Path) -> None:
                 window_started_at REAL NOT NULL,
                 failed_attempts INTEGER NOT NULL DEFAULT 0 CHECK (failed_attempts >= 0),
                 updated_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS password_reset_tokens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                token_hash TEXT NOT NULL UNIQUE,
+                created_at REAL NOT NULL,
+                expires_at REAL NOT NULL,
+                used_at REAL
+            );
+            CREATE INDEX IF NOT EXISTS idx_password_reset_user_active
+                ON password_reset_tokens(user_id, used_at, expires_at);
+
+            CREATE TABLE IF NOT EXISTS password_reset_rate_limits (
+                limit_key TEXT PRIMARY KEY,
+                window_started_at REAL NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0)
             );
 
             CREATE TABLE IF NOT EXISTS user_action_rate_limits (
@@ -764,3 +787,165 @@ def consume_user_action(
             (user_id, action),
         ).fetchone()
     return bool(row and int(row["attempts"]) <= limit)
+
+
+def password_reset_email_configured() -> bool:
+    host = os.getenv("JOB_BEEPER_SMTP_HOST", "").strip()
+    sender = os.getenv("JOB_BEEPER_SMTP_FROM", "").strip()
+    username = os.getenv("JOB_BEEPER_SMTP_USERNAME", "").strip()
+    password = os.getenv("JOB_BEEPER_SMTP_PASSWORD", "")
+    try:
+        port = int(os.getenv("JOB_BEEPER_SMTP_PORT", "587"))
+    except ValueError:
+        return False
+    return bool(host and sender and 0 < port < 65536 and bool(username) == bool(password))
+
+
+def allow_password_reset_request(db_path: Path, email: str, client_ip: str) -> bool:
+    """Limit reset emails to five per account and thirty per IP per 15 minutes."""
+    normalized = email.strip().lower()[:254] if isinstance(email, str) else ""
+    ip = client_ip.strip()[:255] if isinstance(client_ip, str) else ""
+    now = time.time()
+    limits = (
+        (_token_hash(f"password-reset-email:{normalized}"), 5),
+        (_token_hash(f"password-reset-ip:{ip or 'unknown'}"), 30),
+    )
+    with DB_LOCK, _connect(Path(db_path), busy_timeout_ms=AUTH_BUSY_TIMEOUT_MS) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "DELETE FROM password_reset_rate_limits WHERE window_started_at < ?",
+            (now - 24 * 60 * 60,),
+        )
+        rows = {
+            key: conn.execute(
+                "SELECT window_started_at,attempts FROM password_reset_rate_limits WHERE limit_key=?",
+                (key,),
+            ).fetchone()
+            for key, _limit in limits
+        }
+        for key, limit in limits:
+            row = rows[key]
+            if (
+                row is not None
+                and now - float(row["window_started_at"]) < PASSWORD_RESET_WINDOW_SECONDS
+                and int(row["attempts"]) >= limit
+            ):
+                return False
+        for key, _limit in limits:
+            row = rows[key]
+            if row is not None and now - float(row["window_started_at"]) < PASSWORD_RESET_WINDOW_SECONDS:
+                conn.execute(
+                    "UPDATE password_reset_rate_limits SET attempts=attempts+1 WHERE limit_key=?",
+                    (key,),
+                )
+            else:
+                conn.execute(
+                    """INSERT INTO password_reset_rate_limits(limit_key,window_started_at,attempts)
+                       VALUES(?,?,1) ON CONFLICT(limit_key) DO UPDATE SET
+                         window_started_at=excluded.window_started_at,attempts=1""",
+                    (key, now),
+                )
+    return True
+
+
+def create_password_reset_token(db_path: Path, email: str) -> tuple[str, str] | None:
+    try:
+        normalized_email = _normalize_email(email)
+    except ValueError:
+        return None
+    now = time.time()
+    token = secrets.token_urlsafe(32)
+    with DB_LOCK, _connect(Path(db_path), busy_timeout_ms=AUTH_BUSY_TIMEOUT_MS) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        user = conn.execute(
+            "SELECT id,email FROM users WHERE email_normalized=? AND status='active'",
+            (normalized_email,),
+        ).fetchone()
+        if user is None:
+            return None
+        user_id = int(user["id"])
+        conn.execute(
+            "UPDATE password_reset_tokens SET used_at=? WHERE user_id=? AND used_at IS NULL",
+            (now, user_id),
+        )
+        conn.execute(
+            """INSERT INTO password_reset_tokens(user_id,token_hash,created_at,expires_at)
+               VALUES(?,?,?,?)""",
+            (user_id, _token_hash(token), now, now + PASSWORD_RESET_TTL_SECONDS),
+        )
+    return str(user["email"]), token
+
+
+def discard_password_reset_token(db_path: Path, token: str) -> None:
+    if not isinstance(token, str) or not token:
+        return
+    with DB_LOCK, _connect(Path(db_path), busy_timeout_ms=AUTH_BUSY_TIMEOUT_MS) as conn:
+        conn.execute(
+            "UPDATE password_reset_tokens SET used_at=? WHERE token_hash=? AND used_at IS NULL",
+            (time.time(), _token_hash(token)),
+        )
+
+
+def complete_password_reset(db_path: Path, token: str, password: str) -> bool:
+    if not isinstance(token, str) or not token or len(token) > 256:
+        return False
+    _validate_password(password)
+    password_hash = _PASSWORD_HASHER.hash(password)
+    now = time.time()
+    timestamp = _utc_iso(now)
+    with DB_LOCK, _connect(Path(db_path), busy_timeout_ms=AUTH_BUSY_TIMEOUT_MS) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            """SELECT t.user_id FROM password_reset_tokens t
+               JOIN users u ON u.id=t.user_id
+               WHERE t.token_hash=? AND t.used_at IS NULL AND t.expires_at>?
+                 AND u.status='active'""",
+            (_token_hash(token), now),
+        ).fetchone()
+        if row is None:
+            return False
+        user_id = int(row["user_id"])
+        conn.execute(
+            "UPDATE users SET password_hash=?,updated_at=? WHERE id=?",
+            (password_hash, timestamp, user_id),
+        )
+        conn.execute(
+            "UPDATE sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL",
+            (timestamp, user_id),
+        )
+        conn.execute(
+            "UPDATE password_reset_tokens SET used_at=? WHERE user_id=? AND used_at IS NULL",
+            (now, user_id),
+        )
+    return True
+
+
+def send_password_reset_email(email: str, reset_url: str) -> None:
+    """Send a one-time reset link using the configured SMTP relay."""
+    if not password_reset_email_configured():
+        raise RuntimeError("Password reset email is not configured.")
+    host = os.environ["JOB_BEEPER_SMTP_HOST"].strip()
+    port = int(os.getenv("JOB_BEEPER_SMTP_PORT", "587"))
+    message = EmailMessage()
+    message["Subject"] = "Reset your Break-up password"
+    message["From"] = os.environ["JOB_BEEPER_SMTP_FROM"].strip()
+    message["To"] = email
+    message.set_content(
+        "We received a request to reset your Break-up password.\n\n"
+        f"Use this one-time link within 30 minutes:\n{reset_url}\n\n"
+        "If you did not request this, you can ignore this email."
+    )
+    context = ssl.create_default_context()
+    server_type = smtplib.SMTP_SSL if port == 465 else smtplib.SMTP
+    server_options = {"timeout": 10}
+    if port == 465:
+        server_options["context"] = context
+    with server_type(host, port, **server_options) as server:
+        if port != 465:
+            server.ehlo()
+            server.starttls(context=context)
+            server.ehlo()
+        username = os.getenv("JOB_BEEPER_SMTP_USERNAME", "").strip()
+        if username:
+            server.login(username, os.getenv("JOB_BEEPER_SMTP_PASSWORD", ""))
+        server.send_message(message)

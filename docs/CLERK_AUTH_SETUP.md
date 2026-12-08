@@ -1,4 +1,13 @@
-# Clerk authentication
+# Legacy Clerk authentication (disabled in production)
+
+Production uses the app's first-party email/password sign-in, Argon2id password
+hashes, and cookie-backed sessions. Do not configure Clerk variables in the
+production environment. Account recovery uses the app's one-time password reset
+flow and requires the SMTP settings in `PASSWORD_RESET_SETUP.md`.
+
+The remaining Clerk integration code is retained only for historical identity
+records and older environments; production does not initialize Clerk when its
+publishable key is absent.
 
 The dashboard uses Clerk for Google and verified email sign-in when
 `CLERK_PUBLISHABLE_KEY` is set. The FastAPI service verifies Clerk session JWTs

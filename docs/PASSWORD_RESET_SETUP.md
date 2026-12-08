@@ -1,6 +1,6 @@
 # Password reset email setup
 
-The password recovery page is available for email/password accounts. The API sends a one-use link only when an active account exists, while returning the same success response for known and unknown addresses. The reset token is random, stored only as a SHA-256 digest, expires in 30 minutes, and is invalidated after one use. Completing a reset revokes the account's existing sessions.
+The password recovery page is available for email/password accounts. The API sends a one-use link only when an active account exists, while returning the same success response for known and unknown addresses. The reset token is random, stored only as a SHA-256 digest, expires in 30 minutes, and is invalidated after one use. Completing a reset revokes the account's existing sessions. Requests are limited to five per account and thirty per IP per 15 minutes.
 
 Configure these environment variables on the application service:
 

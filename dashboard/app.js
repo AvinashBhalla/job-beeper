@@ -6252,6 +6252,12 @@
       return result;
     }
 
+    if (startupParams.has('forgot-password') && result.access === 'login') {
+      $('resetEmail').value = startupParams.get('email') || '';
+      setAuthPanel('authPasswordResetRequestPanel');
+      return result;
+    }
+
     if (result.access === 'admin' || result.access === 'user') await initializeWorkspace(result.user);
     return result;
   }
