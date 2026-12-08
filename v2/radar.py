@@ -15591,7 +15591,9 @@ def _feed_role_category_patterns(
             key=len,
             reverse=True,
         )
-        if label.casefold() not in overrides and (pattern := phrase_pattern(label))
+        if label.casefold() not in overrides
+        for _, pattern in (phrase_pattern(label),)
+        if pattern
     )
     title_rules = tuple(
         (enabled(category), re.compile(pattern))
