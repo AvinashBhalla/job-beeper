@@ -16086,11 +16086,11 @@ def jobs(
 
     where_sql = " WHERE " + " AND ".join(conditions)
     count_from = " FROM jobs j"
-    if personalized_feed and status == "all":
-        # The member feed always constrains the user's evaluation below. Keep
-        # jobs as the outer loop so SQLite can apply its discovery-date index
-        # before probing that user's evaluation index. An e-first plan scans
-        # every historical relevant evaluation for a short date window.
+    if personalized_feed and status in {"all", "matched"}:
+        # Both member views constrain the user's evaluation below. Keep jobs
+        # outermost so SQLite applies the discovery-date index before probing
+        # that user's evaluation index. An e-first plan scans historical
+        # evaluations outside a short date window.
         count_from += (
             " CROSS JOIN user_job_evaluations e"
             " ON e.job_id=j.id AND e.user_id=:user_id"
