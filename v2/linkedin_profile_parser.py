@@ -18,7 +18,7 @@ from v2 import resume_parser
 from v2.phone_numbers import normalize_parsed_phone
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
-MAX_ZIP_ENTRIES = 40
+MAX_ZIP_ENTRIES = 1_000
 MAX_TOTAL_UNCOMPRESSED_BYTES = 40 * 1024 * 1024
 MAX_CSV_BYTES = 5 * 1024 * 1024
 MAX_COMPRESSION_RATIO = 100
