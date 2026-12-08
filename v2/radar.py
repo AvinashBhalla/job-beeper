@@ -16201,7 +16201,24 @@ def jobs(
             and not work_modes
             and sort_by == "created_at"
         )
-        if fast_personalized_page:
+        if fast_personalized_page and hiring_posts_only:
+            # Start with the small recent-post set instead of walking the full
+            # jobs feed to find its linked hiring-post jobs.
+            page_from = """
+            FROM (
+                SELECT DISTINCT job_id
+                FROM hiring_posts
+                WHERE job_id IS NOT NULL AND last_seen_at>=:hiring_post_cutoff
+            ) AS hp_feed
+            JOIN jobs AS j ON j.id=hp_feed.job_id
+            CROSS JOIN user_job_evaluations AS e
+              ON e.job_id=j.id AND e.user_id=:user_id
+            LEFT JOIN job_evaluations ge ON ge.job_id=j.id
+            LEFT JOIN notification_ledger nl
+              ON nl.canonical_opportunity_id=j.canonical_opportunity_id
+             AND :is_admin=1
+            """
+        elif fast_personalized_page:
             # Walk jobs in feed order and probe each user's evaluation by its
             # (user_id, job_id) key. This returns the first page without sorting
             # every relevant job before LIMIT can take effect.

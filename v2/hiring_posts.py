@@ -76,6 +76,14 @@ def init_db(conn):
     ):
         if name not in columns:
             conn.execute(f"ALTER TABLE hiring_posts ADD COLUMN {name} {definition}")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_hiring_posts_job_last_seen "
+        "ON hiring_posts(job_id, last_seen_at)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_hiring_posts_recent_job "
+        "ON hiring_posts(last_seen_at, job_id)"
+    )
 
 
 def _valid_public_url(value: object) -> str:
