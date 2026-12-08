@@ -16191,7 +16191,6 @@ def jobs(
             where_sql = " WHERE " + " AND ".join(conditions)
         fast_personalized_page = (
             personalized_feed
-            and not hiring_posts_only
             and not query
             and not source_filter
             and not selected_role_categories
